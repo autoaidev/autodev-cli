@@ -29,7 +29,7 @@ export interface McpJsonEntry {
   url?: string;
   /** Headers sent to the remote MCP endpoint (e.g. Authorization: Bearer <token>). */
   headers?: Record<string, string>;
-  /** false = entry is kept in .mcp.json to preserve credentials but not synced to providers */
+  /** false = disabled: kept (with credentials) in .autodev/mcp-disabled.json, never written to .mcp.json or any provider config */
   enabled?: boolean;
   alwaysLoad?: boolean;
   _meta?: { managedBy?: string; name?: string; kind?: 'user' | 'builtin'; [k: string]: unknown };
@@ -140,9 +140,16 @@ const MCP_FILE = '.mcp.json';
 
 function _file(root: string): string { return path.join(root, MCP_FILE); }
 
-function _readAll(root: string): McpJsonEntries {
+// Disabled entries are NOT kept in .mcp.json: Claude Code, grok and other
+// clients read that file directly and don't honour our `enabled:false` flag, so
+// a disabled server (e.g. an unchecked Jira) would still be loaded. They live in
+// an owner-only side store instead, so their credentials survive re-enabling.
+const DISABLED_FILE = path.join('.autodev', 'mcp-disabled.json');
+
+function _disabledFile(root: string): string { return path.join(root, DISABLED_FILE); }
+
+function _readServers(f: string): McpJsonEntries {
   try {
-    const f = _file(root);
     if (!fs.existsSync(f)) return {};
     const cfg = JSON.parse(fs.readFileSync(f, 'utf8')) as Record<string, unknown>;
     const mcp = cfg && typeof cfg.mcpServers === 'object' && cfg.mcpServers ? cfg.mcpServers as McpJsonEntries : {};
@@ -150,18 +157,59 @@ function _readAll(root: string): McpJsonEntries {
   } catch { return {}; }
 }
 
+/**
+ * Every entry: the enabled ones from .mcp.json plus the disabled ones from the
+ * side store (tagged enabled:false). A legacy `enabled:false` entry still inside
+ * .mcp.json is read as disabled and moved out on the next write.
+ */
+function _readAll(root: string): McpJsonEntries {
+  const out: McpJsonEntries = { ..._readServers(_file(root)) };
+  for (const [name, e] of Object.entries(_readServers(_disabledFile(root)))) {
+    if (out[name] && out[name].enabled !== false) continue; // enabled copy wins
+    if (e && typeof e === 'object') out[name] = { ...e, enabled: false };
+  }
+  return out;
+}
+
+/** Path of the side store holding disabled MCP entries (relative to the workspace root). */
+export const DISABLED_MCP_FILE = DISABLED_FILE;
+
+/** Disabled MCP entries only (from the side store and any legacy enabled:false rows). */
+export function loadProjectDisabledMcp(root: string): McpJsonEntries {
+  const out: McpJsonEntries = {};
+  for (const [name, e] of Object.entries(_readAll(root))) {
+    if (e.enabled === false) out[name] = e;
+  }
+  return out;
+}
+
 function _writeAll(root: string, entries: McpJsonEntries): void {
+  const enabled: McpJsonEntries = {};
+  const disabled: McpJsonEntries = {};
+  for (const [name, e] of Object.entries(entries)) {
+    if (e?.enabled === false) disabled[name] = e; else enabled[name] = e;
+  }
+
   const f = _file(root);
   let cfg: Record<string, unknown> = {};
   if (fs.existsSync(f)) {
     try { cfg = JSON.parse(fs.readFileSync(f, 'utf8')) as Record<string, unknown>; } catch { /* overwrite */ }
   }
-  cfg.mcpServers = entries;
+  cfg.mcpServers = enabled;
   const dir = path.dirname(f);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   // .mcp.json carries the pixel-office A2A bearer token (remote MCP
   // Authorization header) — write owner-only.
   writeFileSecure(f, JSON.stringify(cfg, null, 2) + '\n');
+
+  const df = _disabledFile(root);
+  if (Object.keys(disabled).length > 0) {
+    if (!fs.existsSync(path.dirname(df))) fs.mkdirSync(path.dirname(df), { recursive: true });
+    // Disabled entries keep their credentials (API tokens) — owner-only too.
+    writeFileSecure(df, JSON.stringify({ mcpServers: disabled }, null, 2) + '\n');
+  } else if (fs.existsSync(df)) {
+    try { fs.unlinkSync(df); } catch { /* ignore */ }
+  }
 }
 
 function _isBuiltin(entry: McpJsonEntry): boolean {
@@ -194,7 +242,7 @@ export function loadProjectUserMcp(root: string): McpJsonEntries {
   return out;
 }
 
-/** Read every entry from .mcp.json (user + builtin). */
+/** Read every entry (user + builtin), enabled ones from .mcp.json plus disabled ones from the side store. */
 export function loadProjectAllMcp(root: string): McpJsonEntries {
   return _readAll(root);
 }
@@ -211,7 +259,8 @@ export function saveProjectUserMcp(root: string, userEntries: McpJsonEntries): v
     all[name] = {
       ..._normalizeMcp(raw),
       alwaysLoad: true,
-      // Preserve disabled state so credentials survive unchecking in the sidebar.
+      // Disabled entries are routed to the side store by _writeAll, so their
+      // credentials survive unchecking in the sidebar without landing in .mcp.json.
       ...(raw.enabled === false ? { enabled: false } : {}),
       _meta: meta,
     };

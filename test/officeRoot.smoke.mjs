@@ -4,13 +4,15 @@
 // Locks the resolution order: --base-dir > env AUTODEV_WORKSPACE_ROOT/<slug> >
 // config workspaceRoot/<slug> > ~/.autodev/offices/<slug>; empty values are
 // skipped, relative ones skipped with a ONE-TIME warning; Windows roots
-// (D:\AutoDev) resolve correctly; `autodev login` keeps the app's workspaceRoot.
+// (D:\AutoDev) resolve correctly; `autodev login` keeps the app's workspaceRoot /
+// workspaceLegacyRoots; offices are STICKY to whichever known root already holds
+// them; slugs for app-shared roots match the app's officeSanitize.safeSeg.
 // Run: node test/officeRoot.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveOfficeRoot, safeSeg } from '../out/core/officeRoot.js';
+import { resolveOfficeRoot, safeSeg, appSafeSeg } from '../out/core/officeRoot.js';
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  \u2713', name); pass++; };
@@ -105,6 +107,111 @@ ok('Windows: D:\\AutoDev from config / env', () => {
     'C:\\Users\\me\\.autodev\\offices\\o1');
 });
 
+// Parity vectors: expected values produced by the REAL
+// autodev-app/src/main/officeSanitize.ts safeSeg (verified when written).
+ok('appSafeSeg matches the app sanitizer (parity vectors)', () => {
+  const vectors = [
+    ['my-office', 'my-office'],
+    ['My Office', 'MyOffice'],
+    ['Café Ünïcode', 'Cafncode'],
+    ['办公室', 'x'],
+    ['emoji🚀office', 'emojioffice'],
+    ['..', 'x'],
+    ['...', 'x'],
+    ['../etc/passwd', 'etcpasswd'],
+    ['.hidden', 'hidden'],
+    ['a..b', 'a..b'],
+    ['office.', 'office.'],
+    ['trailing-', 'trailing-'],
+    ['-leading', '-leading'],
+    ['  spaces  ', 'spaces'],
+    ['UPPER_case.v2', 'UPPER_case.v2'],
+    ['a/b\\c', 'abc'],
+    ['', 'x'],
+    ['x'.repeat(70), 'x'.repeat(64)],
+  ];
+  for (const [input, want] of vectors) {
+    assert.equal(appSafeSeg(input), want, `appSafeSeg(${JSON.stringify(input)})`);
+  }
+  assert.equal(appSafeSeg(undefined), 'x');
+  assert.equal(appSafeSeg(null), 'x');
+});
+
+ok('app-shared roots use the app slug; default root keeps the legacy CLI slug', () => {
+  assert.equal(
+    resolveOfficeRoot('My Office', { env: {}, config: { workspaceRoot: '/cfg' }, homedir: HOME }),
+    path.join('/cfg', 'MyOffice'));
+  assert.equal(
+    resolveOfficeRoot('My Office', { env: {}, config: {}, homedir: HOME }),
+    path.join(HOME, '.autodev', 'offices', 'My-Office'));
+});
+
+// Sticky lookup across known roots, on real temp dirs.
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-sticky-'));
+  const cur = path.join(tmp, 'new-root');
+  const old1 = path.join(tmp, 'old-root-1');
+  const old2 = path.join(tmp, 'old-root-2');
+  const home = path.join(tmp, 'home');
+  for (const d of [cur, old1, old2, home]) fs.mkdirSync(d, { recursive: true });
+  const cfg = { workspaceRoot: cur, workspaceLegacyRoots: [old1, 'relative/legacy', '', old2] };
+  try {
+    ok('sticky: NEW office goes to the current root', () => {
+      assert.equal(resolveOfficeRoot('fresh', { env: {}, config: cfg, homedir: home, ...quiet }), path.join(cur, 'fresh'));
+    });
+    ok('sticky: office in a legacy root stays there', () => {
+      fs.mkdirSync(path.join(old2, 'existing'), { recursive: true });
+      assert.equal(resolveOfficeRoot('existing', { env: {}, config: cfg, homedir: home, ...quiet }), path.join(old2, 'existing'));
+    });
+    ok('sticky: earlier legacy root wins over later one', () => {
+      fs.mkdirSync(path.join(old1, 'both'), { recursive: true });
+      fs.mkdirSync(path.join(old2, 'both'), { recursive: true });
+      assert.equal(resolveOfficeRoot('both', { env: {}, config: cfg, homedir: home, ...quiet }), path.join(old1, 'both'));
+    });
+    ok('sticky: current root checked first', () => {
+      fs.mkdirSync(path.join(cur, 'both'), { recursive: true });
+      assert.equal(resolveOfficeRoot('both', { env: {}, config: cfg, homedir: home, ...quiet }), path.join(cur, 'both'));
+    });
+    ok('sticky: office already in the default ~/.autodev/offices stays there', () => {
+      fs.mkdirSync(path.join(home, '.autodev', 'offices', 'old-office'), { recursive: true });
+      assert.equal(
+        resolveOfficeRoot('old-office', { env: {}, config: cfg, homedir: home, ...quiet }),
+        path.join(home, '.autodev', 'offices', 'old-office'));
+    });
+    ok('sticky: env root is the current root; config root then counts as known', () => {
+      const envRoot = path.join(tmp, 'env-root');
+      fs.mkdirSync(path.join(cur, 'in-cfg'), { recursive: true });
+      // the app's config workspaceRoot still holds offices when env overrides it
+      assert.equal(
+        resolveOfficeRoot('in-cfg', { env: { AUTODEV_WORKSPACE_ROOT: envRoot }, config: cfg, homedir: home, ...quiet }),
+        path.join(cur, 'in-cfg'));
+      assert.equal(
+        resolveOfficeRoot('new-one', { env: { AUTODEV_WORKSPACE_ROOT: envRoot }, config: cfg, homedir: home, ...quiet }),
+        path.join(envRoot, 'new-one'));
+      fs.mkdirSync(path.join(old1, 'in-old'), { recursive: true });
+      assert.equal(
+        resolveOfficeRoot('in-old', { env: { AUTODEV_WORKSPACE_ROOT: envRoot }, config: cfg, homedir: home, ...quiet }),
+        path.join(old1, 'in-old'));
+    });
+    ok('sticky: a FILE named like the office is not treated as an office', () => {
+      fs.writeFileSync(path.join(old1, 'afile'), 'x');
+      assert.equal(resolveOfficeRoot('afile', { env: {}, config: cfg, homedir: home, ...quiet }), path.join(cur, 'afile'));
+    });
+    ok('sticky: legacy roots only, no current → existing legacy office, else default', () => {
+      const legOnly = { workspaceLegacyRoots: [old2] };
+      assert.equal(resolveOfficeRoot('existing', { env: {}, config: legOnly, homedir: home }), path.join(old2, 'existing'));
+      assert.equal(resolveOfficeRoot('brand-new', { env: {}, config: legOnly, homedir: home }),
+        path.join(home, '.autodev', 'offices', 'brand-new'));
+    });
+    ok('--base-dir bypasses the sticky lookup', () => {
+      assert.equal(resolveOfficeRoot('existing', { baseDir: path.join(tmp, 'explicit'), env: {}, config: cfg, homedir: home }),
+        path.join(tmp, 'explicit'));
+    });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 // userConfig: workspaceRoot is read, and `autodev login` (saveUserConfig) does not
 // wipe the app-written key. os.homedir() honours $HOME on POSIX.
 if (process.platform !== 'win32') {
@@ -113,19 +220,23 @@ if (process.platform !== 'win32') {
   process.env.HOME = tmpHome;
   try {
     const { loadUserConfig, saveUserConfig, userConfigPath } = await import('../out/core/userConfig.js');
-    ok('loadUserConfig reads workspaceRoot; saveUserConfig preserves it', () => {
+    ok('loadUserConfig reads workspaceRoot + legacy roots; saveUserConfig preserves them', () => {
       fs.mkdirSync(path.dirname(userConfigPath()), { recursive: true });
-      fs.writeFileSync(userConfigPath(), JSON.stringify({ workspaceRoot: '/mnt/big/AutoDev', other: 1 }));
+      fs.writeFileSync(userConfigPath(), JSON.stringify({
+        workspaceRoot: '/mnt/big/AutoDev', workspaceLegacyRoots: ['/old/a', 7, '/old/b'], other: 1,
+      }));
       assert.equal(loadUserConfig().workspaceRoot, '/mnt/big/AutoDev');
       saveUserConfig({ baseUrl: 'https://x.test/', token: 'pat_test' });
       const raw = JSON.parse(fs.readFileSync(userConfigPath(), 'utf8'));
       assert.equal(raw.workspaceRoot, '/mnt/big/AutoDev');
+      assert.deepEqual(raw.workspaceLegacyRoots, ['/old/a', 7, '/old/b'], 'saveUserConfig keeps legacy roots verbatim');
       assert.equal(raw.other, 1);
       assert.equal(raw.baseUrl, 'https://x.test');
       assert.equal(raw.token, 'pat_test');
       const cfg = loadUserConfig();
       assert.equal(cfg.workspaceRoot, '/mnt/big/AutoDev');
       assert.equal(cfg.token, 'pat_test');
+      assert.deepEqual(cfg.workspaceLegacyRoots, ['/old/a', '/old/b'], 'non-strings dropped on load');
     });
   } finally {
     process.env.HOME = prevHome;

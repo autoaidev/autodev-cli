@@ -24,6 +24,11 @@ export interface UserConfig {
    * Written by the desktop app's "workspace root" setting; read-only here.
    */
   workspaceRoot?: string;
+  /**
+   * Older absolute roots that still hold offices (app "only use the new folder
+   * for new agents"). Existing offices stay there; read-only here.
+   */
+  workspaceLegacyRoots?: string[];
 }
 
 /** Absolute path to the user login config (~/.autodev/config.json). */
@@ -41,6 +46,9 @@ export function loadUserConfig(): UserConfig {
         baseUrl: typeof obj.baseUrl === 'string' ? obj.baseUrl.replace(/\/+$/, '') : undefined,
         token: typeof obj.token === 'string' ? obj.token : undefined,
         workspaceRoot: typeof obj.workspaceRoot === 'string' ? obj.workspaceRoot : undefined,
+        workspaceLegacyRoots: Array.isArray(obj.workspaceLegacyRoots)
+          ? obj.workspaceLegacyRoots.filter((r): r is string => typeof r === 'string')
+          : undefined,
       };
     }
   } catch { /* missing / unreadable / bad JSON → treat as unconfigured */ }
@@ -65,5 +73,6 @@ export function saveUserConfig(cfg: UserConfig): void {
     token: cfg.token,
   };
   if (cfg.workspaceRoot !== undefined) { clean.workspaceRoot = cfg.workspaceRoot; }
+  if (cfg.workspaceLegacyRoots !== undefined) { clean.workspaceLegacyRoots = cfg.workspaceLegacyRoots; }
   writeFileSecure(file, JSON.stringify(clean, null, 2) + '\n');
 }

@@ -29,6 +29,20 @@ export interface UserConfig {
    * for new agents"). Existing offices stay there; read-only here.
    */
   workspaceLegacyRoots?: string[];
+  /**
+   * Global default runner (provider id, e.g. `grok-acp`) for agents that have no
+   * provider of their own. Written by the desktop app's "Default runner & model"
+   * setting or `autodev defaults --provider`. Precedence: explicit `-p` flag >
+   * the agent's own provider > this > built-in. See core/runnerDefaults.ts.
+   */
+  defaultProvider?: string;
+  /**
+   * Default model for `defaultProvider`'s family (shorthand). '' / absent = the
+   * runner's own default. A non-empty `defaultModels[family]` wins over this.
+   */
+  defaultModel?: string;
+  /** Per-family default model ids (`{ grok: 'grok-4', claude: 'opus' }`). */
+  defaultModels?: Record<string, string>;
 }
 
 /** Absolute path to the user login config (~/.autodev/config.json). */
@@ -49,10 +63,25 @@ export function loadUserConfig(): UserConfig {
         workspaceLegacyRoots: Array.isArray(obj.workspaceLegacyRoots)
           ? obj.workspaceLegacyRoots.filter((r): r is string => typeof r === 'string')
           : undefined,
+        defaultProvider: typeof obj.defaultProvider === 'string' && obj.defaultProvider.trim()
+          ? obj.defaultProvider.trim() : undefined,
+        defaultModel: typeof obj.defaultModel === 'string' && obj.defaultModel.trim()
+          ? obj.defaultModel.trim() : undefined,
+        defaultModels: cleanModelMap(obj.defaultModels),
       };
     }
   } catch { /* missing / unreadable / bad JSON → treat as unconfigured */ }
   return {};
+}
+
+/** Keep only non-empty string entries of a `{ family: modelId }` map; undefined when empty. */
+function cleanModelMap(v: unknown): Record<string, string> | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) { return undefined; }
+  const out: Record<string, string> = {};
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    if (typeof val === 'string' && val.trim()) { out[k.trim().toLowerCase()] = val.trim(); }
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 /** Persist the login config owner-only (0600). Never logged. */
@@ -75,4 +104,32 @@ export function saveUserConfig(cfg: UserConfig): void {
   if (cfg.workspaceRoot !== undefined) { clean.workspaceRoot = cfg.workspaceRoot; }
   if (cfg.workspaceLegacyRoots !== undefined) { clean.workspaceLegacyRoots = cfg.workspaceLegacyRoots; }
   writeFileSecure(file, JSON.stringify(clean, null, 2) + '\n');
+}
+
+/**
+ * Merge-write ONLY the given keys into ~/.autodev/config.json, preserving every
+ * other key (login token, the app's workspaceRoot, …) — the saveUserConfig
+ * key-preserving pattern, but without touching baseUrl/token. A value of
+ * `undefined`, `''` or an empty object REMOVES that key. Refuses (returns false)
+ * to rewrite a file it cannot parse, so a corrupt config never loses the login.
+ * Owner-only (0600) via writeFileSecure.
+ */
+export function updateUserConfig(patch: Record<string, unknown>, file: string = userConfigPath()): boolean {
+  let obj: Record<string, unknown> = {};
+  if (fs.existsSync(file)) {
+    try {
+      const prev = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!prev || typeof prev !== 'object' || Array.isArray(prev)) { return false; }
+      obj = prev as Record<string, unknown>;
+    } catch { return false; }
+  }
+  for (const [k, v] of Object.entries(patch)) {
+    const empty = v === undefined || v === null || v === ''
+      || (typeof v === 'object' && !Array.isArray(v) && Object.keys(v as object).length === 0);
+    if (empty) { delete obj[k]; } else { obj[k] = v; }
+  }
+  const dir = path.dirname(file);
+  if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); }
+  writeFileSecure(file, JSON.stringify(obj, null, 2) + '\n');
+  return true;
 }

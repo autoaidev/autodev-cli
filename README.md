@@ -149,8 +149,9 @@ autodev start . --todo BACKLOG.md   # use a different task file
 autodev start . --force             # bypass the duplicate-loop guard for this workspace
 ```
 
-Flags: `-p, --provider`, `--todo <file>`, `--once`, `--session-name <name>`, `--force`.
-Press **Ctrl+C** to stop gracefully.
+Flags: `-p, --provider`, `-m, --model`, `--todo <file>`, `--once`, `--session-name <name>`, `--force`.
+Press **Ctrl+C** to stop gracefully. The banner prints the resolved runner + model and
+where each came from (see `autodev defaults` below).
 
 > Tasks live under the **`## Todo`** heading in `TODO.md` as `- [ ] task` checkboxes,
 > one per line, run top to bottom. The scaffolded template ships with no example task
@@ -181,8 +182,30 @@ autodev office my-team -p claude-cli   # force one provider for every character
 autodev office my-team --no-watch      # don't keep watching for new characters
 ```
 
-Flags: `--url`, `--token`, `--base-dir <dir>`, `-p/--provider`, `--interval <sec>`, `--no-watch`.
+Flags: `--url`, `--token`, `--base-dir <dir>`, `-p/--provider`, `-m/--model`, `--interval <sec>`, `--no-watch`.
 Press **Ctrl+C** to stop all loops.
+
+### `autodev defaults` / `autodev providers`
+Set the **global default runner + model**, used for agents and office characters that
+have no runner/model of their own. Stored in `~/.autodev/config.json`
+(`defaultProvider`, `defaultModels.<family>`) — the same keys the desktop app's
+**Settings → Default runner & model** writes, so the app and a terminal agree.
+
+```bash
+autodev defaults                               # show
+autodev defaults -p grok-acp -m grok-code-fast # set runner + its model
+autodev defaults -m ""                         # back to the runner's own model
+autodev defaults --clear                       # remove both
+autodev providers                              # every runner: installed? signed in?
+autodev providers --json                       # machine-readable (used by the app)
+```
+
+Precedence — **runner:** `-p` flag > the agent's own provider (workspace
+`.autodev/settings.json` / office character) > `defaultProvider` > built-in
+(`claude-tui` for `start`, `claude-cli` for `office`). **Model:** `--model` flag >
+the agent's own `<family>Model` > `defaultModels[family]` > the runner's own default.
+The default model applies only to runners of the same family and is never written
+into a workspace. With nothing set, behaviour is unchanged.
 
 ### `autodev connect [path]`
 Bind the workspace to a pixel-office endpoint.

@@ -9,6 +9,8 @@ import { fetchJsonAuth, preflight } from '../core/officeAuth';
 import { DEFAULT_BASE_URL, loadUserConfig } from '../core/userConfig';
 import { isUserStopped } from '../core/stopMarker';
 import { prepareOfficeDir, resolveOfficeLocation, safeSeg } from '../core/officeRoot';
+import { mergeSettingsForRoot } from '../core/settingsLoader';
+import { modelKeyForProvider, resolveRunnerProvider, runnerDefaultsFromConfig } from '../core/runnerDefaults';
 
 // ---------------------------------------------------------------------------
 // `autodev office <slug>` — run a WHOLE office with one command.
@@ -40,8 +42,11 @@ const VALID_PROVIDERS = new Set([
   'dummy',
 ]);
 
-function toAutodevProvider(provider?: string): string {
+// Returns '' for an empty/absent provider so the caller can fall through to the
+// user's default runner (core/runnerDefaults) before the built-in claude-cli.
+export function toAutodevProvider(provider?: string): string {
   const p = String(provider ?? '').trim();
+  if (!p) { return ''; }
   if (VALID_PROVIDERS.has(p)) { return p; }
   const l = p.toLowerCase();
   if (l.startsWith('dummy'))    { return 'dummy'; }
@@ -58,6 +63,7 @@ interface RosterAgent {
   name: string;
   isConnected: boolean;
   provider?: string;
+  model?: string;
 }
 
 interface CredentialsData {
@@ -80,6 +86,7 @@ function normalizeRoster(json: unknown): RosterAgent[] {
     name: String(a.name ?? a.slug ?? a.id),
     isConnected: Boolean(a.isConnected ?? (a as { online?: unknown }).online),
     provider: a.provider != null ? String(a.provider) : undefined,
+    model: typeof a.model === 'string' && a.model.trim() ? a.model.trim() : undefined,
   }));
 }
 
@@ -105,11 +112,12 @@ export function officeCommand(program: Command): void {
     .option('--url <baseUrl>', 'Pixel-office base URL (e.g. https://app.pixeloffice.org)', process.env.AUTODEV_SERVER_URL)
     .option('--token <token>', 'Personal-access token (pat_…) minted by the office owner', process.env.AUTODEV_OFFICE_TOKEN ?? process.env.AUTODEV_PAT)
     .option('--base-dir <dir>', 'Office folder for per-character workspaces (default: $AUTODEV_WORKSPACE_ROOT/<slug>, else config workspaceRoot/<slug>, else ~/.autodev/offices/<slug>)')
-    .option('-p, --provider <provider>', 'Force this provider for every character (default: each agent\'s configured provider)')
+    .option('-p, --provider <provider>', 'Force this provider for every character (default: each agent\'s configured provider, else your `autodev defaults` runner, else claude-cli)')
+    .option('-m, --model <model>', 'Force this model for every character (default: each agent\'s model, else your `autodev defaults` model, else the runner\'s own)')
     .option('--interval <seconds>', 'Watcher poll interval for new characters (default 15; 0 disables the watcher)', '15')
     .option('--no-watch', 'Do not keep watching for new characters after the initial launch')
     .action(async (slug: string, opts: {
-      url?: string; token?: string; baseDir?: string; provider?: string; interval: string; watch: boolean;
+      url?: string; token?: string; baseDir?: string; provider?: string; model?: string; interval: string; watch: boolean;
     }) => {
       // Flags (and their env defaults) win; otherwise fall back to the stored
       // `autodev login` config (~/.autodev/config.json), then the prod default URL.
@@ -208,7 +216,15 @@ export function officeCommand(program: Command): void {
             log.error(`  ${a.name}: refused workspace path outside base dir (${resolved})`);
             return;
           }
-          const provider = opts.provider ? toAutodevProvider(opts.provider) : toAutodevProvider(a.provider);
+          // Runner precedence: -p > the character's own provider > the user's
+          // default runner (~/.autodev/config.json, set by the app or
+          // `autodev defaults`) > built-in claude-cli. Matches the app's spawnOffice.
+          const provider = resolveRunnerProvider({
+            flag: toAutodevProvider(opts.provider),
+            agent: toAutodevProvider(a.provider),
+            user: runnerDefaultsFromConfig(loadUserConfig()).provider,
+            builtIn: 'claude-cli',
+          }).provider;
           try {
             fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
             // Fetch this character's credentials → ready-made wsUrl (token+endpoint).
@@ -230,6 +246,12 @@ export function officeCommand(program: Command): void {
             // .autodev/settings.json, installs hooks, wires the office MCP server,
             // grants MCP permissions AND marks the workspace Claude-trusted.
             applyWsUrl(dir, wsUrl);
+            // The character's own model (set in the office) is a per-agent setting:
+            // persist it under the runner's model key, exactly like the app's
+            // spawnOffice writeModel. Empty → left alone, so the child `start` falls
+            // back to the user's default model, then the runner's own.
+            const mKey = modelKeyForProvider(provider);
+            if (mKey && a.model) { mergeSettingsForRoot(dir, { [mKey]: a.model }); }
           } catch (err) {
             log.error(`  ${a.name}: bind failed — ${(err as Error).message}`);
             return;
@@ -237,7 +259,9 @@ export function officeCommand(program: Command): void {
 
           // Spawn the EXISTING start loop as its own process (blocking singleton).
           // AUTODEV_EXIT_WITH_PARENT=1 ⇒ the child reaps itself if we die.
-          const child = spawn(process.execPath, [cliJs, 'start', dir, '-p', provider], {
+          const startArgs = [cliJs, 'start', dir, '-p', provider];
+          if (opts.model && opts.model.trim()) { startArgs.push('--model', opts.model.trim()); }
+          const child = spawn(process.execPath, startArgs, {
             env: { ...process.env, AUTODEV_EXIT_WITH_PARENT: '1' },
             stdio: ['ignore', 'pipe', 'pipe'],
           });

@@ -8,6 +8,9 @@ import { foreignLoopOwner, readPresenceLock } from '../presenceGuard';
 import { TODO_TEMPLATE } from './init';
 import { installHooks, areHooksInstalled } from '../hooksManager';
 import { clearUserStopped } from '../core/stopMarker';
+import { hasExplicitSetting, loadSettingsForRoot } from '../core/settingsLoader';
+import { loadUserConfig } from '../core/userConfig';
+import { modelKeyForProvider, registerRuntimeModel, resolveRunnerModel, resolveRunnerProvider, runnerDefaultsFromConfig } from '../core/runnerDefaults';
 
 const PROVIDERS = ['claude-cli', 'claude-tui', 'copilot-cli', 'copilot-sdk', 'opencode-cli', 'opencode-sdk', 'grok-cli', 'grok-tui', 'grok-acp', 'dummy'] as const;
 
@@ -17,13 +20,14 @@ export function startCommand(program: Command): void {
     .description('Start the autonomous task loop in a workspace directory')
     .option(
       '-p, --provider <provider>',
-      `AI provider: ${PROVIDERS.join(' | ')} (default: .autodev/settings.json, else claude-tui)`,
+      `AI provider: ${PROVIDERS.join(' | ')} (default: .autodev/settings.json, else your \`autodev defaults\` runner, else claude-tui)`,
     )
+    .option('-m, --model <model>', 'Model for this run (default: the workspace\'s <runner>Model, else your `autodev defaults` model, else the runner\'s own default)')
     .option('--todo <file>', 'Path to TODO.md (relative to workspace)', 'TODO.md')
     .option('--once', 'Run until the TODO drains, then exit (default: poll forever)')
     .option('--session-name <name>', 'Display name for this session (opencode --title, copilot --name, shown in pixel-office)')
     .option('--force', 'Start even if another loop already owns this workspace (bypass the duplicate-loop guard)')
-    .action(async (workspacePath: string | undefined, opts: { provider?: string; todo: string; once?: boolean; sessionName?: string; force?: boolean }) => {
+    .action(async (workspacePath: string | undefined, opts: { provider?: string; model?: string; todo: string; once?: boolean; sessionName?: string; force?: boolean }) => {
       const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
       const todoFile = path.resolve(cwd, opts.todo);
 
@@ -112,10 +116,39 @@ export function startCommand(program: Command): void {
         }
       }
 
+      // ── Runner + model resolution (core/runnerDefaults.ts) ─────────────────
+      // provider: -p > workspace settings.json `provider` (only when actually
+      // written there — the loader defaults it) > user default > claude-tui.
+      // model:    --model > workspace <family>Model > user default > runner's own.
+      // The model is applied in-memory per turn (registerRuntimeModel), never
+      // written into settings.json, so a default never hardens per agent.
+      const userDefaults = runnerDefaultsFromConfig(loadUserConfig());
+      const wsSettings = loadSettingsForRoot(cwd);
+      const wsProvider = hasExplicitSetting(cwd, 'provider') ? String(wsSettings.provider ?? '') : '';
+      const resolvedProvider = resolveRunnerProvider({
+        flag: opts.provider, agent: wsProvider, user: userDefaults.provider, builtIn: 'claude-tui',
+      });
+      const mKey = modelKeyForProvider(resolvedProvider.provider);
+      const resolvedModel = resolveRunnerModel({
+        provider: resolvedProvider.provider,
+        flag: opts.model,
+        agent: mKey ? String((wsSettings as unknown as Record<string, unknown>)[mKey] ?? '') : '',
+        userModels: userDefaults.models,
+      });
+      registerRuntimeModel(cwd, { flagModel: opts.model, flagProvider: resolvedProvider.provider });
+
+      const PROVIDER_SRC: Record<string, string> = {
+        flag: '-p flag', agent: '.autodev/settings.json', 'user-default': 'your default runner', 'built-in': 'built-in default',
+      };
+      const MODEL_SRC: Record<string, string> = {
+        flag: '--model flag', agent: '.autodev/settings.json', 'user-default': 'your default model', 'runner-default': 'runner default',
+      };
+
       log.section('🤖 AutoAIDev — Autonomous Task Loop');
       log.info(`autodev-cli v${CLI_VERSION}`);
       log.info(`Workspace : ${cwd}`);
-      log.info(`Provider  : ${opts.provider ?? '(from .autodev/settings.json)'}`);
+      log.info(`Provider  : ${resolvedProvider.provider} (${PROVIDER_SRC[resolvedProvider.source]})`);
+      log.info(`Model     : ${resolvedModel.model ? `${resolvedModel.model} (${MODEL_SRC[resolvedModel.source]})` : 'runner default'}`);
       log.info(`TODO.md   : ${todoFile}`);
       log.plain('');
       log.gray('Press Ctrl+C to stop the loop gracefully.\n');
@@ -148,7 +181,7 @@ export function startCommand(program: Command): void {
       try {
         const options: LoopStartOptions = {
           cwd,
-          ...(opts.provider ? { provider: opts.provider as LoopStartOptions['provider'] } : {}),
+          provider: resolvedProvider.provider as LoopStartOptions['provider'],
           ...(opts.once ? { once: true } : {}),
           log: log.auto,
         };

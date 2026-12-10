@@ -34,6 +34,7 @@ import { DiscordGateway } from './discordGateway';
 import { WebhookPoller } from './webhookPoller';
 import { EmailTaskPoller } from './emailPoller';
 import { resolveConfiguredModel } from './core/modelInfo';
+import { applyRuntimeModel } from './core/runnerDefaults';
 import { loadProjectUserMcp, saveProjectUserMcp, sanitizeRemoteMcpEntries } from './core/projectMcp';
 import { sanitizeRemoteSkills, saveProjectSkills, foldSkillsIntoProfile, providerConsumesSkills } from './core/projectSkills';
 import { applySkillsToSoul } from './connect';
@@ -668,6 +669,9 @@ export class TaskLoopRunner {
     // with the wrong/empty model.
     const effectiveProvider = callbacks.getActiveProvider?.();
     if (effectiveProvider) settings.provider = effectiveProvider;
+    // Same in-memory default/--model fill the dispatcher applies per turn, so the
+    // agent_online `model` badge reports the model actually launched.
+    applyRuntimeModel(settings, settings.provider, callbacks.workspaceRoot);
     const root = callbacks.workspaceRoot;
     if (!root) {
       callbacks.log('No workspace folder open');

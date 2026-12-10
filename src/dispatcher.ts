@@ -6,6 +6,7 @@ import { ProviderId, PROVIDERS } from './providers';
 import { IProcessLauncher } from './core/adapters';
 import { getSessionId, captureAndSaveSessionId, getSessionClearedAt, AGENT_PROFILE_FILE, newMessageOutput, autodevDir } from './sessionState';
 import { loadSettingsForRoot } from './core/settingsLoader';
+import { applyRuntimeModel } from './core/runnerDefaults';
 import { buildClaudeCliCommand, findLatestClaudeSession, probeClaudeSession, setClaudeSessionName } from './providers/claudeCliProvider';
 import { buildCopilotCliCommand, probeCopilotSession } from './providers/copilotCliProvider';
 import { buildOpenCodeCliCommand, getLatestOpenCodeSessionId } from './providers/opencodeCliProvider';
@@ -86,6 +87,9 @@ export async function sendPromptToAi(
     ensureProjectGitignore(root);
 
     const settings = loadSettingsForRoot(root);
+    // Default/--model resolution for roots an `autodev start` registered (no-op
+    // otherwise): fills settings.<family>Model in THIS in-memory copy only.
+    applyRuntimeModel(settings, providerId, root);
 
     // Ensure the OpenCode hooks plugin is installed for opencode providers when
     // hooks are enabled. Without it, opencode emits only the synthetic

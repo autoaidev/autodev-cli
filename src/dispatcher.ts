@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { ensureProjectGitignore } from './core/projectGitignore';
 import { ProviderId, PROVIDERS } from './providers';
 import { IProcessLauncher } from './core/adapters';
 import { getSessionId, captureAndSaveSessionId, getSessionClearedAt, AGENT_PROFILE_FILE, newMessageOutput, autodevDir } from './sessionState';
@@ -35,20 +36,6 @@ export {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-
-
-function ensureProjectGitignore(root: string, entry: string): void {
-  const gitignorePath = path.join(root, '.gitignore');
-  try {
-    let content = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : '';
-    if (content.split('\n').map(l => l.trim()).includes(entry)) { return; }
-    if (content.length > 0 && !content.endsWith('\n')) { content += '\n'; }
-    fs.writeFileSync(gitignorePath, content + `${entry}\n`, 'utf8');
-  } catch { /* ignore */ }
-}
-
-
 
 // ---------------------------------------------------------------------------
 // opencode-cli process-start cooldown
@@ -96,31 +83,7 @@ export async function sendPromptToAi(
     // -replacing the profile filename — that broke when AGENT_PROFILE.md → program.md).
     const messageFile = messageFilePath ?? path.join(root, '.autodev', 'MESSAGE.md');
     autodevDir(root);
-    ensureProjectGitignore(root, '.autodev/');
-    // Sensitive config files that may contain API keys or private server definitions
-    for (const entry of [
-      '.mcp.json', 'opencode.json', '.opencode.json', 'AGENTS.md', 'CLAUDE.md',
-      '.claude/settings.json', '.claude/settings.local.json',
-      '.vscode/mcp.json', '.vscode/settings.json',
-      '.openai.json', '.copilot-instructions.md',
-    ]) {
-      ensureProjectGitignore(root, entry);
-    }
-    // AI-managed task/state files that should not pollute the repo
-    for (const entry of [
-      'TODO.md', 'DONE.md', 'TASKS.md', 'NOTES.md', 'SCRATCHPAD.md', 'JOURNAL.md', 'CONTRACTS.md',
-      '.autodev-journal/', 'media/profile/', 'media/skills/', 'media/templates/',
-      'media/AUTODEV*.md', 'media/SUBAGENT_QUICK_REF.md',
-    ]) {
-      ensureProjectGitignore(root, entry);
-    }
-    // Test/tool artifact output dirs — junk written by QA swarms, Playwright MCP,
-    // and test runners; never source. Keep conservative: only artifact dirs.
-    for (const entry of [
-      '.playwright-mcp/', 'qa/', 'test-results/', 'playwright-report/',
-    ]) {
-      ensureProjectGitignore(root, entry);
-    }
+    ensureProjectGitignore(root);
 
     const settings = loadSettingsForRoot(root);
 

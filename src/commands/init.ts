@@ -4,6 +4,7 @@ import { Command } from 'commander';
 import { log } from '../logger';
 import { SETTINGS_DEFAULTS } from '../core/settingsLoader';
 import { writeFileSecure } from '../core/secureFile';
+import { ensureProjectGitignore } from '../core/projectGitignore';
 import { installHooks, areHooksInstalled } from '../hooksManager';
 import {
   IdeId,
@@ -137,17 +138,12 @@ export function runInit(workspacePath: string | undefined, opts: InitOpts): void
     }
   }
 
-  // Add .autodev/ to .gitignore (covers settings + runtime state).
-  const gitignorePath = path.join(cwd, '.gitignore');
-  const entry = '.autodev/';
-  try {
-    let content = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : '';
-    if (!content.split('\n').map(l => l.trim()).includes(entry)) {
-      if (content.length > 0 && !content.endsWith('\n')) { content += '\n'; }
-      fs.writeFileSync(gitignorePath, content + `${entry}\n`, 'utf8');
-      log.success(`Added ${entry} to .gitignore`);
-    }
-  } catch { /* ignore */ }
+  // Keep AutoDev state, agent CLI folders (.claude/, .grok/) and secret-bearing
+  // config out of git.
+  const added = ensureProjectGitignore(cwd);
+  if (added.length > 0) {
+    log.success(`Added ${added.length} entr${added.length === 1 ? 'y' : 'ies'} to .gitignore (${added.join(', ')})`);
+  }
 
   // Optional IDE launch
   if (opts.ide) {

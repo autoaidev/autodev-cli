@@ -19,6 +19,11 @@ export interface UserConfig {
   baseUrl?: string;
   /** Personal-access token (pat_…) minted by `autodev login`. */
   token?: string;
+  /**
+   * Absolute folder under which office workspaces live (<root>/<office-slug>).
+   * Written by the desktop app's "workspace root" setting; read-only here.
+   */
+  workspaceRoot?: string;
 }
 
 /** Absolute path to the user login config (~/.autodev/config.json). */
@@ -35,6 +40,7 @@ export function loadUserConfig(): UserConfig {
       return {
         baseUrl: typeof obj.baseUrl === 'string' ? obj.baseUrl.replace(/\/+$/, '') : undefined,
         token: typeof obj.token === 'string' ? obj.token : undefined,
+        workspaceRoot: typeof obj.workspaceRoot === 'string' ? obj.workspaceRoot : undefined,
       };
     }
   } catch { /* missing / unreadable / bad JSON → treat as unconfigured */ }
@@ -46,9 +52,18 @@ export function saveUserConfig(cfg: UserConfig): void {
   const file = userConfigPath();
   const dir = path.dirname(file);
   if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); }
-  const clean: UserConfig = {
+  // Keep keys other writers own (e.g. the desktop app's `workspaceRoot`) so an
+  // `autodev login` doesn't silently wipe them.
+  let existing: Record<string, unknown> = {};
+  try {
+    const prev = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (prev && typeof prev === 'object' && !Array.isArray(prev)) { existing = prev; }
+  } catch { /* none / unreadable */ }
+  const clean: Record<string, unknown> = {
+    ...existing,
     baseUrl: cfg.baseUrl ? cfg.baseUrl.replace(/\/+$/, '') : undefined,
     token: cfg.token,
   };
+  if (cfg.workspaceRoot !== undefined) { clean.workspaceRoot = cfg.workspaceRoot; }
   writeFileSecure(file, JSON.stringify(clean, null, 2) + '\n');
 }

@@ -1,4 +1,3 @@
-import * as os from 'os';
 import * as fs from 'fs';
 import * as path from 'path';
 import { URL } from 'url';
@@ -9,6 +8,7 @@ import { applyWsUrl } from '../connect';
 import { fetchJsonAuth, preflight } from '../core/officeAuth';
 import { DEFAULT_BASE_URL, loadUserConfig } from '../core/userConfig';
 import { isUserStopped } from '../core/stopMarker';
+import { resolveOfficeRoot, safeSeg } from '../core/officeRoot';
 
 // ---------------------------------------------------------------------------
 // `autodev office <slug>` — run a WHOLE office with one command.
@@ -83,11 +83,6 @@ function normalizeRoster(json: unknown): RosterAgent[] {
   }));
 }
 
-/** Filesystem-safe path segment (no separators / traversal). */
-function safeSeg(s: string): string {
-  return String(s).replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '') || 'agent';
-}
-
 /** Prefix every line of a child's output with the character name. */
 function pipePrefixed(stream: NodeJS.ReadableStream | null, name: string, sink: (line: string) => void): void {
   if (!stream) { return; }
@@ -109,7 +104,7 @@ export function officeCommand(program: Command): void {
     .description('Run a WHOLE pixel-office: bind + start every character, and auto-start new ones as they appear')
     .option('--url <baseUrl>', 'Pixel-office base URL (e.g. https://app.pixeloffice.org)', process.env.AUTODEV_SERVER_URL)
     .option('--token <token>', 'Personal-access token (pat_…) minted by the office owner', process.env.AUTODEV_OFFICE_TOKEN ?? process.env.AUTODEV_PAT)
-    .option('--base-dir <dir>', 'Root folder for per-character workspaces (default: ~/.autodev/offices/<slug>)')
+    .option('--base-dir <dir>', 'Office folder for per-character workspaces (default: $AUTODEV_WORKSPACE_ROOT/<slug>, else config workspaceRoot/<slug>, else ~/.autodev/offices/<slug>)')
     .option('-p, --provider <provider>', 'Force this provider for every character (default: each agent\'s configured provider)')
     .option('--interval <seconds>', 'Watcher poll interval for new characters (default 15; 0 disables the watcher)', '15')
     .option('--no-watch', 'Do not keep watching for new characters after the initial launch')
@@ -126,10 +121,11 @@ export function officeCommand(program: Command): void {
         process.exit(1);
       }
 
-      const officeSlug = safeSeg(slug);
-      const root = opts.baseDir
-        ? path.resolve(opts.baseDir)
-        : path.join(os.homedir(), '.autodev', 'offices', officeSlug);
+      const root = resolveOfficeRoot(slug, {
+        baseDir: opts.baseDir,
+        config: stored,
+        warn: (m) => log.warn(m),
+      });
       fs.mkdirSync(root, { recursive: true, mode: 0o700 });
 
       // Only an explicit 0 disables the watcher; a malformed value warns and falls

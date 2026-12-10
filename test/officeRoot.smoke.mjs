@@ -6,13 +6,16 @@
 // skipped, relative ones skipped with a ONE-TIME warning; Windows roots
 // (D:\AutoDev) resolve correctly; `autodev login` keeps the app's workspaceRoot /
 // workspaceLegacyRoots; offices are STICKY to whichever known root already holds
-// them; slugs for app-shared roots match the app's officeSanitize.safeSeg.
+// them (custom roots need the .autodev-office marker); a missing custom root is
+// an error, never recreated; slugs for app-shared roots match the app's safeSeg.
 // Run: node test/officeRoot.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveOfficeRoot, safeSeg, appSafeSeg } from '../out/core/officeRoot.js';
+import {
+  resolveOfficeRoot, resolveOfficeLocation, prepareOfficeDir, OFFICE_MARKER, safeSeg, appSafeSeg,
+} from '../out/core/officeRoot.js';
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  \u2713', name); pass++; };
@@ -146,66 +149,134 @@ ok('app-shared roots use the app slug; default root keeps the legacy CLI slug', 
     path.join(HOME, '.autodev', 'offices', 'My-Office'));
 });
 
-// Sticky lookup across known roots, on real temp dirs.
+// Sticky lookup across known roots + the app's .autodev-office marker contract,
+// on real temp dirs.
 {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-sticky-'));
   const cur = path.join(tmp, 'new-root');
   const old1 = path.join(tmp, 'old-root-1');
   const old2 = path.join(tmp, 'old-root-2');
   const home = path.join(tmp, 'home');
-  for (const d of [cur, old1, old2, home]) fs.mkdirSync(d, { recursive: true });
-  const cfg = { workspaceRoot: cur, workspaceLegacyRoots: [old1, 'relative/legacy', '', old2] };
+  const appDefault = path.join(home, '.autodev-app', 'offices');
+  for (const d of [cur, old1, old2, home, appDefault]) fs.mkdirSync(d, { recursive: true });
+  const cfg = { workspaceRoot: cur, workspaceLegacyRoots: [old1, 'relative/legacy', '', old2, appDefault] };
+  const office = (root, slug, { marker = true, file = false } = {}) => {
+    const d = path.join(root, slug);
+    fs.mkdirSync(d, { recursive: true });
+    if (marker) fs.writeFileSync(path.join(d, OFFICE_MARKER), '');
+    if (file) fs.writeFileSync(path.join(d, 'README'), 'x');
+    return d;
+  };
+  const R = (slug, extra = {}) => resolveOfficeRoot(slug, { env: {}, config: cfg, homedir: home, ...quiet, ...extra });
+  const L = (slug, extra = {}) => resolveOfficeLocation(slug, { env: {}, config: cfg, homedir: home, ...quiet, ...extra });
   try {
     ok('sticky: NEW office goes to the current root', () => {
-      assert.equal(resolveOfficeRoot('fresh', { env: {}, config: cfg, homedir: home, ...quiet }), path.join(cur, 'fresh'));
+      assert.deepEqual(L('fresh'), { dir: path.join(cur, 'fresh'), kind: 'new', root: cur });
     });
-    ok('sticky: office in a legacy root stays there', () => {
-      fs.mkdirSync(path.join(old2, 'existing'), { recursive: true });
-      assert.equal(resolveOfficeRoot('existing', { env: {}, config: cfg, homedir: home, ...quiet }), path.join(old2, 'existing'));
+    ok('sticky: marked office in a legacy root stays there', () => {
+      office(old2, 'existing');
+      assert.deepEqual(L('existing'), { dir: path.join(old2, 'existing'), kind: 'existing', root: old2 });
     });
     ok('sticky: earlier legacy root wins over later one', () => {
-      fs.mkdirSync(path.join(old1, 'both'), { recursive: true });
-      fs.mkdirSync(path.join(old2, 'both'), { recursive: true });
-      assert.equal(resolveOfficeRoot('both', { env: {}, config: cfg, homedir: home, ...quiet }), path.join(old1, 'both'));
+      office(old1, 'both'); office(old2, 'both');
+      assert.equal(R('both'), path.join(old1, 'both'));
     });
     ok('sticky: current root checked first', () => {
-      fs.mkdirSync(path.join(cur, 'both'), { recursive: true });
-      assert.equal(resolveOfficeRoot('both', { env: {}, config: cfg, homedir: home, ...quiet }), path.join(cur, 'both'));
+      office(cur, 'both');
+      assert.equal(R('both'), path.join(cur, 'both'));
     });
-    ok('sticky: office already in the default ~/.autodev/offices stays there', () => {
+    ok('marker: UNMARKED dir in a custom/legacy root is not an office', () => {
+      office(old1, 'unmarked', { marker: false, file: true });
+      assert.equal(R('unmarked'), path.join(cur, 'unmarked'));
+    });
+    ok('marker: app default root counts a NON-EMPTY unmarked dir, not an empty one', () => {
+      office(appDefault, 'app-office', { marker: false, file: true });
+      assert.equal(R('app-office'), path.join(appDefault, 'app-office'));
+      office(appDefault, 'app-empty', { marker: false });
+      assert.equal(R('app-empty'), path.join(cur, 'app-empty'));
+      office(appDefault, 'app-marked');
+      assert.equal(R('app-marked'), path.join(appDefault, 'app-marked'));
+    });
+    ok('sticky: office already in the default ~/.autodev/offices stays there (no marker needed)', () => {
       fs.mkdirSync(path.join(home, '.autodev', 'offices', 'old-office'), { recursive: true });
-      assert.equal(
-        resolveOfficeRoot('old-office', { env: {}, config: cfg, homedir: home, ...quiet }),
-        path.join(home, '.autodev', 'offices', 'old-office'));
+      assert.equal(L('old-office').dir, path.join(home, '.autodev', 'offices', 'old-office'));
+      assert.equal(L('old-office').kind, 'default');
     });
-    ok('sticky: env root is the current root; config root then counts as known', () => {
+    ok('sticky: env root is current; the app config root still holds its offices', () => {
       const envRoot = path.join(tmp, 'env-root');
-      fs.mkdirSync(path.join(cur, 'in-cfg'), { recursive: true });
-      // the app's config workspaceRoot still holds offices when env overrides it
-      assert.equal(
-        resolveOfficeRoot('in-cfg', { env: { AUTODEV_WORKSPACE_ROOT: envRoot }, config: cfg, homedir: home, ...quiet }),
-        path.join(cur, 'in-cfg'));
-      assert.equal(
-        resolveOfficeRoot('new-one', { env: { AUTODEV_WORKSPACE_ROOT: envRoot }, config: cfg, homedir: home, ...quiet }),
-        path.join(envRoot, 'new-one'));
-      fs.mkdirSync(path.join(old1, 'in-old'), { recursive: true });
-      assert.equal(
-        resolveOfficeRoot('in-old', { env: { AUTODEV_WORKSPACE_ROOT: envRoot }, config: cfg, homedir: home, ...quiet }),
-        path.join(old1, 'in-old'));
+      office(cur, 'in-cfg');
+      const env = { AUTODEV_WORKSPACE_ROOT: envRoot };
+      assert.equal(R('in-cfg', { env }), path.join(cur, 'in-cfg'));
+      assert.equal(R('new-one', { env }), path.join(envRoot, 'new-one'));
+      office(old1, 'in-old');
+      assert.equal(R('in-old', { env }), path.join(old1, 'in-old'));
     });
     ok('sticky: a FILE named like the office is not treated as an office', () => {
       fs.writeFileSync(path.join(old1, 'afile'), 'x');
-      assert.equal(resolveOfficeRoot('afile', { env: {}, config: cfg, homedir: home, ...quiet }), path.join(cur, 'afile'));
+      assert.equal(R('afile'), path.join(cur, 'afile'));
     });
     ok('sticky: legacy roots only, no current → existing legacy office, else default', () => {
       const legOnly = { workspaceLegacyRoots: [old2] };
-      assert.equal(resolveOfficeRoot('existing', { env: {}, config: legOnly, homedir: home }), path.join(old2, 'existing'));
-      assert.equal(resolveOfficeRoot('brand-new', { env: {}, config: legOnly, homedir: home }),
-        path.join(home, '.autodev', 'offices', 'brand-new'));
+      assert.equal(R('existing', { config: legOnly }), path.join(old2, 'existing'));
+      assert.deepEqual(L('brand-new', { config: legOnly }),
+        { dir: path.join(home, '.autodev', 'offices', 'brand-new'), kind: 'default', root: path.join(home, '.autodev', 'offices') });
     });
     ok('--base-dir bypasses the sticky lookup', () => {
-      assert.equal(resolveOfficeRoot('existing', { baseDir: path.join(tmp, 'explicit'), env: {}, config: cfg, homedir: home }),
-        path.join(tmp, 'explicit'));
+      assert.deepEqual(L('existing', { baseDir: path.join(tmp, 'explicit') }), { dir: path.join(tmp, 'explicit'), kind: 'base-dir' });
+    });
+
+    // prepareOfficeDir: create/marker/missing-root rules.
+    ok('prepare: NEW office in an existing root is created WITH the marker', () => {
+      const loc = L('created');
+      assert.deepEqual(prepareOfficeDir(loc), { ok: true });
+      assert.ok(fs.statSync(path.join(cur, 'created')).isDirectory());
+      assert.equal(fs.readFileSync(path.join(cur, 'created', OFFICE_MARKER), 'utf8'), '');
+      // …and is then found as an existing office.
+      assert.equal(L('created').kind, 'existing');
+    });
+    ok('prepare: missing current root (unplugged drive) → error, root NOT created', () => {
+      const gone = path.join(tmp, 'unplugged', 'AutoDev');
+      const loc = L('x1', { config: { workspaceRoot: gone } });
+      assert.equal(loc.kind, 'new');
+      const r = prepareOfficeDir(loc);
+      assert.equal(r.ok, false);
+      assert.equal(r.error, `Your workspace folder ${gone} isn't available — is the drive connected? `
+        + 'Change it in the AutoDev app Settings → Workspace folder, or pass --base-dir.');
+      assert.equal(fs.existsSync(gone), false);
+      assert.equal(fs.existsSync(path.join(tmp, 'unplugged')), false);
+    });
+    ok('prepare: missing env root errors the same way', () => {
+      const gone = path.join(tmp, 'no-such-env-root');
+      const r = prepareOfficeDir(L('x2', { env: { AUTODEV_WORKSPACE_ROOT: gone } }));
+      assert.equal(r.ok, false);
+      assert.match(r.error, /isn't available/);
+      assert.equal(fs.existsSync(gone), false);
+    });
+    ok('prepare: unmarked NON-EMPTY dir in the current root is refused, not adopted', () => {
+      office(cur, 'squatter', { marker: false, file: true });
+      const r = prepareOfficeDir(L('squatter'));
+      assert.equal(r.ok, false);
+      assert.match(r.error, /isn't an AutoDev office folder/);
+      assert.equal(fs.existsSync(path.join(cur, 'squatter', OFFICE_MARKER)), false);
+    });
+    ok('prepare: unmarked EMPTY dir in the current root is adopted (marker written)', () => {
+      office(cur, 'empty-one', { marker: false });
+      assert.deepEqual(prepareOfficeDir(L('empty-one')), { ok: true });
+      assert.ok(fs.existsSync(path.join(cur, 'empty-one', OFFICE_MARKER)));
+    });
+    ok('prepare: --base-dir keeps mkdir -p (no marker)', () => {
+      const deep = path.join(tmp, 'a', 'b', 'c');
+      assert.deepEqual(prepareOfficeDir(L('whatever', { baseDir: deep })), { ok: true });
+      assert.ok(fs.statSync(deep).isDirectory());
+      assert.equal(fs.existsSync(path.join(deep, OFFICE_MARKER)), false);
+    });
+    ok('prepare: CLI default root keeps mkdir -p (no marker)', () => {
+      const h2 = path.join(tmp, 'fresh-home');
+      const loc = resolveOfficeLocation('dflt', { env: {}, config: {}, homedir: h2 });
+      assert.equal(loc.kind, 'default');
+      assert.deepEqual(prepareOfficeDir(loc), { ok: true });
+      assert.ok(fs.statSync(path.join(h2, '.autodev', 'offices', 'dflt')).isDirectory());
+      assert.equal(fs.existsSync(path.join(h2, '.autodev', 'offices', 'dflt', OFFICE_MARKER)), false);
     });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

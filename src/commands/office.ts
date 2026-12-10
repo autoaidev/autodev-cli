@@ -8,7 +8,7 @@ import { applyWsUrl } from '../connect';
 import { fetchJsonAuth, preflight } from '../core/officeAuth';
 import { DEFAULT_BASE_URL, loadUserConfig } from '../core/userConfig';
 import { isUserStopped } from '../core/stopMarker';
-import { resolveOfficeRoot, safeSeg } from '../core/officeRoot';
+import { prepareOfficeDir, resolveOfficeLocation, safeSeg } from '../core/officeRoot';
 
 // ---------------------------------------------------------------------------
 // `autodev office <slug>` — run a WHOLE office with one command.
@@ -121,12 +121,17 @@ export function officeCommand(program: Command): void {
         process.exit(1);
       }
 
-      const root = resolveOfficeRoot(slug, {
+      const loc = resolveOfficeLocation(slug, {
         baseDir: opts.baseDir,
         config: stored,
         warn: (m) => log.warn(m),
       });
-      fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+      const prepared = prepareOfficeDir(loc);
+      if (!prepared.ok) {
+        log.error(prepared.error);
+        process.exit(1);
+      }
+      const root = loc.dir;
 
       // Only an explicit 0 disables the watcher; a malformed value warns and falls
       // back to the default cadence rather than silently turning polling off.

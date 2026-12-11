@@ -280,7 +280,7 @@ export class HarnessEngine {
       this._publish('steer.accepted', ev.task_id, { steer_id: ev.id, mode: ev.mode, delivery: ev.delivery });
     }));
     this._unsubs.push(this.control.onSteerDelivered((ev) => {
-      this._publish('steer.delivered', ev.task_id, { steer_id: ev.id, mode: ev.mode, delivery: ev.delivery });
+      this._publish('steer.delivered', ev.task_id, { steer_id: ev.id, mode: ev.mode, delivery: ev.delivery, ...(ev.reason ? { reason: ev.reason } : {}) });
     }));
 
     const hb = opts.heartbeatMs ?? ENGINE_HEARTBEAT_MS;

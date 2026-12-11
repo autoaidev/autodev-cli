@@ -54,7 +54,11 @@ export interface TaskDeliveredEvent {
 
 export type LifecycleListener = (type: string, payload: Record<string, unknown>) => void;
 export type DeliveredListener = (ev: TaskDeliveredEvent) => void;
-export type SteerDeliveredListener = (ev: { id: string; mode: 'queue' | 'interrupt'; delivery: SteerReceipt['delivery']; task_id: string | null }) => void;
+/**
+ * `delivery:'dropped'` (+ `reason`) = a steer held / buffered for a task that was
+ * cancelled, failed or finished before the steer could reach it.
+ */
+export type SteerDeliveredListener = (ev: { id: string; mode: 'queue' | 'interrupt'; delivery: SteerReceipt['delivery'] | 'dropped'; task_id: string | null; reason?: string }) => void;
 /** Fired when the loop accepted a steer (before it is delivered) — the `steer.accepted` event. */
 export type SteerAcceptedListener = (ev: { id: string; mode: 'queue' | 'interrupt'; delivery: SteerReceipt['delivery']; task_id: string | null }) => void;
 

@@ -7,7 +7,7 @@ import * as readline from 'readline';
 import { spawn } from 'child_process';
 import { URL } from 'url';
 import { Command } from 'commander';
-import { loadSettingsForRoot, mergeSettingsForRoot, whitelistRemoteSettingsUpdate } from '../core/settingsLoader';
+import { loadSettingsForRoot, mergeSettingsForRoot, whitelistRemoteSettingsUpdate, officeDisabledByEnv, NO_OFFICE_ENV } from '../core/settingsLoader';
 import { matchAgentRemovedFrame, REMOVED_TOOL_ERROR, type AgentRemovedInfo } from '../core/agentRemoved';
 import { markUserStopped } from '../core/stopMarker';
 import { resolveConfiguredModel } from '../core/modelInfo';
@@ -159,6 +159,13 @@ export function mcpOperateCommand(program: Command): void {
     .option('--skill-update', 'Honor skill_update frames: sync remote-supplied Claude Code skills into the workspace (.claude/skills/<slug>/SKILL.md; live-reloads, no relaunch).')
     .action(async (workspacePath: string | undefined, opts: { url?: string; key?: string; socket?: boolean; fileBrowser?: boolean; git?: boolean; vnc?: boolean; rdp?: boolean; mcpUpdate?: boolean; skillUpdate?: boolean; httpPort?: number; httpHost?: string }) => {
       const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
+      // `harness serve --no-office` runs (and their provider children) must not
+      // reach the office with the agent key, even when the workspace is bound.
+      if (officeDisabledByEnv()) {
+        process.stderr.write(`autodev mcp-operate: the office is disabled for this run (${NO_OFFICE_ENV}=1, \`harness serve --no-office\`).\n`);
+        process.exit(1);
+        return;
+      }
       let settings = loadSettingsForRoot(cwd);
       const endpoint = opts.url || officeMcpUrl(settings.serverBaseUrl);
       const key = opts.key || settings.serverApiKey || '';

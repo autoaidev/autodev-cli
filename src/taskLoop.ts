@@ -9,7 +9,7 @@ import { buildPrompt } from './prompt';
 import { rebuildProfile } from './messageBuilder';
 import { writeMessageFile } from './messageBuilder';
 import { WebhookClient, WebhookEvent, sendDiscordBotMessage } from './webhook';
-import { loadSettingsForRoot, AutodevSettings, applyLoopResumeDefault, settingsWritePath, mergeSettingsForRoot, whitelistRemoteSettingsUpdate } from './core/settingsLoader';
+import { loadSettingsForRoot, officeDisabledByEnv, AutodevSettings, applyLoopResumeDefault, settingsWritePath, mergeSettingsForRoot, whitelistRemoteSettingsUpdate } from './core/settingsLoader';
 import { loadControlSpec, isGateActive, runVerify, isMechanicalFailure, matchesAnyGlob, ControlSpec } from './core/controlSpec';
 import { appendJournalRow } from './journal';
 import { IFileWatcher, IDisposable, IProcessLauncher } from './core/adapters';
@@ -359,6 +359,15 @@ export interface LoopCallbacks {
 }
 
 /** One running-task cancel in flight (§3.5). Exactly one at a time. */
+/** Global cap on harness steers held for not-yet-running tasks (plan §6: 100 pending steers). */
+export const HELD_STEERS_MAX = 100;
+
+/** A harness steer held for a task that is not running yet. */
+interface HeldSteer { id: string; text: string; mode: 'queue' | 'interrupt'; onDelivered?: () => void }
+
+/** Target info on a turn-boundary-buffered harness steer (so it can be dropped with its task). */
+interface PendingSteerMeta { taskId: string; steerId: string; mode: 'queue' | 'interrupt'; userAck?: () => void }
+
 interface CancelRecord {
   taskId: string;
   text: string;
@@ -761,13 +770,17 @@ export class TaskLoopRunner implements LoopControl {
     }
   }
 
-  /** Harness pause (P2): reason while a client asked the loop to stop picking tasks. */
+  /**
+   * Harness pause (P2): reason while a client asked the loop to stop picking
+   * tasks. ONLY resume() clears it — a rate-limit auto-resume (retry()), an
+   * office `/resume` and an in-process restart all leave the loop parked.
+   */
   private _userPause: string | null = null;
 
   /**
    * Harness `POST /v1/agent/pause`: stop picking new tasks. Takes effect at the
    * next turn boundary (a running turn finishes first); the loop then parks in
-   * `paused` until resume() / `/resume`.
+   * `paused` until resume().
    */
   pause(reason = 'paused by client'): void {
     if (this._state !== 'running' && this._state !== 'paused') { return; }
@@ -775,7 +788,7 @@ export class TaskLoopRunner implements LoopControl {
     this._wakeIdleSleep();
   }
 
-  /** Undo pause(); also resumes a rate-limit / reauth pause (same as `/resume`). */
+  /** Undo pause() — the only way to clear it; also resumes a rate-limit / reauth pause. */
   resume(): void {
     this._userPause = null;
     if (this._state === 'paused') { this.retry(); }
@@ -787,7 +800,6 @@ export class TaskLoopRunner implements LoopControl {
   /** Resume the loop after a rate-limit pause. Clears the scheduled timer. */
   retry(): void {
     if (this._state !== 'paused') { return; }
-    this._userPause = null;
     this._retryScheduler.clear();
     this._resumeAt = undefined;
     this._pauseReason = null;
@@ -806,7 +818,6 @@ export class TaskLoopRunner implements LoopControl {
     }
 
     this._cb = callbacks;
-    this._userPause = null;
     this._iterations = 0;
     this._removedFromOffice = false;
     this._compactedTaskLines.clear();
@@ -841,7 +852,7 @@ export class TaskLoopRunner implements LoopControl {
 
     const settings = loadSettingsForRoot(callbacks.workspaceRoot);
     if (callbacks.todoPath) settings.todoPath = callbacks.todoPath;
-    if (callbacks.noOffice) { settings.wsUrl = ''; settings.serverBaseUrl = ''; settings.serverApiKey = ''; settings.webhookSlug = ''; }
+    if (callbacks.noOffice || officeDisabledByEnv()) { settings.wsUrl = ''; settings.serverBaseUrl = ''; settings.serverApiKey = ''; settings.webhookSlug = ''; }
     // Honor the runtime `-p <provider>` flag when reporting presence. The SDK
     // resolves the EFFECTIVE provider (explicit `-p` option → settings.json →
     // 'claude-tui' default) and exposes it via getActiveProvider(), but
@@ -1706,7 +1717,7 @@ export class TaskLoopRunner implements LoopControl {
    *     and wake the idle sleep so it runs at the very next turn boundary rather
    *     than waiting for a poll interval. This is the documented fallback.
    */
-  private async _handleSteer(text: string, onDelivered?: () => void, steerId?: string): Promise<SteerReceipt['delivery'] | 'dropped'> {
+  private async _handleSteer(text: string, onDelivered?: () => void, steerId?: string, meta?: PendingSteerMeta): Promise<SteerReceipt['delivery'] | 'dropped'> {
     const clean = text.trim();
     // Malformed/empty steer: nothing to deliver — treat as terminally handled so
     // the server doesn't keep replaying it.
@@ -1823,7 +1834,7 @@ export class TaskLoopRunner implements LoopControl {
     }
     // Dedup against a server reconnect-replay while it's still buffered.
     if (this._pendingSteers.some(s => s.text === clean)) { onDelivered?.(); return 'buffered'; }
-    this._pendingSteers.push({ text: clean, onDelivered });
+    this._pendingSteers.push({ text: clean, onDelivered, ...(meta ? { meta } : {}) });
     this._cb?.log(`⚡ Steer queued for next turn boundary: "${clean.slice(0, 80)}"`);
     this._wakeIdleSleep();
     return 'buffered';
@@ -1831,7 +1842,38 @@ export class TaskLoopRunner implements LoopControl {
 
   /** Flush steers buffered during a run into TODO at a turn boundary (no active
    *  provider run), so a provider's own TODO rewrite can't clobber them. */
-  private _pendingSteers: Array<{ text: string; onDelivered?: () => void }> = [];
+  private _pendingSteers: Array<{ text: string; onDelivered?: () => void; meta?: PendingSteerMeta }> = [];
+
+  /** Harness steers held for a task that is not running (prepended at its dispatch). Bounded: HELD_STEERS_MAX. */
+  private readonly _heldSteers = new Map<string, HeldSteer[]>();
+
+  /**
+   * A task reached a terminal frame: its held steers can never be delivered —
+   * drop them (steer.delivered{delivery:'dropped', reason}); with `buffered`
+   * (cancelled / failed), also the turn-boundary steers aimed at it, which would
+   * otherwise be flushed into TODO.md as a NEW task. The caller's ack fires so
+   * every transport stops counting the steer as pending.
+   */
+  private _dropSteersFor(taskId: string, reason: string, buffered: boolean): void {
+    const held = this._heldSteers.get(taskId);
+    if (held) {
+      this._heldSteers.delete(taskId);
+      for (const h of held) {
+        try { h.onDelivered?.(); } catch { /* ignore */ }
+        this._emitSteerDelivered(h.id, h.mode, 'dropped', taskId, reason);
+      }
+      this._cb?.log(`⚡ Dropped ${held.length} held steer(s) for ${taskId} (${reason})`);
+    }
+    if (buffered && this._pendingSteers.some((s) => s.meta?.taskId === taskId)) {
+      const keep: typeof this._pendingSteers = [];
+      for (const s of this._pendingSteers) {
+        if (s.meta?.taskId !== taskId) { keep.push(s); continue; }
+        try { s.meta.userAck?.(); } catch { /* ignore */ }
+        this._emitSteerDelivered(s.meta.steerId, s.meta.mode, 'dropped', taskId, reason);
+      }
+      this._pendingSteers = keep;
+    }
+  }
   private async _drainPendingSteers(todoPath: string): Promise<void> {
     if (!this._pendingSteers.length) { return; }
     const batch = this._pendingSteers.splice(0, this._pendingSteers.length);
@@ -2011,12 +2053,26 @@ export class TaskLoopRunner implements LoopControl {
     if (!clean) { throw new Error('steer text is empty'); }
     const id = opts.id || `steer-${crypto.randomBytes(6).toString('hex')}`;
     const running = this._currentTaskId;
-    if (opts.mode === 'interrupt' && running && !this._cancel && (!opts.taskId || opts.taskId === running)) {
-      this._emitSteerAccepted(id, 'interrupt', 'live');
+    const mode: 'queue' | 'interrupt' = opts.mode === 'interrupt' ? 'interrupt' : 'queue';
+    // A steer aimed at a task that is NOT running is held for that task and
+    // prepended when it is dispatched (never flushed as a new TODO task).
+    if (opts.taskId && opts.taskId !== running) {
+      let held = 0;
+      for (const list of this._heldSteers.values()) { held += list.length; }
+      if (held >= HELD_STEERS_MAX) { throw new Error(`too many held steers (${HELD_STEERS_MAX})`); }
+      const list = this._heldSteers.get(opts.taskId) ?? [];
+      list.push({ id, text: clean, mode, onDelivered: opts.onDelivered });
+      this._heldSteers.set(opts.taskId, list);
+      this._emitSteerAccepted(id, mode, 'buffered', opts.taskId);
+      this._cb?.log(`⚡ Steer held for ${opts.taskId} until it is dispatched: "${clean.slice(0, 80)}"`);
+      return { id, delivery: 'buffered' };
+    }
+    if (mode === 'interrupt' && running && !this._cancel) {
+      this._emitSteerAccepted(id, 'interrupt', 'live', running);
       this._beginCancel(running, 'interrupted', { text: clean, steerId: id, onDelivered: opts.onDelivered });
       return { id, delivery: 'live' };
     }
-    const delivery = await this._steerWithEvents(clean, id, opts.mode === 'interrupt' ? 'interrupt' : 'queue', opts.onDelivered);
+    const delivery = await this._steerWithEvents(clean, id, mode, opts.onDelivered, true, opts.taskId);
     if (delivery === 'dropped') { throw new Error('steer dropped: no TODO path for this loop'); }
     return { id, delivery };
   }
@@ -2113,35 +2169,38 @@ export class TaskLoopRunner implements LoopControl {
     text: string, id: string | undefined, mode: 'queue' | 'interrupt', onDelivered?: () => void,
     /** false for an interrupt's fallback delivery: steer() already emitted steer.accepted. */
     emitAccepted = true,
+    /** Harness target task (steer.* events carry it; a buffered steer is dropped with it). */
+    taskId?: string,
   ): Promise<SteerReceipt['delivery'] | 'dropped'> {
     let delivery: SteerReceipt['delivery'] | 'dropped' | null = null;
     let pending = false;
     const emit = (): void => {
       if (delivery === 'dropped' || delivery === null) { return; }
-      this._emitSteerDelivered(id ?? '', mode, delivery);
+      this._emitSteerDelivered(id ?? '', mode, delivery, taskId);
     };
     const ack = (): void => {
       try { onDelivered?.(); } finally { if (delivery === null) { pending = true; } else { emit(); } }
     };
-    delivery = await this._handleSteer(text, ack, id);
+    const meta = taskId ? { taskId, steerId: id ?? '', mode, userAck: onDelivered } : undefined;
+    delivery = await this._handleSteer(text, ack, id, meta);
     // steer.accepted strictly before steer.delivered (an ack that fired inside
     // _handleSteer is held in `pending` until here).
-    if (delivery !== 'dropped' && emitAccepted) { this._emitSteerAccepted(id ?? '', mode, delivery); }
+    if (delivery !== 'dropped' && emitAccepted) { this._emitSteerAccepted(id ?? '', mode, delivery, taskId); }
     if (pending) { emit(); }
     return delivery;
   }
 
-  private _emitSteerAccepted(id: string, mode: 'queue' | 'interrupt', delivery: SteerReceipt['delivery']): void {
+  private _emitSteerAccepted(id: string, mode: 'queue' | 'interrupt', delivery: SteerReceipt['delivery'], taskId?: string): void {
     if (!this._steerAcceptedListeners.size) { return; }
-    const ev = { id, mode, delivery, task_id: this._currentTaskId ?? null };
+    const ev = { id, mode, delivery, task_id: taskId ?? this._currentTaskId ?? null };
     for (const l of [...this._steerAcceptedListeners]) {
       try { l(ev); } catch (err) { this._cb?.log(`steer accepted listener threw: ${err}`); }
     }
   }
 
-  private _emitSteerDelivered(id: string, mode: 'queue' | 'interrupt', delivery: SteerReceipt['delivery']): void {
+  private _emitSteerDelivered(id: string, mode: 'queue' | 'interrupt', delivery: SteerReceipt['delivery'] | 'dropped', taskId?: string, reason?: string): void {
     if (!this._steerDeliveredListeners.size) { return; }
-    const ev = { id, mode, delivery, task_id: this._currentTaskId ?? null };
+    const ev = { id, mode, delivery, task_id: taskId ?? this._currentTaskId ?? null, ...(reason ? { reason } : {}) };
     for (const l of [...this._steerDeliveredListeners]) {
       try { l(ev); } catch (err) { this._cb?.log(`steer delivered listener threw: ${err}`); }
     }
@@ -3559,6 +3618,15 @@ export class TaskLoopRunner implements LoopControl {
         try { messageFile = writeMessageFile(this._workspaceRoot, combined); } catch { /* keep original */ }
         prompt = combined;
       }
+      // Harness steers held for THIS task while it was queued: prepend them to
+      // its dispatch (acked once the prompt is sent).
+      const heldTaken: HeldSteer[] = (task.id && !cliIsRunning && !watchingInProgress) ? [...(this._heldSteers.get(task.id) ?? [])] : [];
+      if (heldTaken.length && this._workspaceRoot) {
+        const notes = heldTaken.map((h) => `- ${h.text}`).join('\n');
+        const combined = `⚡ STEER — the operator left ${heldTaken.length > 1 ? 'these notes' : 'this note'} for this task before it started:\n${notes}\n\nApply ${heldTaken.length > 1 ? 'them' : 'it'} while doing the task below.\n\n---\n${prompt}`;
+        try { messageFile = writeMessageFile(this._workspaceRoot, combined); } catch { /* keep original */ }
+        prompt = combined;
+      }
 
       if (!watchingInProgress) {
         this._cb?.log(`▶ Task [${this._iterations}]: ${task.text}`);
@@ -3618,6 +3686,14 @@ export class TaskLoopRunner implements LoopControl {
             resumeSteer = null; // delivered (A12: never re-queued by the error path)
             try { rs.onDelivered?.(); } catch { /* ignore */ }
             this._emitSteerDelivered(rs.steerId, 'interrupt', 'live');
+          }
+          if (heldTaken.length && task.id && !this.isCancelled(task.id)) {
+            const rest = (this._heldSteers.get(task.id) ?? []).filter((h) => !heldTaken.includes(h));
+            if (rest.length) { this._heldSteers.set(task.id, rest); } else { this._heldSteers.delete(task.id); }
+            for (const h of heldTaken) {
+              try { h.onDelivered?.(); } catch { /* ignore */ }
+              this._emitSteerDelivered(h.id, h.mode, 'buffered', task.id);
+            }
           }
         }
         if (this.isCancelled(task.id)) { await this._finalizeCancelled(todoPath); this._clearCurrentTask(); continue; } // cancel-ok: finalizer
@@ -5490,6 +5566,14 @@ export class TaskLoopRunner implements LoopControl {
 
   /** Local-only lifecycle frame (never sent to the office): e.g. `task_stranded`. */
   private _notifyLocal(event: string, payload?: Record<string, unknown>): void {
+    if ((event === 'task_done' || event === 'task_fail' || event === 'task_cancelled') && payload) {
+      const t = payload['task'] as { id?: unknown } | undefined;
+      const tid = typeof t?.id === 'string' ? t.id : typeof payload['task_id'] === 'string' ? payload['task_id'] as string : '';
+      if (tid) {
+        const cancelled = event === 'task_cancelled' || payload['cancelled'] === true;
+        this._dropSteersFor(tid, event === 'task_done' ? 'task_succeeded' : cancelled ? 'task_cancelled' : 'task_failed', event !== 'task_done');
+      }
+    }
     if (this._lifecycleListeners.size) {
       for (const l of [...this._lifecycleListeners]) {
         try { l(event, { ...(payload ?? {}) }); } catch (err) { this._cb?.log(`lifecycle listener threw: ${err}`); }

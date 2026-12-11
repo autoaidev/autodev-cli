@@ -44,11 +44,16 @@ export interface TokenFileResult {
 export function loadOrCreateTokenFile(file: string): TokenFileResult {
   const abs = path.resolve(file);
   let raw: string | null = null;
-  try { raw = fs.readFileSync(abs, 'utf8'); }
-  catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw new Error(`cannot read token file ${abs}: ${(e as NodeJS.ErrnoException).code ?? 'error'}`);
-    }
+  try {
+    // Never follow a symlink: a planted link could point the token at (or leak
+    // it into) another file. lstat first, then O_NOFOLLOW where available.
+    if (fs.lstatSync(abs).isSymbolicLink()) { throw new Error(`token file ${abs} is a symlink — refusing`); }
+    const fd = fs.openSync(abs, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    try { raw = fs.readFileSync(fd, 'utf8'); } finally { fs.closeSync(fd); }
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === undefined) { throw e; }
+    if (code !== 'ENOENT') { throw new Error(`cannot read token file ${abs}: ${code === 'ELOOP' ? 'is a symlink' : code}`); }
   }
   if (raw === null) {
     const token = generateToken();

@@ -3,11 +3,12 @@
 // process, with the HTTP/SSE harness server attached
 // (docs/HARNESS-API-PLAN.md §3.1, §3.2).
 //
-//   1. root lock: refuse (exit 1) when checkRootLock says another live harness
-//      or office-bound loop owns the root;
+//   1. root lock: refuse (exit 1) when checkRootLock says another live owner
+//      holds the root, then claim .autodev/harness.lock ATOMICALLY (core/rootLock);
 //   2. token: fresh randomBytes(32) base64url, or `--token-file` (read / create 0600);
 //   3. listen: 127.0.0.1:<port> (default 0 = random) and/or `--socket`
-//      (.autodev/harness.sock, 0600). `--socket` alone = socket only;
+//      (.autodev/harness.sock, 0600; a private 0700 runtime/tmp dir when the
+//      root is too deep for sun_path). `--socket` alone = socket only;
 //   4. claim the root: .autodev/harness.json (0600, atomic) + the per-user
 //      registry; re-written with the bus epoch once the engine is live (and on
 //      every in-process loop restart);
@@ -26,11 +27,12 @@ import { log } from '../logger';
 import { AutoDev } from '../sdk';
 import { onShutdown, isShuttingDown, requestShutdown } from '../core/shutdown';
 import {
-  checkRootLock, harnessDiscoveryPath, processIdentity, readHarnessDiscovery, registerHarness,
-  removeHarnessDiscovery, unregisterHarness, writeHarnessDiscovery,
+  acquireRootLock, checkRootLock, harnessDiscoveryPath, processIdentity, registerHarness, removeHarnessDiscovery,
+  rootLockPath, unregisterHarness, writeHarnessDiscovery, type AcquireRootLockResult,
 } from '../core/rootLock';
+import { NO_OFFICE_ENV } from '../core/settingsLoader';
 import { runLoopProcess } from '../commands/start';
-import { HarnessApi, harnessSocketPath } from './api';
+import { HarnessApi, resolveSocketPath } from './api';
 import { HarnessHttpServer } from './server';
 import { generateToken, loadOrCreateTokenFile } from './auth';
 import type { HarnessDiscovery } from './types';
@@ -75,15 +77,6 @@ function parseOrigins(list: string[] | undefined): string[] | null {
 export async function runHarnessServe(workspacePath: string | undefined, opts: HarnessServeOptions): Promise<void> {
   const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
 
-  // ── 1. root lock ───────────────────────────────────────────────────────────
-  const lock = checkRootLock(cwd);
-  if (lock.locked) {
-    fail(lock.by === 'harness'
-      ? `A harness server (pid ${lock.pid}) already owns this workspace (.autodev/harness.json) — refusing to serve a second loop.`
-      : `Another autodev loop (pid ${lock.pid}) already owns this workspace (office presence lock) — refusing to serve.`);
-    return;
-  }
-
   // ── flags ──────────────────────────────────────────────────────────────────
   const portGiven = opts.port !== undefined && opts.port !== null && String(opts.port) !== '';
   const port = portGiven ? Number(opts.port) : 0;
@@ -104,6 +97,36 @@ export async function runHarnessServe(workspacePath: string | undefined, opts: H
     token = generateToken();
   }
 
+  // ── 1. root lock ───────────────────────────────────────────────────────────
+  // checkRootLock for the readable message (harness.json / office presence /
+  // lock file), then the ATOMIC claim of .autodev/harness.lock — before any
+  // listen() or file write, so of N concurrent serves exactly one proceeds.
+  const lock = checkRootLock(cwd);
+  if (lock.locked) {
+    fail(lock.by === 'ws-presence'
+      ? `Another autodev loop (pid ${lock.pid}) already owns this workspace (office presence lock) — refusing to serve.`
+      : lock.by === 'loop'
+        ? `Another autodev loop (pid ${lock.pid}) already owns this workspace (.autodev/harness.lock) — refusing to serve.`
+        : `A harness server (pid ${lock.pid}) already owns this workspace (.autodev/harness.json) — refusing to serve a second loop.`);
+    return;
+  }
+  let claim: AcquireRootLockResult;
+  try { claim = acquireRootLock(cwd, 'harness'); }
+  catch (e) { fail(`could not claim ${rootLockPath(cwd)}: ${(e as Error).message}`); return; }
+  if (!claim.ok) {
+    const h = claim.holder;
+    fail(h && h.kind === 'loop'
+      ? `Another autodev loop (pid ${h.pid}) already owns this workspace (.autodev/harness.lock) — refusing to serve.`
+      : `A harness server (pid ${h?.pid ?? '?'}) already owns this workspace (.autodev/harness.lock) — refusing to serve a second loop.`);
+    return;
+  }
+  const releaseLock = claim.release;
+  process.on('exit', releaseLock);
+
+  // `--no-office` reaches every child too (provider CLIs and their
+  // `autodev mcp-operate` bridges honour AUTODEV_NO_OFFICE).
+  if (opts.office === false) { process.env[NO_OFFICE_ENV] = '1'; }
+
   // ── 3. API + server ────────────────────────────────────────────────────────
   const api = new HarnessApi({
     handle: () => AutoDev.loop.harness,
@@ -121,10 +144,15 @@ export async function runHarnessServe(workspacePath: string | undefined, opts: H
   const useTcp = !useSocket || portGiven;
   try {
     fs.mkdirSync(path.join(cwd, '.autodev'), { recursive: true });
-    if (useSocket) { await server.listenSocket(harnessSocketPath(cwd)); }
+    if (useSocket) {
+      // A deep root would overflow sun_path: fall back to a private 0700 dir.
+      const sp = resolveSocketPath(cwd);
+      await server.listenSocket(sp.path);
+    }
     if (useTcp) { await server.listenTcp(port); }
   } catch (e) {
     await server.close().catch(() => undefined);
+    releaseLock();
     fail(`harness server could not listen: ${(e as Error).message}`);
     return;
   }
@@ -144,21 +172,19 @@ export async function runHarnessServe(workspacePath: string | undefined, opts: H
     cleaned = true;
     try { removeHarnessDiscovery(cwd, pid); } catch { /* ignore */ }
     try { unregisterHarness(cwd, pid); } catch { /* ignore */ }
-    if (server.socket) { try { fs.unlinkSync(server.socket); } catch { /* gone */ } }
+    server.removeOwnSocket();
+    releaseLock();
   };
-  try { writeHarnessDiscovery(cwd, discovery()); }
-  catch (e) { await server.close().catch(() => undefined); fail(`could not write ${harnessDiscoveryPath(cwd)}: ${(e as Error).message}`); return; }
-  // Lost a race with another serve that claimed the root at the same moment?
-  const claimed = readHarnessDiscovery(cwd);
-  if (!claimed || claimed.pid !== pid) {
-    await server.close().catch(() => undefined);
-    fail(`another harness (pid ${claimed?.pid ?? '?'}) claimed this workspace first — refusing to serve.`);
-    return;
-  }
   process.on('exit', cleanup); // synchronous backstop for every exit path
+  try { writeHarnessDiscovery(cwd, discovery()); }
+  catch (e) { await server.close().catch(() => undefined); cleanup(); fail(`could not write ${harnessDiscoveryPath(cwd)}: ${(e as Error).message}`); return; }
   registerHarness({ root: cwd, pid, pidStart, port: server.port, socket: server.socket });
 
   // ── 5. the loop (same path as `autodev start`) ─────────────────────────────
+  // FIRST shutdown step (registered before runLoopProcess adds 'task loop'):
+  // the API stops accepting work (submit / steer / pause / resume → 409) while
+  // the loop tears down; reads and streams keep working until the server closes.
+  onShutdown('harness api stopping', () => { api.markShuttingDown(); });
   await runLoopProcess(cwd, { provider: opts.provider, model: opts.model }, {
     noOffice: opts.office === false,
     onHarness: (h) => {

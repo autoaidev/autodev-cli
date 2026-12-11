@@ -4,7 +4,7 @@ import { Command } from 'commander';
 import { log } from '../logger';
 import { AutoDev, LoopStartOptions } from '../sdk';
 import { CLI_VERSION } from '../version';
-import { checkRootLock } from '../core/rootLock';
+import { acquireRootLockWaiting, checkRootLock } from '../core/rootLock';
 import { TODO_TEMPLATE } from './init';
 import { installHooks, areHooksInstalled } from '../hooksManager';
 import { clearUserStopped } from '../core/stopMarker';
@@ -13,6 +13,9 @@ import { loadUserConfig } from '../core/userConfig';
 import { modelKeyForProvider, registerRuntimeModel, resolveRunnerModel, resolveRunnerProvider, runnerDefaultsFromConfig } from '../core/runnerDefaults';
 import type { HarnessHandle } from '../harness/engine';
 import { installShutdownSignals, onShutdown, requestShutdown, shutdownTimeoutMs } from '../core/shutdown';
+
+/** How long `start` waits for a live root-lock holder to go away before refusing. */
+export const ROOT_LOCK_WAIT_MS = 5_000;
 
 const PROVIDERS = ['claude-cli', 'claude-tui', 'copilot-cli', 'copilot-sdk', 'opencode-cli', 'opencode-sdk', 'grok-cli', 'grok-tui', 'grok-acp', 'dummy'] as const;
 
@@ -51,7 +54,7 @@ export function startCommand(program: Command): void {
           log.gray('  Run `autodev start --force` to take over anyway.');
           process.exit(0);
         }
-        if (lock.locked) {
+        if (lock.locked && lock.by === 'harness') {
           // A harness server owns the root: refuse with a non-zero code (nothing
           // has started yet, so no shutdown path is needed — just end the action).
           log.error(`✖ A harness server (pid ${lock.pid}) already owns this workspace (.autodev/harness.json) — refusing to start a second loop.`);
@@ -61,7 +64,28 @@ export function startCommand(program: Command): void {
         }
       }
 
-      await runLoopProcess(cwd, opts);
+      // The atomic root lock (.autodev/harness.lock, shared with `harness serve`):
+      // a plain no-office loop holds it too, so two loops can never run on one
+      // root. A live holder gets ~5 s to go away (an app restart's previous loop
+      // still tearing down); a crashed holder is stale (dead pid / identity) and
+      // taken over. Released on every exit path (shutdown step + 'exit' backstop).
+      const claim = await acquireRootLockWaiting(cwd, 'loop', opts.force ? 0 : ROOT_LOCK_WAIT_MS);
+      if (!claim.ok) {
+        const who = claim.holder ? `${claim.holder.kind === 'harness' ? 'A harness server' : 'Another autodev loop'} (pid ${claim.holder.pid})` : 'Another process';
+        if (!opts.force) {
+          log.error(`✖ ${who} already owns this workspace (.autodev/harness.lock) — refusing to start a second loop.`);
+          log.gray('  Stop it first, or run `autodev start --force` to start anyway.');
+          process.exitCode = 1;
+          return;
+        }
+        log.warn(`⚠ --force: ${who} holds .autodev/harness.lock — starting without the root lock.`);
+      }
+      const releaseLock = claim.ok ? claim.release : () => {};
+      process.on('exit', releaseLock);
+
+      await runLoopProcess(cwd, opts, {
+        afterShutdownSetup: () => { onShutdown('root lock', () => releaseLock()); },
+      });
     });
 }
 

@@ -124,6 +124,20 @@ try {
     assert.equal(s1b.json.steer.id, s1.json.steer.id);
     assert.equal(s1b.json.steer.duplicate, true);
     await all.waitFor((e) => e.event === 'steer.accepted' && e.data.data.steer_id === s1.json.steer.id, 10_000, 'steer.accepted (queue)');
+    // Idempotency keys are per task; a steer for a QUEUED task is held for it
+    // (events stamped with that task) and dropped when the task is cancelled.
+    const H = (await api.post('/v1/tasks', { text: 'queued behind C [dummy:hang 60000]' })).json.task.id;
+    const sh = await api.post(`/v1/tasks/${H}/steer`, { text: 'note for H', idempotency_key: 'st-1' });
+    assert.equal(sh.status, 202, sh.text);
+    assert.notEqual(sh.json.steer.id, s1.json.steer.id, 'same key on another task = a new steer');
+    assert.equal(sh.json.steer.duplicate, false);
+    const acc = await all.waitFor((e) => e.event === 'steer.accepted' && e.data.data.steer_id === sh.json.steer.id, 10_000, 'steer.accepted (held)');
+    assert.equal(acc.data.task_id, H);
+    await api.post(`/v1/tasks/${H}/cancel`, {});
+    const drop = await all.waitFor((e) => e.event === 'steer.delivered' && e.data.data.steer_id === sh.json.steer.id, 10_000, 'held steer dropped');
+    assert.equal(drop.data.task_id, H);
+    assert.equal(drop.data.data.delivery, 'dropped');
+    assert.equal(drop.data.data.reason, 'task_cancelled');
     const turnsBefore = all.events.filter((e) => e.event === 'turn.started' && e.data.task_id === C).length;
     const s2 = await api.post(`/v1/tasks/${C}/steer`, { text: 'use port 8081 instead', mode: 'interrupt' });
     assert.equal(s2.status, 202, s2.text);

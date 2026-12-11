@@ -41,7 +41,8 @@ export interface HarnessRegistryEntry {
 
 export type RootLockStatus =
   | { locked: false }
-  | { locked: true; by: 'harness' | 'ws-presence'; pid: number };
+  /** `loop` = a plain `autodev start` holding .autodev/harness.lock (no harness server). */
+  | { locked: true; by: 'harness' | 'ws-presence' | 'loop'; pid: number };
 
 export interface RootLockOptions {
   /** Our own pid (never a foreign owner). Default: process.pid. */
@@ -54,6 +55,11 @@ export interface RootLockOptions {
 
 export function harnessDiscoveryPath(root: string): string {
   return path.join(root, '.autodev', 'harness.json');
+}
+
+/** The atomic root lock (`harness serve` AND `start` claim it; see acquireRootLock). */
+export function rootLockPath(root: string): string {
+  return path.join(root, '.autodev', 'harness.lock');
 }
 
 export function harnessRegistryPath(): string {
@@ -145,13 +151,143 @@ export function removeHarnessDiscovery(root: string, ownPid: number): boolean {
   try { fs.unlinkSync(harnessDiscoveryPath(root)); return true; } catch { return false; }
 }
 
+// ── atomic root lock (.autodev/harness.lock) ────────────────────────────────
+//
+// One file, claimed atomically BEFORE a loop or harness server starts doing
+// anything: the content (pid + start identity + kind) is written to a private
+// temp file which is then hard-linked to the lock name — link() fails with
+// EEXIST when another process holds it, and the lock file never exists
+// half-written. A lock naming a dead process (pid gone, or a recycled pid whose
+// start identity differs) is stale: it is removed under a short-lived takeover
+// mutex (`harness.lock.takeover`, also 'wx') and the claim is retried once, so
+// two contenders can never both "remove the stale lock" and then each take it.
+
+export type RootLockKind = 'harness' | 'loop';
+
+export interface RootLockRecord {
+  v: 1;
+  pid: number;
+  pidStart: string | null;
+  kind: RootLockKind;
+  at: string;
+}
+
+export type AcquireRootLockResult =
+  | { ok: true; release: () => void }
+  | { ok: false; holder: RootLockRecord | null };
+
+/** Takeover mutexes older than this are considered abandoned. */
+export const TAKEOVER_STALE_MS = 10_000;
+const TAKEOVER_WAIT_MS = 3_000;
+
+function sleepSync(ms: number): void {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* best effort */ }
+}
+
+/** Read `.autodev/harness.lock`; null when absent / unreadable / malformed. */
+export function readRootLock(root: string): RootLockRecord | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(rootLockPath(root), 'utf8')) as RootLockRecord;
+    if (!raw || typeof raw !== 'object' || raw.v !== 1 || !Number.isInteger(raw.pid) || raw.pid <= 0) { return null; }
+    return raw;
+  } catch { return null; }
+}
+
+/** Create `file` with `content` atomically (tmp + link). false when it already exists. */
+function linkCreate(file: string, content: string): boolean {
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  writeFileSecure(tmp, content);
+  try {
+    fs.linkSync(tmp, file);
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'EEXIST') { return false; }
+    throw e;
+  } finally {
+    try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+  }
+}
+
+/** Run `fn` holding the takeover mutex (bounded wait). Returns false when it could not be taken. */
+function withTakeover(root: string, fn: () => void): boolean {
+  const m = `${rootLockPath(root)}.takeover`;
+  const until = Date.now() + TAKEOVER_WAIT_MS;
+  for (;;) {
+    let fd: number | null = null;
+    try { fd = fs.openSync(m, 'wx', 0o600); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') { throw e; }
+      try { if (Date.now() - fs.statSync(m).mtimeMs > TAKEOVER_STALE_MS) { fs.unlinkSync(m); continue; } } catch { continue; }
+      if (Date.now() > until) { return false; }
+      sleepSync(25);
+      continue;
+    }
+    try { fs.closeSync(fd); fn(); return true; }
+    finally { try { fs.unlinkSync(m); } catch { /* ignore */ } }
+  }
+}
+
+/**
+ * Claim the root for this process. `ok:false` + the live holder when another
+ * live process holds it (a lock naming us is re-entrant). A stale lock (dead pid
+ * or mismatched start identity, or an unreadable file) is taken over once.
+ * `release()` removes the lock only while it still names this process; it is
+ * idempotent and synchronous (safe in a process 'exit' handler).
+ */
+export function acquireRootLock(root: string, kind: RootLockKind, opts: { selfPid?: number } = {}): AcquireRootLockResult {
+  const selfPid = opts.selfPid ?? process.pid;
+  const file = rootLockPath(root);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const rec: RootLockRecord = { v: 1, pid: selfPid, pidStart: processIdentity(selfPid), kind, at: new Date().toISOString() };
+  const release = (): void => {
+    const cur = readRootLock(root);
+    if (cur && cur.pid === selfPid && cur.pidStart === rec.pidStart) { try { fs.unlinkSync(file); } catch { /* gone */ } }
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (linkCreate(file, JSON.stringify(rec) + '\n')) { return { ok: true, release }; }
+    const cur = readRootLock(root);
+    if (cur && cur.pid === selfPid && cur.pidStart === rec.pidStart) { return { ok: true, release }; }
+    if (cur && isLiveHarness(cur)) { return { ok: false, holder: cur }; }
+    if (attempt === 1) { break; }
+    // Stale (or unreadable): remove it under the takeover mutex, re-checking
+    // that it is STILL the same stale file (inode) before unlinking.
+    let ino: number | null = null;
+    try { ino = fs.statSync(file).ino; } catch { ino = null; }
+    const took = withTakeover(root, () => {
+      try {
+        const st = fs.statSync(file);
+        const again = readRootLock(root);
+        if (st.ino === ino && !(again && isLiveHarness(again))) { fs.unlinkSync(file); }
+      } catch { /* gone already */ }
+    });
+    if (!took) { break; }
+  }
+  const holder = readRootLock(root);
+  return { ok: false, holder: holder && isLiveHarness(holder) ? holder : null };
+}
+
+/**
+ * acquireRootLock, retried every 100 ms for up to `waitMs` while a LIVE holder
+ * has it (e.g. the previous loop of an app restart still tearing down).
+ */
+export async function acquireRootLockWaiting(root: string, kind: RootLockKind, waitMs: number): Promise<AcquireRootLockResult> {
+  const until = Date.now() + Math.max(0, waitMs);
+  for (;;) {
+    const r = acquireRootLock(root, kind);
+    if (r.ok || Date.now() >= until) { return r; }
+    await new Promise((res) => setTimeout(res, 100));
+  }
+}
+
 // ── root lock ────────────────────────────────────────────────────────────────
 
 /**
  * Is this root owned by another live harness or loop?
  *   - `harness.json` naming a live process (pid + identity) other than us, or
  *   - `ws-presence.lock` naming a live, fresh owner other than us
- *     (presenceGuard.foreignLoopOwner — the existing office guard rule).
+ *     (presenceGuard.foreignLoopOwner — the existing office guard rule), or
+ *   - `.autodev/harness.lock` naming a live process other than us (harness
+ *     serve → by:'harness', plain start → by:'loop').
  */
 export function checkRootLock(root: string, opts: RootLockOptions = {}): RootLockStatus {
   const selfPid = opts.selfPid ?? process.pid;
@@ -159,8 +295,14 @@ export function checkRootLock(root: string, opts: RootLockOptions = {}): RootLoc
   if (h && h.pid !== selfPid && isLiveHarness(h)) {
     return { locked: true, by: 'harness', pid: h.pid };
   }
+  // The office presence guard keeps precedence over the lock file (an
+  // office-bound loop holds both; its duplicate keeps the existing message).
   const wsPid = foreignLoopOwner(readPresenceLock(root), { selfPid, ...(opts.now !== undefined ? { now: opts.now } : {}) });
   if (wsPid !== null) { return { locked: true, by: 'ws-presence', pid: wsPid }; }
+  const lk = readRootLock(root);
+  if (lk && lk.pid !== selfPid && isLiveHarness(lk)) {
+    return { locked: true, by: lk.kind === 'loop' ? 'loop' : 'harness', pid: lk.pid };
+  }
   return { locked: false };
 }
 

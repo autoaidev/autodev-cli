@@ -602,6 +602,21 @@ const SETTINGS_ALIASES: Record<string, keyof AutodevSettings> = {
 };
 
 /** Load settings, preferring `.autodev/settings.json` and falling back to the legacy `.vscode/autodev.json`. */
+/**
+ * `harness serve --no-office` sets this for its own process AND every child it
+ * spawns (provider CLIs, their `autodev mcp-operate` MCP bridges): the run must
+ * not connect to the office even though .autodev/settings.json is bound.
+ * Consumers opt in (the loop, mcp-operate); the loader itself never blanks the
+ * office fields — a load→save writer would otherwise erase the binding on disk.
+ */
+export const NO_OFFICE_ENV = 'AUTODEV_NO_OFFICE';
+
+/** True when AUTODEV_NO_OFFICE is `1`/`true`/`yes`/`on`. */
+export function officeDisabledByEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = String(env[NO_OFFICE_ENV] ?? '').trim().toLowerCase();
+  return v === '1' || v === 'true' || v === 'yes' || v === 'on';
+}
+
 export function loadSettingsForRoot(root: string): AutodevSettings {
   try {
     const file = settingsReadPath(root);

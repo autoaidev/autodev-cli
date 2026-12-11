@@ -16,6 +16,9 @@
 // taken from a client body.
 // ---------------------------------------------------------------------------
 
+import * as crypto from 'crypto';
+import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { HarnessBusError, type EventSink, type SubscribeOptions, type Subscription } from '../core/hookBus';
 import { parseCursor, formatCursor } from './ring';
@@ -201,6 +204,10 @@ export class HarnessApi {
   private readonly _steerPending = new Map<string, number>();
   private _stopping: Promise<void> | null = null;
   private _stopCancel = false;
+  /** When the stop was upgraded to cancel (the cancel wait cap counts from here). */
+  private _stopCancelAt = 0;
+  /** Process shutdown began (core/shutdown.ts): no new work is accepted. */
+  private _shuttingDown = false;
 
   constructor(private readonly _h: HarnessApiHooks) {
     this.origin = _h.origin ?? 'harness';
@@ -248,12 +255,21 @@ export class HarnessApi {
 
   getAgent(): AgentView {
     const h = this._handle();
-    return { ...h.engine.snapshot(), pause_requested: !!this._h.pauseRequested?.(), stopping: this._stopping !== null };
+    return { ...h.engine.snapshot(), pause_requested: !!this._h.pauseRequested?.(), stopping: this.stopping };
   }
 
+  /**
+   * Pause: the loop stops picking new tasks at the next turn boundary (an idle
+   * loop parks at once). 409 invalid_state when the loop is not running
+   * (stopped / stopping) or the agent is stopping.
+   */
   pauseAgent(input: { reason?: unknown } = {}): AgentView {
-    this._handle();
+    const h = this._handle();
     if (!this._h.pause) { throw new HarnessError('invalid_state', 'pause is not supported by this loop'); }
+    if (this.stopping) { throw new HarnessError('invalid_state', 'the agent is stopping'); }
+    let raw: string;
+    try { raw = h.control.snapshot().loop_state; } catch { raw = 'idle'; }
+    if (raw !== 'running' && raw !== 'paused') { throw new HarnessError('invalid_state', `the loop is ${raw === 'idle' ? 'not running' : raw}`); }
     const reason = typeof input.reason === 'string' && input.reason.trim() ? input.reason.trim().slice(0, 200) : 'paused by client';
     this._h.pause(reason);
     return this.getAgent();
@@ -261,7 +277,7 @@ export class HarnessApi {
 
   resumeAgent(): AgentView {
     this._handle();
-    if (this._stopping) { throw new HarnessError('invalid_state', 'the agent is stopping'); }
+    if (this.stopping) { throw new HarnessError('invalid_state', 'the agent is stopping'); }
     if (!this._h.resume) { throw new HarnessError('invalid_state', 'resume is not supported by this loop'); }
     this._h.resume();
     return this.getAgent();
@@ -280,6 +296,7 @@ export class HarnessApi {
     const reason = typeof input.reason === 'string' && input.reason.trim() ? input.reason.trim().slice(0, 200) : 'harness stop';
     if (cancel && !this._stopCancel) {
       this._stopCancel = true;
+      this._stopCancelAt = this._clock();
       if (h && !h.engine.closed) {
         void h.control.cancelCurrent('cancelled_by_client').catch(() => null);
       }
@@ -301,10 +318,17 @@ export class HarnessApi {
   }
 
   /** True once stopAgent was called. */
-  get stopping(): boolean { return this._stopping !== null; }
+  get stopping(): boolean { return this._stopping !== null || this._shuttingDown; }
+
+  /**
+   * Process shutdown started (an EARLY core/shutdown.ts step, before the loop
+   * teardown): from now on submit / steer / resume / pause answer 409
+   * invalid_state ("the agent is stopping"); reads and streams keep working
+   * until the server closes.
+   */
+  markShuttingDown(): void { this._shuttingDown = true; }
 
   private async _drainThenExit(reason: string): Promise<void> {
-    const started = this._clock();
     // Let the HTTP response flush before anything tears the process down.
     await new Promise((r) => setTimeout(r, 50));
     for (;;) {
@@ -314,7 +338,7 @@ export class HarnessApi {
       try { snap = h.control.snapshot(); } catch { break; }
       // Drained: no turn in flight, or the loop is parked (paused / idle / stopping).
       if (!snap.current_task_id || snap.loop_state !== 'running') { break; }
-      if (this._stopCancel && this._clock() - started > STOP_CANCEL_WAIT_MS) { break; }
+      if (this._stopCancel && this._clock() - this._stopCancelAt > STOP_CANCEL_WAIT_MS) { break; }
       await new Promise((r) => setTimeout(r, STOP_DRAIN_POLL_MS));
     }
     this._h.log?.(`harness: stop requested (${reason}) — exiting`);
@@ -337,7 +361,7 @@ export class HarnessApi {
       try { json = JSON.stringify(input.metadata); } catch { throw bad('metadata must be JSON'); }
       if (json.length > METADATA_MAX_BYTES) { throw bad(`metadata exceeds ${METADATA_MAX_BYTES} bytes`); }
     }
-    if (this._stopping) { throw new HarnessError('invalid_state', 'the agent is stopping'); }
+    if (this.stopping) { throw new HarnessError('invalid_state', 'the agent is stopping'); }
     const h = this._handle();
     return h.engine.submit({
       text: input.text,
@@ -374,6 +398,14 @@ export class HarnessApi {
    * §3.3 steer → SteerAccepted (HTTP 202). Idempotent by `idempotency_key`
    * (LRU 2,000 / 24 h); at most STEER_PENDING_MAX undelivered steers
    * (steer_queue_full). The task must exist and not be terminal.
+   *
+   * Targeting (loop side, TaskLoopRunner.steer): a steer for the RUNNING task
+   * takes the engine's steer path (live / durable / turn-boundary buffer); a
+   * steer for a task that is not running is HELD for that task and prepended
+   * when it is dispatched. A held steer — or a buffered one for a task that is
+   * then cancelled / fails — is dropped, reported as
+   * `steer.delivered{delivery:'dropped', reason}`. steer.* events carry the
+   * target task id.
    */
   async steerTask(id: string, input: SteerInput): Promise<SteerAccepted> {
     if (!input || typeof input !== 'object') { throw bad('body must be an object'); }
@@ -381,10 +413,12 @@ export class HarnessApi {
     if (input.text.length > STEER_TEXT_MAX) { throw bad(`text exceeds ${STEER_TEXT_MAX} chars`); }
     const mode = input.mode ?? 'queue';
     if (mode !== 'queue' && mode !== 'interrupt') { throw bad('mode must be queue|interrupt'); }
-    const key = input.idempotency_key;
-    if (key !== undefined && (typeof key !== 'string' || !key || key.length > 256)) { throw bad('idempotency_key must be a 1-256 char string'); }
+    const rawKey = input.idempotency_key;
+    if (rawKey !== undefined && (typeof rawKey !== 'string' || !rawKey || rawKey.length > 256)) { throw bad('idempotency_key must be a 1-256 char string'); }
     const h = this._handle();
     const task = h.registry.require(String(id));
+    // Idempotency keys are scoped per task: the same key on another task is a new steer.
+    const key = rawKey ? `${task.id}\u0000${rawKey}` : undefined;
     if (key) {
       this._pruneSteerIdem();
       const hit = this._steerIdem.get(key);
@@ -398,6 +432,7 @@ export class HarnessApi {
     if (task.state === 'succeeded' || task.state === 'cancelled' || task.state === 'failed') {
       throw new HarnessError('invalid_state', `task ${task.id} is ${task.state}`);
     }
+    if (this.stopping) { throw new HarnessError('invalid_state', 'the agent is stopping'); }
     this._prunePendingSteers();
     if (this._steerPending.size >= STEER_PENDING_MAX) {
       throw new HarnessError('steer_queue_full', `too many undelivered steers (${STEER_PENDING_MAX})`);
@@ -581,7 +616,42 @@ export const HTTP_STATUS: Record<HarnessErrorCode, number> = {
   internal: 500,
 };
 
-/** `.autodev/harness.sock` for a root. */
+/** `.autodev/harness.sock` for a root (the preferred socket path; see resolveSocketPath). */
 export function harnessSocketPath(root: string): string {
   return path.join(root, '.autodev', 'harness.sock');
+}
+
+/** Longest unix socket path (bytes, without the NUL): sun_path is 108 on linux, 104 on macOS/BSD. */
+export function maxSocketPathBytes(platform: NodeJS.Platform = process.platform): number {
+  return platform === 'linux' ? 107 : 103;
+}
+
+/**
+ * Where `--socket` listens. `.autodev/harness.sock` when it fits sun_path;
+ * otherwise `<$XDG_RUNTIME_DIR | os.tmpdir()>/autodev-harness-<sha256(root)[:16]>/harness.sock`
+ * in a directory this user owns with mode 0700 (created if missing; a symlink,
+ * a foreign owner or a group/other-accessible mode is refused). Throws an Error
+ * when no usable path exists. libuv would otherwise silently truncate the path.
+ */
+export function resolveSocketPath(root: string, env: NodeJS.ProcessEnv = process.env): { path: string; fallback: boolean } {
+  const max = maxSocketPathBytes();
+  const preferred = harnessSocketPath(root);
+  if (Buffer.byteLength(preferred) <= max) { return { path: preferred, fallback: false }; }
+  const hash = crypto.createHash('sha256').update(path.resolve(root)).digest('hex').slice(0, 16);
+  const bases = [env['XDG_RUNTIME_DIR'], os.tmpdir()].filter((b): b is string => typeof b === 'string' && path.isAbsolute(b));
+  const errors: string[] = [];
+  for (const b of bases) {
+    const dir = path.join(b, `autodev-harness-${hash}`);
+    const file = path.join(dir, 'harness.sock');
+    if (Buffer.byteLength(file) > max) { errors.push(`${file} is too long`); continue; }
+    try {
+      try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') { throw e; } }
+      const st = fs.lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) { throw new Error(`${dir} is not a plain directory`); }
+      if (typeof process.getuid === 'function' && st.uid !== process.getuid()) { throw new Error(`${dir} is owned by another user`); }
+      if ((st.mode & 0o077) !== 0) { throw new Error(`${dir} must be mode 0700 (is ${(st.mode & 0o777).toString(8)})`); }
+      return { path: file, fallback: true };
+    } catch (e) { errors.push((e as Error).message); }
+  }
+  throw new Error(`no usable unix socket path for ${root}: ${errors.join('; ') || 'no runtime/tmp dir'}`);
 }

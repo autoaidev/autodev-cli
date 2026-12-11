@@ -12,13 +12,20 @@
 //     Last-Event-ID; `: hb <epoch>:<seq>` comment every 15 s; write() false →
 //     pause the bus subscription, 'drain' → resume; stream.reset / overflow come
 //     from the bus; the bus caps subscribers at 32 (→ 503).
+//   * Browsers: `EventSource` cannot send an Authorization header, so consume
+//     the SSE routes with fetch() + a streaming body reader (as the SDK and the
+//     tests do). There is no query-string / cookie token scheme on purpose.
+//   * HEAD works on every GET route (streams answer headers only); 405 carries
+//     an Allow header; a request with more than one Host header is refused.
+//   * A stream ended while its client is not reading (stream.overflow,
+//     shutdown) is destroyed if the end has not flushed within 5 s.
 // ---------------------------------------------------------------------------
 
 import * as fs from 'fs';
 import * as http from 'http';
 import type { Socket } from 'net';
 import { HarnessError } from './registry';
-import { HarnessApi, HarnessNotReadyError, HTTP_STATUS, type EventQuery } from './api';
+import { HarnessApi, HarnessNotReadyError, HTTP_STATUS, maxSocketPathBytes, type EventQuery } from './api';
 import { bearerMatches, hostAllowed, normalizeOrigin, originAllowed } from './auth';
 import type { Subscription } from '../core/hookBus';
 import type { HarnessErrorCode } from './types';
@@ -29,6 +36,10 @@ export const HEADERS_TIMEOUT_MS = 10_000;
 export const REQUEST_TIMEOUT_MS = 30_000;
 export const KEEP_ALIVE_TIMEOUT_MS = 5_000;
 export const MAX_CONNECTIONS = 256;
+/** How often Node checks headers/request timeouts (default 30 s is too coarse for a 10 s budget). */
+export const CONNECTIONS_CHECK_MS = 1_000;
+/** A stream that was ended but never flushed (client not reading) is destroyed after this. */
+export const STREAM_END_FLUSH_MS = 5_000;
 
 export interface HarnessServerOptions {
   api: HarnessApi;
@@ -37,12 +48,17 @@ export interface HarnessServerOptions {
   allowOrigins?: readonly string[];
   heartbeatMs?: number;
   maxBodyBytes?: number;
+  /** Tests: shorter headers / request timeouts (defaults 10 s / 30 s). */
+  headersTimeoutMs?: number;
+  requestTimeoutMs?: number;
   log?: (msg: string) => void;
 }
 
 interface Route {
   method: string;
   re: RegExp;
+  /** Streaming route (SSE / long-poll): HEAD answers headers only. */
+  stream?: 'sse' | 'json';
   run: (ctx: Ctx, m: RegExpExecArray) => Promise<void> | void;
 }
 
@@ -73,7 +89,11 @@ export class HarnessHttpServer {
   private readonly _routes: Route[];
   private _port: number | null = null;
   private _socket: string | null = null;
+  /** Inode of the socket file THIS server created (only that file is ever unlinked). */
+  private _socketIno: number | null = null;
   private _closed = false;
+  private readonly _headersTimeout: number;
+  private readonly _requestTimeout: number;
 
   constructor(o: HarnessServerOptions) {
     this._api = o.api;
@@ -82,6 +102,8 @@ export class HarnessHttpServer {
     this._hbMs = o.heartbeatMs ?? SSE_HEARTBEAT_MS;
     this._maxBody = o.maxBodyBytes ?? MAX_BODY_BYTES;
     this._log = o.log ?? (() => {});
+    this._headersTimeout = o.headersTimeoutMs ?? HEADERS_TIMEOUT_MS;
+    this._requestTimeout = Math.max(o.requestTimeoutMs ?? REQUEST_TIMEOUT_MS, this._headersTimeout);
     this._routes = this._buildRoutes();
   }
 
@@ -91,14 +113,21 @@ export class HarnessHttpServer {
   get openStreams(): number { return this._streams.size; }
 
   private _newServer(): http.Server {
-    const s = http.createServer((req, res) => { void this._handle(req, res); });
-    s.headersTimeout = HEADERS_TIMEOUT_MS;
-    s.requestTimeout = REQUEST_TIMEOUT_MS;
+    const s = http.createServer({ connectionsCheckingInterval: CONNECTIONS_CHECK_MS }, (req, res) => { void this._handle(req, res); });
+    s.headersTimeout = this._headersTimeout;
+    s.requestTimeout = this._requestTimeout;
     s.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
     s.maxConnections = MAX_CONNECTIONS;
-    s.on('clientError', (_err, socket: Socket) => {
-      if (socket.writable) { try { socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); } catch { /* ignore */ } }
-      else { socket.destroy(); }
+    s.on('clientError', (err: NodeJS.ErrnoException, socket: Socket) => {
+      if (!socket.writable) { socket.destroy(); return; }
+      const timeout = err.code === 'ERR_HTTP_REQUEST_TIMEOUT';
+      const body = JSON.stringify({ error: timeout
+        ? { code: 'bad_request', message: 'request timeout' }
+        : { code: 'bad_request', message: 'malformed request' } });
+      const status = timeout ? '408 Request Timeout' : '400 Bad Request';
+      try {
+        socket.end(`HTTP/1.1 ${status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
+      } catch { /* ignore */ }
     });
     this._servers.push(s);
     return s;
@@ -111,6 +140,7 @@ export class HarnessHttpServer {
       s.once('error', reject);
       s.listen({ host: '127.0.0.1', port, exclusive: true }, () => {
         s.off('error', reject);
+        s.on('error', (e) => this._log(`harness server error: ${e.message}`));
         const a = s.address();
         this._port = a && typeof a === 'object' ? a.port : null;
         resolve(this._port ?? 0);
@@ -118,20 +148,41 @@ export class HarnessHttpServer {
     });
   }
 
-  /** Listen on a unix socket (created owner-only, 0600). A stale file is replaced. */
+  /**
+   * Listen on a unix socket (created owner-only, 0600). The caller must hold the
+   * root lock: a leftover socket file at `file` then belongs to a dead previous
+   * owner and is replaced. Refuses a path longer than sun_path (libuv would
+   * truncate it).
+   */
   listenSocket(file: string): Promise<string> {
+    if (Buffer.byteLength(file) > maxSocketPathBytes()) {
+      return Promise.reject(new Error(`socket path too long (${Buffer.byteLength(file)} > ${maxSocketPathBytes()} bytes): ${file}`));
+    }
     const s = this._newServer();
     try { if (fs.lstatSync(file).isSocket()) { fs.unlinkSync(file); } } catch { /* absent */ }
     return new Promise((resolve, reject) => {
+      s.once('error', reject);
+      // The bind happens synchronously inside listen(): the umask is changed for
+      // exactly that call, so no other file this process creates is affected.
       const prev = process.umask(0o177);
-      s.once('error', (e) => { process.umask(prev); reject(e); });
-      s.listen(file, () => {
-        process.umask(prev);
+      try { s.listen(file, () => {
+        s.off('error', reject);
+        s.on('error', (e) => this._log(`harness server error: ${e.message}`));
         try { fs.chmodSync(file, 0o600); } catch { /* non-POSIX */ }
+        try { this._socketIno = fs.lstatSync(file).ino; } catch { this._socketIno = null; }
         this._socket = file;
         resolve(file);
-      });
+      }); } finally { process.umask(prev); }
     });
+  }
+
+  /** Unlink the socket file only if it is still the one this server created (same inode). */
+  removeOwnSocket(): void {
+    if (!this._socket || this._socketIno === null) { return; }
+    try {
+      const st = fs.lstatSync(this._socket);
+      if (st.isSocket() && st.ino === this._socketIno) { fs.unlinkSync(this._socket); }
+    } catch { /* gone */ }
   }
 
   /** End every stream, stop listening, drop idle keep-alive sockets. Idempotent. */
@@ -144,7 +195,7 @@ export class HarnessHttpServer {
       try { s.closeIdleConnections?.(); } catch { /* ignore */ }
       setTimeout(() => { try { s.closeAllConnections?.(); } catch { /* ignore */ } r(); }, 300).unref?.();
     })));
-    if (this._socket) { try { fs.unlinkSync(this._socket); } catch { /* gone */ } }
+    this.removeOwnSocket();
   }
 
   // ── request pipeline ───────────────────────────────────────────────────────
@@ -154,7 +205,9 @@ export class HarnessHttpServer {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     try {
       if (this._closed) { throw new HttpError(503, 'internal', 'server is shutting down', true); }
-      if (!hostAllowed(req.headers.host)) { throw new HttpError(403, 'forbidden', 'host not allowed'); }
+      let hosts = 0;
+      for (let i = 0; i < req.rawHeaders.length; i += 2) { if (req.rawHeaders[i].toLowerCase() === 'host') { hosts++; } }
+      if (hosts !== 1 || !hostAllowed(req.headers.host)) { throw new HttpError(403, 'forbidden', 'host not allowed'); }
       const origin = req.headers.origin;
       if (!originAllowed(origin, this._origins)) { throw new HttpError(403, 'forbidden', 'origin not allowed'); }
       if (typeof origin === 'string') {
@@ -172,7 +225,10 @@ export class HarnessHttpServer {
       }
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       if (url.pathname === '/v1/health') {
-        if (req.method !== 'GET' && req.method !== 'HEAD') { throw new HttpError(405, 'bad_request', 'method not allowed'); }
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          res.setHeader('Allow', 'GET, HEAD');
+          throw new HttpError(405, 'bad_request', 'method not allowed');
+        }
         const h = this._api.health();
         this._json(res, h.ok ? 200 : 503, h);
         return;
@@ -188,16 +244,27 @@ export class HarnessHttpServer {
       if (Number.isFinite(len) && len > this._maxBody) {
         throw new HttpError(413, 'payload_too_large', `body exceeds ${this._maxBody} bytes`, true);
       }
-      let pathMatched = false;
+      const allowed = new Set<string>();
+      const head = req.method === 'HEAD';
       for (const r of this._routes) {
         const m = r.re.exec(url.pathname);
         if (!m) { continue; }
-        pathMatched = true;
-        if (r.method !== req.method) { continue; }
+        allowed.add(r.method);
+        if (r.method === 'GET') { allowed.add('HEAD'); }
+        if (r.method !== req.method && !(head && r.method === 'GET')) { continue; }
+        if (head && r.stream) {
+          // HEAD on a stream: the headers a GET would get, no subscription.
+          res.writeHead(200, { 'Content-Type': r.stream === 'json' ? 'application/json; charset=utf-8' : 'text/event-stream; charset=utf-8' });
+          res.end();
+          return;
+        }
         await r.run(ctx, m);
         return;
       }
-      if (pathMatched) { throw new HttpError(405, 'bad_request', 'method not allowed'); }
+      if (allowed.size) {
+        res.setHeader('Allow', [...allowed].join(', '));
+        throw new HttpError(405, 'bad_request', 'method not allowed');
+      }
       throw new HttpError(404, 'not_found', 'no such endpoint');
     } catch (e) {
       // A refused body is drained (discarded, bounded by requestTimeout) so the
@@ -303,7 +370,7 @@ export class HarnessHttpServer {
         },
       },
       { method: 'GET', re: new RegExp(`^/v1/tasks/${ID}/result$`), run: (c, m) => this._json(c.res, 200, api.taskResult(seg(m[1]))) },
-      { method: 'GET', re: new RegExp(`^/v1/tasks/${ID}/events$`), run: (c, m) => this._sse(c, eventQuery(c), seg(m[1])) },
+      { method: 'GET', stream: 'sse', re: new RegExp(`^/v1/tasks/${ID}/events$`), run: (c, m) => this._sse(c, eventQuery(c), seg(m[1])) },
 
       { method: 'GET', re: /^\/v1\/prompts$/, run: (c) => this._json(c.res, 200, api.listPrompts({ state: c.url.searchParams.getAll('state') })) },
       {
@@ -312,8 +379,8 @@ export class HarnessHttpServer {
         },
       },
 
-      { method: 'GET', re: /^\/v1\/events$/, run: (c) => this._sse(c, eventQuery(c)) },
-      { method: 'GET', re: /^\/v1\/events\.ndjson$/, run: (c) => this._longPoll(c, eventQuery(c)) },
+      { method: 'GET', stream: 'sse', re: /^\/v1\/events$/, run: (c) => this._sse(c, eventQuery(c)) },
+      { method: 'GET', stream: 'json', re: /^\/v1\/events\.ndjson$/, run: (c) => this._longPoll(c, eventQuery(c)) },
 
       {
         method: 'POST', re: /^\/v1\/internal\/prompts$/, run: async (c) => {
@@ -322,7 +389,7 @@ export class HarnessHttpServer {
         },
       },
       {
-        method: 'GET', re: new RegExp(`^/v1/internal/prompts/${ID}/answer$`), run: async (c, m) => {
+        method: 'GET', stream: 'json', re: new RegExp(`^/v1/internal/prompts/${ID}/answer$`), run: async (c, m) => {
           const ac = new AbortController();
           const st = { end: () => ac.abort() };
           this._streams.add(st);
@@ -350,6 +417,14 @@ export class HarnessHttpServer {
       this._streams.delete(st);
       try { sub?.close(); } catch { /* ignore */ }
       try { res.end(); } catch { /* ignore */ }
+      // A client that stopped reading (stream.overflow, shutdown) never lets the
+      // end flush: destroy the socket instead of holding its buffers forever.
+      if (!res.writableFinished) {
+        const t = setTimeout(() => { if (!res.writableFinished) { try { res.destroy(); } catch { /* ignore */ } } }, STREAM_END_FLUSH_MS);
+        t.unref?.();
+        res.once('finish', () => clearTimeout(t));
+        res.once('close', () => clearTimeout(t));
+      }
     };
     const st = { end };
     // Subscribe first: a bad cursor / filter / cap is still a JSON error. Delivery

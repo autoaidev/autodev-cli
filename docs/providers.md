@@ -1,0 +1,196 @@
+# Providers (runners)
+
+A provider is the AI coding CLI that `autodev` drives for each task. Provider CLIs are
+**not bundled**; install the one you use and sign in to it first. `autodev providers` shows
+what this machine has.
+
+| Id | Family | How it runs | Model setting |
+|---|---|---|---|
+| `claude-cli` | claude | Persistent stream-json `claude` client (falls back to `claude -p` per turn) | `claudeModel` |
+| `claude-tui` | claude | Persistent stream-json `claude` client, in process | `claudeModel` |
+| `grok-acp` | grok | Persistent `grok agent … stdio` (ACP) | `grokModel` |
+| `grok-cli` | grok | Persistent ACP if available, else headless `grok` per turn | `grokModel` |
+| `grok-tui` | grok | Persistent ACP if available, else grok in a tmux pane, else headless | `grokModel` |
+| `opencode-cli` | opencode | Persistent (via the SDK/ACP path), else `opencode run` per turn | `opencodeModel` |
+| `opencode-sdk` | opencode | Persistent `opencode acp`, else in-process opencode server | `opencodeModel` |
+| `copilot-cli` | copilot | Persistent Copilot SDK session, else `copilot -p` per turn | `copilotModel` |
+| `copilot-sdk` | copilot | In-process Copilot SDK `LocalSession` | not passed |
+| `dummy` | dummy | In-process fake agent for tests and demos | `dummyModel` |
+
+## Choosing a runner and model
+
+Runner, highest priority first:
+
+1. `-p/--provider` on `start` / `office`
+2. the agent's own provider: `provider` set in `.autodev/settings.json`, or the office
+   character's provider
+3. `defaultProvider` in `~/.autodev/config.json` (`autodev defaults -p …`)
+4. built-in: `claude-tui` for `start`, `init` and the top-level command; `claude-cli` for
+   `office` and `up`
+
+Model:
+
+1. `-m/--model` (ignored if the effective runner is a different family, e.g. after a
+   rate-limit fallback)
+2. the workspace `<family>Model` (`claudeModel`, `grokModel`, …)
+3. `defaultModels[<family>]` in `~/.autodev/config.json`
+4. empty: the runner's own default
+
+The resolved model is applied in memory each turn; it is never written to
+`settings.json`. `autodev office` maps bare family names from the office (`grok`,
+`claude`, …) to `grok-tui`, `claude-cli`, `opencode-cli`, `copilot-cli`.
+
+`autodev models` lists each family's catalog. Grok is fetched live from the xAI models
+API with a static fallback; the rest are static lists. An empty model means the runner
+picks its own default.
+
+## Sessions
+
+Session ids are stored per provider in `.autodev/session-state.json`.
+
+- **`resumeSession`** controls whether the next turn continues the previous session.
+  The schema default is `false`, and the loop turns it on only when the key is missing
+  from `settings.json`. In practice `init`, `connect` and `office` write the full defaults
+  (including `resumeSession: false`), so set it explicitly if you want one evolving
+  session: `autodev config set resumeSession true`, or `autodev resume <id>`.
+- **Grok always resumes**, whatever `resumeSession` says.
+- **`resetSessionEveryNTurns`** (default `0`, off): with resume on, every N tasks the agent
+  writes `SUMMARY.md`, the session id is cleared, and the profile is re-sent.
+
+Persistent providers keep one long-lived process per workspace and send each task as a
+new prompt into it. You can turn persistence off with these env vars (`false`/`0`/`off`/`no`):
+
+| Env var | Affects |
+|---|---|
+| `AUTODEV_CLAUDE_CLI_PERSISTENT` | `claude-cli` |
+| `AUTODEV_GROK_PERSISTENT` | all grok ids (ACP) |
+| `AUTODEV_OPENCODE_ACP` | opencode ACP |
+| `AUTODEV_OPENCODE_CLI_PERSISTENT` | `opencode-cli` |
+| `AUTODEV_COPILOT_CLI_PERSISTENT` | `copilot-cli` |
+
+## Rate limits and fallback
+
+On a rate limit the loop either switches to `fallbackProvider` (default `opencode-cli`,
+only when `fallbackProviderEnabled` is `true`) and puts the task back to todo, or pauses
+until the reported reset time plus 15 minutes (5 minutes if no reset time is given). The
+main provider is restored at the next task boundary.
+
+## Hook events
+
+Every provider ends up writing tool activity to `<workspace>/.autodev/hooks-events.jsonl`,
+which the loop forwards to the office:
+
+- claude: Claude Code hooks in `.claude/settings.json`, running `.autodev/scripts/hook-append.mjs`
+- copilot-cli: hooks in `.github/copilot/settings.json`
+- opencode-cli: plugin at `.opencode/plugins/autodev-hooks.ts`
+- SDK / ACP / grok paths: written directly by the CLI
+
+---
+
+## Claude: `claude-cli`, `claude-tui`
+
+- **Install:** `npm i -g @anthropic-ai/claude-code`, then run `claude` once to log in.
+- **Signed in when:** `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` is set, or
+  `~/.claude/.credentials.json` exists. On macOS the login lives in the Keychain, so the
+  status shows "unknown".
+- **claude-tui** runs one persistent `claude --input-format stream-json` client per
+  workspace (via `@raylin01/claude-client`), with permissions skipped. A steer during a
+  turn is written straight to its stdin.
+- **claude-cli** uses the same persistent client by default. With
+  `AUTODEV_CLAUDE_CLI_PERSISTENT=0` (or if the client library can't load) it runs one
+  `claude --dangerously-skip-permissions [--resume <id>] [--model M] -p …` per turn.
+- **Sessions:** the client's session id is stored after every turn. Transcripts are
+  located under `~/.claude/projects/` (or `$CLAUDE_CONFIG_DIR/projects/`).
+- **Model:** `claudeModel` (e.g. `opus`, `sonnet`, `claude-sonnet-4-5`); a `-1m` suffix is
+  stripped.
+
+## Grok: `grok-acp`, `grok-cli`, `grok-tui`
+
+- **Install:** the `grok` CLI on `PATH` (or `~/.grok/bin/grok`, or `GROK_BIN`). Log in
+  with `grok login`.
+- **Signed in when:** `XAI_API_KEY` or `GROK_API_KEY` is set, or `~/.grok/auth.json` exists.
+- **Persistent ACP** (default for all three ids when `grok agent --help` mentions `stdio`):
+  one `grok agent --always-approve [-m M] --no-leader stdio` per workspace. AutoDev
+  authenticates with the API key when one is in the environment, otherwise with grok's
+  cached token. If ACP fails to start (other than an auth failure), the turn falls back to
+  the headless path.
+- **Headless fallback** (`grok-cli`): `grok --always-approve --cwd <root> --continue
+  --prompt-file <f> --output-format streaming-json`. After 3 failed resumes in a row one
+  turn runs without resume.
+- **tmux fallback** (`grok-tui`): grok runs in a tmux pane launched with
+  `env -u TMUX -u TMUX_PANE TERM=xterm-256color`. Launches are serialized and spaced
+  10 seconds apart (`GROK_TMUX_LAUNCH_SPACING_MS`).
+- **Sessions:** always resumed: the stored id first, else the newest session on disk under
+  `$GROK_HOME/sessions/<encoded cwd>/` (default `~/.grok`). If a resumed session shows no
+  activity, the turn retries once on a fresh session.
+- **Leader mode** (opt-in, `AUTODEV_GROK_LEADER=1`): a per-workspace grok leader daemon
+  plus a keepalive client hold the session warm across loop restarts. Pids are in
+  `.autodev/leader.json`; reap with `autodev leader-stop <root>`. If the leader can't start
+  (e.g. on Windows) the loop continues without it.
+- **Model:** `grokModel`; empty means no `-m`, so the account default applies.
+
+Gotchas:
+
+- **Expired login:** grok auth failures are reported as `reauth_required` and are not
+  retried. Run `grok login` again.
+- **Nested tmux:** without the `env -u TMUX …` prefix, grok started inside tmux exits
+  cleanly after about 11 seconds. AutoDev adds it; do the same if you launch grok yourself
+  from a tmux session.
+- **MCP timeout:** grok ignores `startup_timeout_sec` in its `config.toml`; only the
+  `GROK_MCP_STARTUP_TIMEOUT_SECS` env var works. AutoDev sets it from
+  `mcpStartupTimeoutSec` (default 90) unless you already set it.
+- **False "not installed":** `autodev providers` doesn't look in `~/.grok/bin` and ignores
+  `GROK_HOME`, so grok can show as missing or signed out while the loop runs it fine.
+
+## OpenCode: `opencode-cli`, `opencode-sdk`
+
+- **Install:** `opencode` on `PATH`. Log in with `opencode auth login`.
+- **Signed in when:** `$XDG_DATA_HOME/opencode/auth.json` (default
+  `~/.local/share/opencode/auth.json`) exists; otherwise "unknown", because opencode can
+  run keyless against local models.
+- **opencode-sdk** runs one persistent `opencode acp` per workspace when available
+  (`AUTODEV_OPENCODE_ACP`). The model goes into a merged `.autodev/opencode-acp.json`
+  passed as `OPENCODE_CONFIG`. Otherwise it starts an in-process opencode server on the
+  first free port in 4096–4200.
+- **opencode-cli** routes to the same persistent path by default. With
+  `AUTODEV_OPENCODE_CLI_PERSISTENT=0` it runs `opencode run [-s <id>] [--model M]
+  [--title N] …` per turn, with a 30-second cooldown between process starts. It never uses
+  `--continue`, because that is global rather than per workspace.
+- **Sessions:** the id comes from hook events, else `opencode session list` filtered by
+  workspace path.
+- **Model:** `opencodeModel` in `provider/model` form, e.g. `anthropic/claude-sonnet-4-5`.
+
+Gotchas:
+
+- Free `opencode/*` models return empty output over raw ACP.
+- An `[ERROR]` line on stdout with exit code 0 is treated as a failed turn.
+- On the per-turn path with `resumeSession` off, every turn creates a new opencode session,
+  which bloats `opencode.db`. Turn resume on for long-running agents.
+
+## Copilot: `copilot-cli`, `copilot-sdk`
+
+- **Install:** `npm i -g @github/copilot`, then run `copilot` to log in.
+- **Signed in when:** `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` is set;
+  otherwise "unknown" (the login is in the OS keychain). You can also set
+  `copilotGithubToken` in workspace settings; it is exported as `COPILOT_GITHUB_TOKEN`.
+- **copilot-cli** uses a persistent SDK session by default. With
+  `AUTODEV_COPILOT_CLI_PERSISTENT=0` it runs `copilot --autopilot --yolo --allow-all … -p …`
+  per turn, passing the per-workspace MCP config with
+  `--additional-mcp-config @.autodev/copilot-mcp.json`.
+- **copilot-sdk** loads `@github/copilot/sdk` from the global npm root and runs a
+  `LocalSession` in process.
+
+Gotchas:
+
+- `copilotModel` is not passed on the SDK path, and persistent `copilot-cli` also skips
+  `sessionName` and the per-workspace MCP config. Set `AUTODEV_COPILOT_CLI_PERSISTENT=0`
+  if you need those with `copilot-cli`.
+- `copilot-sdk` keeps history in memory only; a restart starts a fresh conversation.
+- A free Copilot plan answers "No model available", which is treated as a hard failure.
+
+## `dummy`
+
+An in-process fake agent with no binary and no login. It understands a few commands
+(hello, list, read, write, bash, todo, complete, lifecycle), emits deterministic hook
+events, and stores sessions in `.autodev/dummy/sessions/`. It is hidden from
+`autodev providers` unless you pass `--all`.

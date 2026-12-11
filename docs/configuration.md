@@ -1,0 +1,322 @@
+# Configuration
+
+AutoDev reads configuration from three places:
+
+| Where | Scope | Written by |
+|---|---|---|
+| `<workspace>/.autodev/settings.json` | one agent / workspace | `init`, `connect`, `config set`, `resume`, the office, the extension |
+| `~/.autodev/config.json` | the user, all workspaces | `login`, `defaults`, the desktop app |
+| environment variables | the process | you, the desktop app, `autodev office` |
+
+Both JSON files hold secrets (office tokens), and the CLI writes them with mode 0600.
+Don't commit them; `init` adds `.autodev/` to `.gitignore`.
+
+## Workspace settings: `.autodev/settings.json`
+
+Loaded as built-in defaults overlaid with the file. A missing or invalid file means "all
+defaults". The legacy location `.vscode/autodev.json` is still read when
+`.autodev/settings.json` doesn't exist, and the next write migrates it.
+
+When `wsUrl` is set, `serverBaseUrl`, `serverApiKey` and `webhookSlug` are always derived
+from it (`?token=` → `serverApiKey`, `?endpoint=` → `webhookSlug`).
+
+Edit with `autodev config set <key> <value>` (scalars only; see
+[commands.md](commands.md#autodev-config-path)) or by hand.
+
+### Loop
+
+| Key | Default | Meaning |
+|---|---|---|
+| `provider` | `claude-tui` | Runner id. `start` only honors it when it is explicitly in the file |
+| `todoPath` | `""` | Task file; empty = `<workspace>/TODO.md` |
+| `loopInterval` | `30` | Seconds to wait when there are no pending tasks (a pushed task wakes the loop early) |
+| `taskTimeoutMinutes` | `30` | A task times out when `TODO.md` hasn't changed for this long |
+| `retryOnTimeout` | `false` | On timeout, reset the task to `[ ]` instead of failing it |
+| `autoResetPendingTasks` | `true` | Reset `[~]` tasks to `[ ]` when the loop starts |
+| `maxTaskAttempts` | `3` | Turns without the task being checked off before it is force-marked done; `0` = never |
+| `maxProviderRetries` | `10` | Retries (with backoff) after a provider hard failure |
+| `maxStrandRetries` | `3` | Resets of a stranded `[~]` task before it is marked blocked |
+| `resumeSession` | `false` | Continue the previous provider session each turn (see [providers.md](providers.md#sessions)) |
+| `resetSessionEveryNTurns` | `0` | With resume on: write `SUMMARY.md` and start a fresh session every N tasks |
+| `sessionName` | `""` | Display name: opencode `--title`, copilot `--name`, shown in the office |
+| `autoStartLoop` | `false` | The VS Code extension starts the loop on open; `connect` sets it to `true` |
+| `taskCheckInMinutes` | `20` | In the schema; not read by the CLI |
+| `profilePath` | `""` | Set by `init --profile`; not otherwise read by the CLI |
+
+### Periodic actions and profile
+
+| Key | Default | Meaning |
+|---|---|---|
+| `autoCompact` / `autoCompactInterval` | `false` / `5` | Ask the agent to compact every N tasks |
+| `compactEveryNTasks` | `0` | Alternative compact cadence |
+| `pruneTodoEveryNTasks` | `0` | Move `[x]` tasks to `DONE.md` every N tasks |
+| `journalLearnEveryNTasks` | `0` | Journal → lessons review every N tasks |
+| `skillEveryNTasks` / `memoryEveryNTasks` / `summaryEveryNTasks` | `0` | Skill, memory and summary prompts every N tasks |
+| `profileEveryNTasks` | `200` | Re-send the agent profile on resumed sessions every N tasks |
+| `enabledProfileSections` | `[]` | Profile sections to include; empty = all |
+| `customProfileRefs` | `[]` | Extra `@path` references appended to the profile |
+
+`0` disables an `…EveryNTasks` action.
+
+### Provider and model
+
+| Key | Default | Meaning |
+|---|---|---|
+| `claudeModel`, `grokModel`, `opencodeModel`, `copilotModel`, `dummyModel` | `""` | Model per family; empty = the runner's default |
+| `fallbackProvider` | `opencode-cli` | Runner to switch to on a rate limit |
+| `fallbackProviderEnabled` | `false` | Enable that switch |
+| `copilotGithubToken` | `""` | **Secret.** GitHub token, exported as `COPILOT_GITHUB_TOKEN` |
+| `mcpStartupTimeoutSec` | `90` | MCP server startup timeout passed to providers |
+| `cozempicAutoInit` | `false` | Run `cozempic init` for Claude workspaces |
+| `opencodeCacheEnabled`, `opencodeTimeout`, `opencodeChunkTimeout` | `false`, `0`, `0` | In the schema; not read by the CLI |
+
+### Office binding
+
+Written by `connect`, `office`, or the top-level `--connect`/`--setup-url`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `wsUrl` | `""` | **Secret.** `wss://host/ws?token=<api_key>&endpoint=<slug>` |
+| `serverBaseUrl` | `""` | Office origin, derived from `wsUrl` |
+| `serverApiKey` | `""` | **Secret.** Character API key, derived from `wsUrl` |
+| `webhookSlug` | `""` | Character slug, derived from `wsUrl` |
+| `agentId` | `""` | Office agent id (set by the office) |
+| `mcpOnly` | `false` | MCP-only agent (`connect --mcp-only`) |
+| `exportEnabled` / `exportDailyBackup` | `false` | Allow backup upload on request / daily |
+
+### Capabilities exposed to the office
+
+| Key | Default | Meaning |
+|---|---|---|
+| `hooksEnabled` | `false` | Forward hook events (`init` and `connect` set `true`) |
+| `enableFileBrowser` | `false` | Office file-browser panel |
+| `gitEnabled` | `false` | Office git panel and auto-commit |
+| `mcpUpdateEnabled` | `false` | Accept office-pushed MCP config (`mcp_update`) |
+| `skillUpdateEnabled` | `false` | Accept office-pushed skills (`skill_update`) |
+| `vncEnabled`, `vncHost`, `vncPort`, `vncPassword` | `false`, `""`, `5900`, `""` | VNC remote desktop (`vncPassword` is a secret) |
+| `rdpEnabled`, `rdpHost`, `rdpPort`, `rdpUsername`, `rdpPassword`, `rdpDomain`, `rdpGuacWsUrl` | `false`, `""`, `3389`, … | RDP via a Guacamole WebSocket; empty `rdpGuacWsUrl` = `ws://<rdpHost>:4567` |
+| `hooksScope`, `openCodeHooksEnabled` | `project`, `false` | Legacy; ignored |
+
+The office can change only `mcpUpdateEnabled` and `skillUpdateEnabled` remotely (via a
+`settings_update` frame), and only to exactly `true` or `false`.
+
+### Notifications and MCP
+
+| Key | Default | Meaning |
+|---|---|---|
+| `discordToken`, `discordChannelId`, `discordOwners` | `""` | Discord notifications and commands; all three are needed. `discordToken` is a secret |
+| `disabledBuiltinMcp` | `[]` | Built-in MCP servers to drop (only `pixel-office` can actually be disabled) |
+| `mcpServers` | `{}` | Legacy; migrated into `.mcp.json` on the next sync |
+
+Inbound e-mail tasks are configured through the `env` of a `zerolib-email` entry in
+`.mcp.json`, not through settings (`AUTODEV_EMAIL_RECEIVE_TASKS=true`,
+`AUTODEV_EMAIL_ALLOWED_SENDERS`, the `MCP_EMAIL_SERVER_*` IMAP keys). It fails closed: with
+no allowed senders, nothing is accepted.
+
+## User config: `~/.autodev/config.json`
+
+| Key | Written by | Meaning |
+|---|---|---|
+| `baseUrl` | `autodev login` | Pixel-office URL; default `https://app.pixeloffice.org` |
+| `token` | `autodev login` | **Secret.** `pat_` personal access token used by `autodev office` |
+| `defaultProvider` | `autodev defaults -p`, desktop app | Default runner |
+| `defaultModels` | `autodev defaults -m`, desktop app | `{ "<family>": "<model>" }` |
+| `defaultModel` | desktop app | Shorthand model for the default runner's family; `defaults -m` replaces it |
+| `workspaceRoot` | desktop app | Folder where new offices are created (absolute path) |
+| `workspaceLegacyRoots` | desktop app | Older roots still searched for existing offices; never used for new ones |
+
+The CLI reads `workspaceRoot` and `workspaceLegacyRoots` but never writes them. `login`
+and `defaults` keep keys they don't own.
+
+```json
+{
+  "baseUrl": "https://app.pixeloffice.org",
+  "token": "pat_…",
+  "defaultProvider": "grok-acp",
+  "defaultModels": { "grok": "grok-4" },
+  "workspaceRoot": "/home/me/agents",
+  "workspaceLegacyRoots": ["/home/me/old-agents"]
+}
+```
+
+### Office root resolution
+
+`autodev office <slug>` picks the folder for the office in this order:
+
+1. `--base-dir <dir>`: used as-is.
+2. An existing office: the first `<root>/<slug>` that contains the marker file
+   `.autodev-office`, searching the current root (`AUTODEV_WORKSPACE_ROOT`, else
+   `workspaceRoot`), then `workspaceRoot` if the env var overrode it, then each
+   `workspaceLegacyRoots` entry.
+3. An existing `~/.autodev/offices/<slug>`.
+4. A new office at `<current root>/<slug>`, or `~/.autodev/offices/<slug>` when no root is
+   set.
+
+Roots must be absolute; relative values are ignored with a warning. A new office is never
+created if its root folder is missing ("is the drive connected?"), and a non-empty folder
+without the marker is refused.
+
+## Environment variables
+
+### Office and login
+
+| Var | Meaning |
+|---|---|
+| `AUTODEV_SERVER_URL` | Default `--url` for `login` and `office` |
+| `AUTODEV_OFFICE_TOKEN`, `AUTODEV_PAT` | Default `--token` for `office` |
+| `AUTODEV_WORKSPACE_ROOT` | Office root; overrides `workspaceRoot` (absolute path) |
+
+### Loop
+
+| Var | Default | Meaning |
+|---|---|---|
+| `AUTODEV_EXIT_WITH_PARENT` | unset | Exit when the parent process dies (set by `office` and the desktop app) |
+| `AUTODEV_MAX_NOPROGRESS_TURNS` | `3` | Consecutive turns with no TODO/workspace change before the task is flagged blocked (never marked done) |
+| `AUTODEV_DEBUG` | unset | Print the IDE launch command |
+
+### Persistent sessions and ACP
+
+| Var | Default | Meaning |
+|---|---|---|
+| `AUTODEV_CLAUDE_CLI_PERSISTENT`, `AUTODEV_GROK_PERSISTENT`, `AUTODEV_OPENCODE_ACP`, `AUTODEV_OPENCODE_CLI_PERSISTENT`, `AUTODEV_COPILOT_CLI_PERSISTENT` | on when supported | `false`/`0`/`off`/`no` falls back to a process per turn |
+| `AUTODEV_ACP_IDLE_MS` | 15 min | ACP idle watchdog per turn; `≤0` disables (older names: `AUTODEV_ACP_MAX_RUN_MS`, `GROK_MAX_RUN_MS`) |
+| `AUTODEV_ACP_ABS_MAX_MS` | `0` (off) | Hard cap per ACP turn |
+| `AUTODEV_ACP_RESUME_FIRST_ACTIVITY_MS` | 90 s | First-activity deadline after resuming a session |
+| `AUTODEV_ACP_REQUEST_TIMEOUT_MS` | 120 s | ACP control-request timeout |
+| `AUTODEV_ACP_TRAILING_CHUNK_MS` | 600 ms | Grace period for late output at turn end |
+
+### Grok
+
+| Var | Default | Meaning |
+|---|---|---|
+| `GROK_HOME` | `~/.grok` | Grok data dir (sessions, auth) |
+| `GROK_BIN` | `grok` on PATH, else `~/.grok/bin/grok` | Grok binary |
+| `TMUX_BIN` | `tmux` | tmux binary for `grok-tui` |
+| `XAI_API_KEY`, `GROK_API_KEY` | | API-key auth (otherwise grok's cached login) |
+| `GROK_MCP_STARTUP_TIMEOUT_SECS` | from `mcpStartupTimeoutSec` | Kept if you already set it |
+| `AUTODEV_GROK_LEADER` | off | `1`/`true`/`on`/`yes` enables the always-warm leader daemon |
+| `AUTODEV_GROK_LEADER_SOCKET_MS`, `AUTODEV_GROK_LEADER_KEEPALIVE_MS` | 30 s | Leader startup timeouts |
+| `GROK_TMUX_LAUNCH_SPACING_MS` | 10 s | Minimum gap between tmux grok launches |
+| `AUTODEV_GROK_MAX_RUN_MS` | 20 min | Max headless turn length |
+| `AUTODEV_GROK_RESUME_MAX_FAILS` | `3` | Failed resumes before one stateless turn |
+| `AUTODEV_GROK_RESUME_PROBE_MS` | 90 s | First-token deadline for a resumed headless turn |
+| `AUTODEV_GROK_TUI_*_MS`, `AUTODEV_GROK_TUI_STABLE_POLLS` | see `src/providers/grok/tui.ts` | tmux turn-end detection tuning |
+
+### Claude, Copilot, misc
+
+| Var | Meaning |
+|---|---|
+| `CLAUDE_CONFIG_DIR` | Claude data dir (default `~/.claude`), used to find transcripts |
+| `MCP_TIMEOUT` | Claude MCP startup timeout (ms); set from `mcpStartupTimeoutSec` unless already set |
+| `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` | Count as "signed in" for Claude |
+| `COPILOT_GITHUB_TOKEN`, `GITHUB_COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` | Copilot auth, in that order after `copilotGithubToken` |
+| `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `GIMP3_DIRECTORY` | opencode auth location; GIMP config discovery |
+
+### Set by the CLI for child processes
+
+- `AUTODEV_EXIT_WITH_PARENT=1` for each `office` loop
+- `ELECTRON_RUN_AS_NODE=1` on hook commands and the grok keepalive (so they work when the
+  CLI runs inside Electron)
+- `MCP_TIMEOUT` / `GROK_MCP_STARTUP_TIMEOUT_SECS` from `mcpStartupTimeoutSec`
+- `OPENCODE_CONFIG=<workspace>/.autodev/opencode-acp.json` for opencode ACP
+- `COPILOT_GITHUB_TOKEN` (and `GH_TOKEN` if unset) from `copilotGithubToken`
+
+## Files in a workspace
+
+`TODO.md` (and `DONE.md`, `SUMMARY.md`) live at the workspace root. Tasks go under a
+`## Todo` heading as `- [ ] task` lines; `[~]` means in progress and `[x]` means done.
+Office-delivered tasks carry the office id: `- [ ] [<id>] text`.
+
+Under `.autodev/`:
+
+| Path | Purpose |
+|---|---|
+| `settings.json` | Workspace settings |
+| `session-state.json` | Provider session ids, keyed by provider |
+| `hooks-events.jsonl` | Hook event stream that the loop forwards to the office |
+| `scripts/hook-append.mjs` | Script the Claude/Copilot hooks run |
+| `pending-steers.jsonl` | Steers accepted but not yet confirmed delivered; replayed after a restart |
+| `seen-deliveries.json` | Office delivery ids already handled (dedup across restarts) |
+| `ws-presence.lock` | `{pid, slug, ts}` of the loop holding the office socket; duplicate-loop guard |
+| `mcp-operate.lock` | Newest `mcp-operate` bridge for this workspace |
+| `hook-forwarder.lock` | The loop owns hook forwarding, so a bridge doesn't double-send |
+| `stopped` | "Stay stopped" marker written by the app's Stop; `office` skips the character, `start` clears it |
+| `mcp-disabled.json` | Disabled user MCP servers, with their config |
+| `copilot-mcp.json` | Per-workspace Copilot MCP config |
+| `opencode-acp.json` | Merged opencode config for ACP |
+| `synced-skills.json` | Skills synced from the office into `.claude/skills/` |
+| `PROGRAM.md`, `profile/` | Agent profile sent to the provider |
+| `MESSAGE.md`, `messages/` | Per-turn message files and attachments |
+| `output/<provider>/` | Captured provider stdout (last 100 per provider); see `tail-output` |
+| `graph/graph.jsonl` | Project graph (durable per-project memory for agents) |
+| `JOURNAL.md`, `journals/` | Agent journal |
+| `CONTROL.md` | Optional verify gate: commands that must pass before a task counts as done |
+| `leader.json`, `grok-leader.sock` | Grok leader daemon state |
+| `loop-state.json`, `.profile-turns` | Periodic-action counters |
+
+The workspace also gets provider files that AutoDev manages: `.mcp.json`,
+`.vscode/mcp.json`, `opencode.json`, `.grok/config.toml`, `.claude/settings.json`,
+`.github/copilot/settings.json`, `.opencode/plugins/autodev-hooks.ts`. See [mcp.md](mcp.md).
+
+## What `autodev init` creates
+
+1. The directory, if missing.
+2. `TODO.md` with a `## Todo` heading and no example task (a stray `- [ ]` line would be
+   run as a real task). Kept unless `--force`.
+3. `.autodev/settings.json`: all defaults plus `provider`, `hooksEnabled: true`, values
+   from a legacy `.vscode/autodev.json`, and the `--git`/`--file-browser`/`--profile`/
+   `--session-name` flags.
+4. Claude hooks in `.claude/settings.json` and Copilot hooks in
+   `.github/copilot/settings.json` (unless `--no-hooks`).
+5. Missing `.gitignore` entries (below).
+6. With `--ide`: the VS Code extension and the IDE launch.
+
+## `.gitignore` entries
+
+`init` and every provider dispatch append any of these that are missing to
+`<workspace>/.gitignore`, in one write. An entry counts as present with or without a
+leading or trailing `/`.
+
+```gitignore
+.autodev/
+.claude/
+.grok/
+.mcp.json
+opencode.json
+.opencode.json
+AGENTS.md
+CLAUDE.md
+GROK.md
+.claude/settings.json
+.claude/settings.local.json
+.vscode/mcp.json
+.vscode/settings.json
+.openai.json
+.copilot-instructions.md
+TODO.md
+DONE.md
+TASKS.md
+NOTES.md
+SCRATCHPAD.md
+JOURNAL.md
+CONTRACTS.md
+.autodev-journal/
+media/profile/
+media/skills/
+media/templates/
+media/AUTODEV*.md
+media/SUBAGENT_QUICK_REF.md
+.playwright-mcp/
+qa/
+test-results/
+playwright-report/
+```
+
+Files git already tracks are unaffected by `.gitignore`. If you want git to pick up a new
+file matching one of these (for example a committed `AGENTS.md`), don't delete the entry:
+the dispatcher will append it again. Leave it and add a negation after it:
+
+```gitignore
+AGENTS.md
+!AGENTS.md
+```

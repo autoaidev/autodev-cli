@@ -58,22 +58,18 @@ import { AcpSession } from '../acp/AcpSession';
 import type { AcpHostHooks } from './GrokAcpSession';
 import type { ProviderId } from '../../providers';
 import { leaderModeEnabled, ensureLeader, stopLeader } from './leader';
+import { resolveGrokBin } from '../../core/binDetect';
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
 
-/** Path to the grok binary — use env override for non-default installs. */
-const GROK_BIN = process.env['GROK_BIN'] ?? (() => {
-  // Prefer a grok on PATH; otherwise fall back to the default install location
-  // (~/.grok/bin/grok) so the provider works without PATH changes.
-  try {
-    const home = os.homedir();
-    const local = path.join(home, '.grok', 'bin', 'grok');
-    if (fs.existsSync(local)) { return local; }
-  } catch { /* ignore */ }
-  return 'grok';
-})();
+/**
+ * The grok binary this runner spawns — resolved ONCE by the shared resolver
+ * (core/binDetect resolveGrokBin: GROK_BIN > $GROK_HOME/bin/grok > ~/.grok/bin/grok
+ * > bare `grok` on PATH), the same one `autodev providers` reports.
+ */
+const GROK_BIN = resolveGrokBin().command;
 
 /** tmux binary — overridable for non-standard installs. */
 const TMUX_BIN = process.env['TMUX_BIN'] ?? 'tmux';

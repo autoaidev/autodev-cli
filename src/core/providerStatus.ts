@@ -2,13 +2,15 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { PROVIDERS, ProviderId } from '../providers';
-import { detectBinOnPath } from './binDetect';
+import { detectBinOnPath, grokHomeDir, resolveGrokBin } from './binDetect';
 import { providerFamily } from './runnerDefaults';
 
 // ---------------------------------------------------------------------------
 // providerStatus — the CLI's real provider list (PROVIDERS) enriched with
 // "is it usable on THIS machine": installed (launcher on PATH, via binDetect)
-// and signed-in (a credential FILE/env var EXISTS). This is what `autodev
+// and signed-in (a credential FILE/env var EXISTS). grok is resolved with the
+// runner's own resolver (resolveGrokBin: GROK_BIN, $GROK_HOME/bin, ~/.grok/bin,
+// PATH), so this never disagrees with what the loop actually spawns. This is what `autodev
 // providers --json` emits and what the desktop app's runner picker shows.
 //
 // SECURITY: auth detection only checks that a credential file EXISTS or an env
@@ -25,6 +27,8 @@ export interface ProviderStatus {
   runMode: string;
   /** The launcher binary this runner needs ('' when none). */
   bin: string;
+  /** Where that launcher resolved on this machine ('' when not found / none needed). */
+  binPath: string;
   installed: boolean;
   auth: AuthStatus;
   /** One line telling the user how to fix a missing install / sign-in. */
@@ -57,7 +61,7 @@ const BIN_BY_FAMILY: Record<string, string> = {
 
 const INSTALL_HINT: Record<string, string> = {
   claude: 'Install Claude Code: npm i -g @anthropic-ai/claude-code',
-  grok: 'Install the grok CLI and make sure it is on your PATH',
+  grok: 'Install the grok CLI (~/.grok/bin/grok or on your PATH), or point GROK_BIN at it',
   opencode: 'Install opencode and make sure it is on your PATH',
   copilot: 'Install the Copilot CLI: npm i -g @github/copilot',
 };
@@ -92,7 +96,8 @@ export function detectAuth(family: string, deps: Partial<ProviderStatusDeps> = {
       return d.platform === 'darwin' ? 'unknown' : 'signed-out';
     case 'grok':
       if (hasEnv(d.env, 'XAI_API_KEY', 'GROK_API_KEY')) { return 'signed-in'; }
-      return d.fileExists(path.join(home, '.grok', 'auth.json')) ? 'signed-in' : 'signed-out';
+      // Same dir the grok runner reads its token from ($GROK_HOME, else ~/.grok).
+      return d.fileExists(path.join(grokHomeDir(d.env, () => home), 'auth.json')) ? 'signed-in' : 'signed-out';
     case 'opencode': {
       const data = d.env.XDG_DATA_HOME && d.env.XDG_DATA_HOME.trim()
         ? d.env.XDG_DATA_HOME : path.join(home, '.local', 'share');
@@ -114,23 +119,31 @@ export function detectAuth(family: string, deps: Partial<ProviderStatusDeps> = {
 /** Every provider the CLI knows, in PROVIDERS order, with machine status. */
 export function listProviderStatus(deps: Partial<ProviderStatusDeps> = {}): ProviderStatus[] {
   const d = { ...defaultDeps(), ...deps };
-  const binCache = new Map<string, boolean>();
-  const installed = (bin: string): boolean => {
-    if (!bin) { return true; }
-    if (!binCache.has(bin)) { binCache.set(bin, !!d.detectBin(bin)); }
-    return binCache.get(bin)!;
+  const binCache = new Map<string, string | null>();
+  const resolveBin = (family: string, bin: string): string | null => {
+    if (!binCache.has(family)) {
+      const hit = family === 'grok'
+        ? resolveGrokBin({
+          platform: d.platform, env: d.env, homedir: d.homedir, fileExists: d.fileExists,
+          detectOnPath: d.detectBin,
+        }, { searchPath: true }).path
+        : d.detectBin(bin);
+      binCache.set(family, hit);
+    }
+    return binCache.get(family)!;
   };
   return (Object.keys(PROVIDERS) as ProviderId[]).map((id) => {
     const family = providerFamily(id);
     const bin = BIN_BY_FAMILY[family] ?? '';
-    const isInstalled = installed(bin);
+    const binPath = bin ? resolveBin(family, bin) : null;
+    const isInstalled = !bin || !!binPath;
     const auth = detectAuth(family, d);
     const hint = !isInstalled ? (INSTALL_HINT[family] ?? `Install ${bin}`)
       : auth === 'signed-out' ? (LOGIN_HINT[family] ?? '')
       : '';
     const row: ProviderStatus = {
       id, label: PROVIDERS[id].label, family, runMode: runModeOf(id), bin,
-      installed: isInstalled, auth, hint,
+      binPath: binPath ?? '', installed: isInstalled, auth, hint,
     };
     if (id === 'dummy') { row.internal = true; }
     return row;

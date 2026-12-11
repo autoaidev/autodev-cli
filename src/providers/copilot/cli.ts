@@ -1,4 +1,39 @@
+import * as fs from 'fs';
 import { exec } from 'child_process';
+import { copilotMcpConfigPath } from '../../configManager';
+
+// ---------------------------------------------------------------------------
+// Per-agent launch options — ONE place that decides the model, session name and
+// per-workspace MCP config a copilot session gets, shared by the per-turn
+// `copilot … -p` command (buildCopilotCliCommand) and the persistent in-process
+// LocalSession (copilot-cli persistent + copilot-sdk, see sdk.ts), so the two
+// spawn paths can't drift apart again.
+// ---------------------------------------------------------------------------
+
+export interface CopilotLaunchOptions {
+  /** `copilotModel` (already merged with the user's default model upstream). */
+  model?: string;
+  /** Display name for a NEW session (`sessionName`). */
+  sessionName?: string;
+  /** <root>/.autodev/copilot-mcp.json — only when the MCP sync has written it. */
+  mcpConfigFile?: string;
+}
+
+export function copilotLaunchOptions(
+  root: string,
+  settings: { copilotModel?: string; sessionName?: string },
+  fileExists: (p: string) => boolean = (p) => { try { return fs.existsSync(p); } catch { return false; } },
+): CopilotLaunchOptions {
+  const model = String(settings.copilotModel ?? '').trim();
+  const sessionName = String(settings.sessionName ?? '').trim();
+  const mcp = copilotMcpConfigPath(root);
+  return {
+    model: model || undefined,
+    sessionName: sessionName || undefined,
+    // Only when the file exists, so a workspace whose sync hasn't run behaves as before.
+    mcpConfigFile: fileExists(mcp) ? mcp : undefined,
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Copilot CLI command builder

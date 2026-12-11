@@ -12,11 +12,11 @@
 // ---------------------------------------------------------------------------
 
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { grokHomeDir } from '../../core/binDetect';
 
 function grokHome(): string {
-  return process.env['GROK_HOME'] || path.join(os.homedir(), '.grok');
+  return grokHomeDir(process.env);
 }
 
 export function readGrokToken(): string | null {

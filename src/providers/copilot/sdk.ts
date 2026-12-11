@@ -19,6 +19,7 @@ import { appendHookEvent } from '../../hookEventNormalizer';
 import { LiveNarrationStreamer, appendHookEventLine } from '../../core/liveNarration';
 import { extractCopilotUsage } from './ProviderUsage';
 import { setLatestUsage } from '../base/usageRegistry';
+import type { CopilotLaunchOptions } from './cli';
 
 // ---------------------------------------------------------------------------
 // Minimal runtime types mirroring @github/copilot sdk/index.d.ts
@@ -33,6 +34,8 @@ interface SdkLocalSession {
   dispose(): void;
   respondToPermission(requestId: string, response: { kind: string }): void;
   respondToUserInput(requestId: string, response: { kind: string; text?: string }): void;
+  /** Switch model on a live session (queued if mid-turn). Optional: older SDKs lack it. */
+  setSelectedModel?(model: string): Promise<void>;
 }
 interface SdkCoreServices {
   featureFlagService?: unknown;
@@ -230,6 +233,8 @@ interface CopilotSdkState {
   sessionErrored: boolean;
   /** Coalesces streamed assistant text into live `Notification` hook events. */
   narrator:   LiveNarrationStreamer | null;
+  /** Model the session was created with / last switched to ('' = SDK default). */
+  model:      string;
 }
 
 const _sessions  = new Map<string, CopilotSdkState>();
@@ -277,6 +282,65 @@ export function readCopilotSdkOutputSince(stdoutFile: string, fromByte: number):
 }
 
 // ---------------------------------------------------------------------------
+// LocalSession options — the in-process equivalent of the per-turn command's
+// `--model`, `--name` and `--additional-mcp-config @<file>` (see cli.ts
+// copilotLaunchOptions / buildCopilotCliCommand). Field names are the SDK's own
+// SessionOptions (@github/copilot sdk/index.d.ts): `model`, `name` (from
+// Partial<SessionMetadata>), `mcpServers` + `envValueMode`.
+// ---------------------------------------------------------------------------
+
+/**
+ * Read the per-workspace MCP file (`{ mcpServers: {...} }`, the shape copilot's
+ * `--additional-mcp-config` takes and configManager writes). Returns undefined
+ * when absent/unreadable/malformed — the session then starts with no extra MCP.
+ */
+export function readCopilotMcpServers(
+  file: string | undefined,
+  readFile: (p: string) => string = (p) => fs.readFileSync(p, 'utf8'),
+): Record<string, unknown> | undefined {
+  if (!file) { return undefined; }
+  try {
+    const json = JSON.parse(readFile(file)) as { mcpServers?: unknown };
+    const srv = json && typeof json === 'object' ? json.mcpServers : undefined;
+    if (srv && typeof srv === 'object' && !Array.isArray(srv) && Object.keys(srv).length > 0) {
+      return srv as Record<string, unknown>;
+    }
+  } catch { /* missing / malformed → no extra MCP */ }
+  return undefined;
+}
+
+/** Build the `new LocalSession(core, options)` options for a workspace. */
+export function buildCopilotSessionOptions(
+  root: string,
+  authInfo: unknown,
+  launch: CopilotLaunchOptions = {},
+  readFile?: (p: string) => string,
+): Record<string, unknown> {
+  const opts: Record<string, unknown> = {
+    authInfo,
+    workingDirectory: root,
+    runningInInteractiveMode: false,
+    askUserDisabled: true,
+    // Pass permissionRequestHandler in the constructor options so it is stored as
+    // this.permissionRequestHandler on the session. The agent loop checks it BEFORE
+    // routing through the PermissionService (which has a path-manager check that
+    // returns "user-not-available" / denied when permissionRequestEventsEnabled=false).
+    // This is the only reliable way to auto-approve all tool permissions in headless mode.
+    permissionRequestHandler: async (_req: unknown) => ({ kind: 'approved' as const }),
+  };
+  if (launch.model) { opts['model'] = launch.model; }
+  if (launch.sessionName) { opts['name'] = launch.sessionName; }
+  const mcpServers = readCopilotMcpServers(launch.mcpConfigFile, readFile);
+  if (mcpServers) {
+    opts['mcpServers'] = mcpServers;
+    // The file's env values are literals (configManager writes them) — the copilot
+    // CLI itself runs its sessions in 'direct' mode for the same reason.
+    opts['envValueMode'] = 'direct';
+  }
+  return opts;
+}
+
+// ---------------------------------------------------------------------------
 // sendCopilotSdkPrompt - fire-and-forget entry point
 // ---------------------------------------------------------------------------
 
@@ -288,6 +352,7 @@ export function sendCopilotSdkPrompt(
   exitFile: string,
   log: (msg: string) => void,
   showOutput?: () => void,
+  launch: CopilotLaunchOptions = {},
 ): void {
   showOutput?.();
   try { fs.writeFileSync(stdoutFile, '', 'utf8'); } catch { /* ignore */ }
@@ -295,7 +360,7 @@ export function sendCopilotSdkPrompt(
 
   _busyRoots.add(root);
 
-  _sendAsync(root, promptFilePath, stdoutFile, exitFile, log).catch(e => {
+  _sendAsync(root, promptFilePath, stdoutFile, exitFile, log, launch).catch(e => {
     log('Copilot SDK error: ' + (e?.message ?? String(e)));
     _busyRoots.delete(root);
     try { fs.writeFileSync(exitFile, '1\n', 'utf8'); } catch { /* ignore */ }
@@ -312,6 +377,7 @@ async function _sendAsync(
   stdoutFile: string,
   exitFile: string,
   log: (msg: string) => void,
+  launch: CopilotLaunchOptions,
 ): Promise<void> {
   let promptText: string;
   try {
@@ -335,20 +401,13 @@ async function _sendAsync(
     // Passing everything as one arg puts authInfo in the coreServices slot
     // where it is ignored, so this.authInfo is never set â†’ session.error.
     const coreServices = sdk.createCoreServices ? sdk.createCoreServices({}) : {};
-    // Pass permissionRequestHandler in the constructor options so it is stored as
-    // this.permissionRequestHandler on the session.  The agent loop checks it BEFORE
-    // routing through the PermissionService (which has a path-manager check that
-    // returns "user-not-available" / denied when permissionRequestEventsEnabled=false).
-    // This is the only reliable way to auto-approve all tool permissions in headless mode.
-    const session = new sdk.LocalSession(coreServices, {
-      authInfo,
-      workingDirectory: root,
-      runningInInteractiveMode: false,
-      askUserDisabled: true,
-      permissionRequestHandler: async (_req: unknown) => ({ kind: 'approved' as const }),
-    } as unknown as Record<string, unknown>);
+    const sessionOptions = buildCopilotSessionOptions(root, authInfo, launch);
+    log('Copilot SDK: session options — model=' + (launch.model || '(default)')
+      + (launch.sessionName ? ', name set' : '')
+      + (sessionOptions['mcpServers'] ? ', per-workspace MCP (' + Object.keys(sessionOptions['mcpServers'] as object).length + ' servers)' : ''));
+    const session = new sdk.LocalSession(coreServices, sessionOptions);
 
-    state = { session, stdoutFile: null, exitFile: null, log: null, offIdle: null, deltasSeen: false, sessionErrored: false, narrator: null };
+    state = { session, stdoutFile: null, exitFile: null, log: null, offIdle: null, deltasSeen: false, sessionErrored: false, narrator: null, model: launch.model ?? '' };
     _sessions.set(root, state);
 
     // Wire up output streaming to stdoutFile (registered once per session)
@@ -412,6 +471,19 @@ async function _sendAsync(
         }
       }
     });
+  }
+
+  // The model setting changed since this session was created → switch the live
+  // session instead of silently running on the old one. (An emptied setting keeps
+  // the current model: there is no "SDK default" to switch back to.)
+  if (launch.model && launch.model !== state.model && typeof state.session.setSelectedModel === 'function') {
+    try {
+      await state.session.setSelectedModel(launch.model);
+      log('Copilot SDK: switched model ' + (state.model || '(default)') + ' → ' + launch.model);
+      state.model = launch.model;
+    } catch (e) {
+      log('Copilot SDK: model switch failed: ' + ((e as Error)?.message ?? String(e)));
+    }
   }
 
   // Detach any leftover idle handler from a previous task

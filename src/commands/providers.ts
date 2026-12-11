@@ -39,6 +39,7 @@ export function providersCommand(program: Command): void {
         const auth = p.auth === 'signed-in' ? 'signed in' : p.auth === 'signed-out' ? 'NOT SIGNED IN' : 'sign-in unknown';
         const mark = def.provider === p.id ? ' ★ default' : '';
         log.plain(`  ${p.id.padEnd(14)} ${p.label.padEnd(14)} ${inst.padEnd(14)} ${auth}${mark}`);
+        if (p.binPath) { log.gray(`  ${''.padEnd(14)} ${p.binPath}`); }
         if (p.hint) { log.gray(`  ${''.padEnd(14)} → ${p.hint}`); }
       }
       log.plain('');

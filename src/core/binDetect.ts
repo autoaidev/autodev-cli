@@ -372,3 +372,90 @@ export function detectApp(app: 'blender' | 'gimp', deps?: Partial<BinDetectDeps>
   const d = mergeDeps(deps);
   return app === 'blender' ? detectBlender(d) : detectGimp(d);
 }
+
+// ---------------------------------------------------------------------------
+// grok — the ONE resolver for "which grok binary does AutoDev run". The grok
+// runner (providers/grok/tui.ts: ACP / headless / tmux / leader spawns) and
+// `autodev providers` both call this, so the status table can never call grok
+// "missing" while the loop runs it fine.
+//
+// Order (first hit wins):
+//   1. GROK_BIN               explicit override, used as-is
+//   2. $GROK_HOME/bin/grok    grok's own install dir when GROK_HOME is set
+//   3. ~/.grok/bin/grok       grok's default install dir (often not on PATH)
+//   4. `grok` on PATH         only probed when `searchPath` is set — the runner
+//                             skips it and spawns the bare name, which the OS
+//                             resolves against the same PATH.
+// ---------------------------------------------------------------------------
+
+export type GrokBinSource = 'env' | 'grok-home' | 'home' | 'path';
+
+export interface GrokBinResolution {
+  /** Resolved binary path, or null when nothing was found. */
+  path: string | null;
+  /** What to spawn: the resolved path, or the bare name `grok` (PATH / not found). */
+  command: string;
+  /** Where it came from; null when not found. */
+  source: GrokBinSource | null;
+}
+
+export interface GrokBinDeps {
+  platform: NodeJS.Platform;
+  env: NodeJS.ProcessEnv;
+  homedir: () => string;
+  fileExists: (p: string) => boolean;
+  /** PATH probe for a bare name or explicit path. Defaults to detectBinOnPath. */
+  detectOnPath?: (bin: string) => string | null;
+}
+
+const nonEmpty = (v: string | undefined): string => (typeof v === 'string' ? v.trim() : '');
+
+/** grok's data dir: $GROK_HOME, else ~/.grok. */
+export function grokHomeDir(env: NodeJS.ProcessEnv = process.env, homedir: () => string = os.homedir): string {
+  return nonEmpty(env.GROK_HOME) || path.join(homedir(), '.grok');
+}
+
+export function resolveGrokBin(
+  deps?: Partial<GrokBinDeps>,
+  opts: { searchPath?: boolean } = {},
+): GrokBinResolution {
+  const base = defaultBinDetectDeps();
+  const d: GrokBinDeps = {
+    platform: deps?.platform ?? base.platform,
+    env: deps?.env ?? base.env,
+    homedir: deps?.homedir ?? base.homedir,
+    fileExists: deps?.fileExists ?? base.fileExists,
+  };
+  const exists = (p: string): boolean => { try { return d.fileExists(p); } catch { return false; } };
+  const onPath = deps?.detectOnPath ?? ((b: string) => detectBinOnPath(b, {
+    platform: d.platform, env: d.env, homedir: d.homedir, fileExists: d.fileExists,
+  }));
+
+  const override = nonEmpty(d.env.GROK_BIN);
+  if (override) {
+    // The runner spawns the override verbatim; for status we report where it resolves.
+    const found = opts.searchPath ? onPath(override) : override;
+    return { path: found, command: override, source: found ? 'env' : null };
+  }
+
+  const names = d.platform === 'win32' ? ['grok.exe', 'grok'] : ['grok'];
+  const dirs: Array<{ dir: string; source: GrokBinSource }> = [];
+  const grokHome = nonEmpty(d.env.GROK_HOME);
+  if (grokHome) { dirs.push({ dir: path.join(grokHome, 'bin'), source: 'grok-home' }); }
+  let home = '';
+  try { home = d.homedir(); } catch { home = ''; }
+  if (home) { dirs.push({ dir: path.join(home, '.grok', 'bin'), source: 'home' }); }
+  for (const { dir, source } of dirs) {
+    for (const n of names) {
+      const full = path.join(dir, n);
+      if (exists(full)) { return { path: full, command: full, source }; }
+    }
+  }
+
+  if (opts.searchPath) {
+    let hit: string | null = null;
+    try { hit = onPath('grok'); } catch { hit = null; }
+    if (hit) { return { path: hit, command: 'grok', source: 'path' }; }
+  }
+  return { path: null, command: 'grok', source: null };
+}

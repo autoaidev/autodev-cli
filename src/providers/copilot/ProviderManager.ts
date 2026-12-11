@@ -1,6 +1,4 @@
-import * as fs from 'fs';
 import * as path from 'path';
-import { copilotMcpConfigPath } from '../../configManager';
 import { ProviderId } from '../../providers';
 import { ProviderKind, Logger, DispatchRequest, DispatchOutcome } from '../base/contract';
 import { ProviderManager } from '../base/ProviderManager';
@@ -11,7 +9,7 @@ import { CopilotProviderSessions } from './ProviderSessions';
 import { CopilotCliProviderState, CopilotSdkProviderState } from './ProviderState';
 import { CopilotProviderNormalizer } from './ProviderNormalizer';
 import { CopilotProviderUsage } from './ProviderUsage';
-import { buildCopilotCliCommand, probeCopilotSession } from './cli';
+import { buildCopilotCliCommand, copilotLaunchOptions, probeCopilotSession } from './cli';
 import { sendCopilotSdkPrompt, setCopilotSettingsToken, copilotCliPersistentEnabled } from './sdk';
 
 // Test seam: the persistent-sibling sender copilot-cli routes to when persistent.
@@ -20,6 +18,11 @@ type CopilotSdkSender = typeof sendCopilotSdkPrompt;
 let _copilotCliPersistentSender: CopilotSdkSender = sendCopilotSdkPrompt;
 export function __setCopilotCliSenderForTest(fn: CopilotSdkSender | null): void {
   _copilotCliPersistentSender = fn ?? sendCopilotSdkPrompt;
+}
+// Same seam for copilot-sdk, so a test can assert what it hands the SDK session.
+let _copilotSdkSender: CopilotSdkSender = sendCopilotSdkPrompt;
+export function __setCopilotSdkSenderForTest(fn: CopilotSdkSender | null): void {
+  _copilotSdkSender = fn ?? sendCopilotSdkPrompt;
 }
 
 export class CopilotCliProvider extends ProviderManager {
@@ -42,6 +45,9 @@ export class CopilotCliProvider extends ProviderManager {
       if (! process.env['GH_TOKEN']) { process.env['GH_TOKEN'] = req.settings.copilotGithubToken; }
     }
 
+    // Model / session name / per-workspace MCP config — the SAME for both paths.
+    const launch = copilotLaunchOptions(req.root, req.settings);
+
     // PERSISTENT path (Phase 2): reuse the copilot-sdk LocalSession across turns
     // — one long-lived in-process session per workspace. Falls back to the
     // per-turn command below when the gate is off or the SDK is unavailable.
@@ -49,15 +55,12 @@ export class CopilotCliProvider extends ProviderManager {
       setCopilotSettingsToken(req.settings.copilotGithubToken || undefined);
       _copilotCliPersistentSender(
         req.root, req.combinedFile, req.resolvedSessionId,
-        req.stdoutFile, req.exitFile, ctx?.log ?? (() => {}), ctx?.showOutput,
+        req.stdoutFile, req.exitFile, ctx?.log ?? (() => {}), ctx?.showOutput, launch,
       );
       return {};
     }
 
-    const mcpCfg = copilotMcpConfigPath(req.root);
-    const mcpCfgFile = fs.existsSync(mcpCfg) ? mcpCfg : undefined;
-
-    let cmd = buildCopilotCliCommand(req.combinedFile, req.resolvedSessionId, req.settings.copilotModel || undefined, req.settings.sessionName || undefined, mcpCfgFile);
+    let cmd = buildCopilotCliCommand(req.combinedFile, req.resolvedSessionId, launch.model, launch.sessionName, launch.mcpConfigFile);
     cmd = teeCommand(cmd, req.stdoutFile);
     if (req.settings.hooksEnabled) {
       cmd = wrapWithSyntheticHooks(cmd, 'copilot-cli', req.root, path.basename(req.root));
@@ -80,8 +83,9 @@ export class CopilotSdkProvider extends ProviderManager {
 
   async dispatch(req: DispatchRequest, ctx: { log: Logger; showOutput?: () => void }): Promise<DispatchOutcome> {
     setCopilotSettingsToken(req.settings.copilotGithubToken || undefined);
-    sendCopilotSdkPrompt(req.root, req.combinedFile, req.resolvedSessionId,
-      req.stdoutFile, req.exitFile, ctx.log, ctx.showOutput);
+    _copilotSdkSender(req.root, req.combinedFile, req.resolvedSessionId,
+      req.stdoutFile, req.exitFile, ctx.log, ctx.showOutput,
+      copilotLaunchOptions(req.root, req.settings));
     return {};
   }
 }

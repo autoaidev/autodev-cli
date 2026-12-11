@@ -1,11 +1,13 @@
 import { Command } from 'commander';
 import { runHarnessServe, type HarnessServeOptions } from '../harness/serve';
+import { runHarnessStdio, type HarnessStdioOptions } from '../harness/stdio';
 import { registerHarnessClientCommands } from './harnessClient';
 
 // ---------------------------------------------------------------------------
 // `autodev harness …` — the harness API (docs/HARNESS-API-PLAN.md §3.1).
 //   serve  (P2) — run the task loop with the HTTP + SSE harness server attached.
-//   stdio / submit / get / ls / cancel / steer / answer / watch — P3.
+//   stdio  (P3) — the same loop driven by JSON-RPC 2.0 over stdin/stdout (embedding).
+//   submit / get / ls / cancel / steer / answer / watch — P3 thin clients.
 // ---------------------------------------------------------------------------
 
 function collect(value: string, prev: string[] = []): string[] {
@@ -15,7 +17,7 @@ function collect(value: string, prev: string[] = []): string[] {
 export function harnessCommand(program: Command): void {
   const harness = program
     .command('harness')
-    .description('Drive and watch an agent through the local harness API (HTTP + SSE)');
+    .description('Drive and watch an agent through the local harness API (HTTP + SSE, or JSON-RPC over stdio)');
 
   harness
     .command('serve [path]')
@@ -29,6 +31,16 @@ export function harnessCommand(program: Command): void {
     .option('--allow-origin <origin>', 'Allow this browser Origin (repeatable; default: browser origins are refused)', collect, [] as string[])
     .action(async (workspacePath: string | undefined, opts: HarnessServeOptions) => {
       await runHarnessServe(workspacePath, opts);
+    });
+
+  harness
+    .command('stdio [path]')
+    .description('Run the task loop (same as `start`) driven by newline-delimited JSON-RPC 2.0 on stdin/stdout (for embedding; logs go to stderr)')
+    .option('-p, --provider <provider>', 'AI provider (same resolution as `autodev start`)')
+    .option('-m, --model <model>', 'Model for this run (same resolution as `autodev start`)')
+    .option('--no-office', 'Ignore any office binding in .autodev/settings.json for this run')
+    .action(async (workspacePath: string | undefined, opts: HarnessStdioOptions) => {
+      await runHarnessStdio(workspacePath, opts);
     });
 
   registerHarnessClientCommands(harness);

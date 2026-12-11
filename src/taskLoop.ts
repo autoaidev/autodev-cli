@@ -9,7 +9,7 @@ import { buildPrompt } from './prompt';
 import { rebuildProfile } from './messageBuilder';
 import { writeMessageFile } from './messageBuilder';
 import { WebhookClient, WebhookEvent, sendDiscordBotMessage } from './webhook';
-import { loadSettingsForRoot, AutodevSettings, hasExplicitSetting, settingsWritePath, mergeSettingsForRoot, whitelistRemoteSettingsUpdate } from './core/settingsLoader';
+import { loadSettingsForRoot, AutodevSettings, hasExplicitSetting, hasExplicitUserSetting, markExplicitSetting, settingsWritePath, mergeSettingsForRoot, whitelistRemoteSettingsUpdate } from './core/settingsLoader';
 import { loadControlSpec, isGateActive, runVerify, isMechanicalFailure, matchesAnyGlob, ControlSpec } from './core/controlSpec';
 import { appendJournalRow } from './journal';
 import { IFileWatcher, IDisposable } from './core/adapters';
@@ -689,7 +689,13 @@ export class TaskLoopRunner {
     // a deliberately-stateless loop still works). Persisted so the per-turn
     // dispatcher reload (loadSettingsForRoot reads disk) sees it. grok-cli/grok-tui
     // keep their own forced statelessness/resume in the dispatcher regardless.
-    if (!hasExplicitSetting(root, 'resumeSession')) {
+    // hasExplicitUserSetting also discounts a `false` that init/connect/`config set`
+    // merely copied from SETTINGS_DEFAULTS into a full-defaults dump (see
+    // settingsLoader.isDefaultsDump) — that is migrated to true here, once.
+    if (!hasExplicitUserSetting(root, 'resumeSession')) {
+      if (hasExplicitSetting(root, 'resumeSession')) {
+        callbacks.log('🔁 Migrating resumeSession=false → true: it was written by a settings dump (init/connect), not set by you. To keep a stateless loop run `autodev config set resumeSession false`.');
+      }
       settings.resumeSession = true;
       try {
         const file = settingsWritePath(root);
@@ -699,7 +705,23 @@ export class TaskLoopRunner {
           fs.writeFileSync(file, JSON.stringify(onDisk, null, 2) + '\n', 'utf8');
           callbacks.log('🔁 Loop mode: defaulting resumeSession=true (one evolving session; set it false in settings to run stateless).');
         }
+        // Resolved once: from now on the on-disk value is authoritative, so a later
+        // flip back to false (sidebar toggle, `config set`, even via a dump writer)
+        // is honored instead of being migrated again.
+        markExplicitSetting(root, 'resumeSession');
       } catch { /* non-fatal: in-memory default still applies for this run */ }
+    }
+
+    // opencode tuning keys (opencodeTimeout/opencodeChunkTimeout/opencodeCacheEnabled)
+    // were only applied by the VS Code sidebar on change; apply them for CLI loops
+    // too. Non-default values only, so a hand-tuned opencode.json is never stripped.
+    if (String(settings.provider).startsWith('opencode')) {
+      try {
+        if ((settings.opencodeTimeout ?? 0) > 0 || (settings.opencodeChunkTimeout ?? 0) > 0) {
+          ConfigManager.applyOpenCodeTimeoutSettings(root, settings.opencodeTimeout ?? 0, settings.opencodeChunkTimeout ?? 0, callbacks.log);
+        }
+        if (settings.opencodeCacheEnabled) { ConfigManager.applyOpenCodeCacheSettings(root, true, callbacks.log); }
+      } catch { /* non-fatal */ }
     }
 
     this._settings = settings;
@@ -3929,9 +3951,10 @@ export class TaskLoopRunner {
       }
 
       // Inactivity-based check-in: track Claude JSONL byte size every 3 s.
-      // After 15 minutes of silence (no new bytes), send the TODO.md reminder.
-      // Resets when Claude writes again so we don't spam.
-      const INACTIVITY_MS = 15 * 60 * 1_000;
+      // After taskCheckInMinutes (default 20) of silence (no new bytes), send the
+      // TODO.md reminder. Resets when Claude writes again so we don't spam.
+      const checkInMin = Number(settings.taskCheckInMinutes);
+      const INACTIVITY_MS = (Number.isFinite(checkInMin) && checkInMin > 0 ? checkInMin : 15) * 60 * 1_000;
       let endTurnSeen = false;
       let lastJSONLSize = claudeCursor > 0 && this._workspaceRoot
         ? getClaudeSessionCursor(this._workspaceRoot) : 0;
@@ -4105,7 +4128,7 @@ export class TaskLoopRunner {
           ``,
           `Save the file. Do NOT exit without updating that line.`,
         ].join('\n');
-        this._cb?.log(`⚠️ Check-in: reminding AI to mark TODO.md (${elapsedMin}m, JSONL quiet for 3m)`);
+        this._cb?.log(`⚠️ Check-in: reminding AI to mark TODO.md (${elapsedMin}m, JSONL quiet for ${Math.round(INACTIVITY_MS / 60_000)}m)`);
         try {
           const reminderFile = writeMessageFile(this._workspaceRoot!, reminder);
           await this._cb!.sendToAi(reminder, task.text, false, reminderFile);

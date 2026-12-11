@@ -4,7 +4,7 @@ import * as http from 'http';
 import * as https from 'https';
 import { URL } from 'url';
 import { log } from './logger';
-import { AutodevSettings, SETTINGS_DEFAULTS, parseWsUrl, loadSettingsForRoot } from './core/settingsLoader';
+import { AutodevSettings, SETTINGS_DEFAULTS, parseWsUrl, loadSettingsForRoot, omitDefaultedKeys, readRawSettings } from './core/settingsLoader';
 import { writeFileSecure } from './core/secureFile';
 import { installHooks, areHooksInstalled } from './hooksManager';
 import { ConfigManager } from './configManager';
@@ -302,6 +302,9 @@ function saveSettings(cwd: string, settings: AutodevSettings): void {
   const file = configWritePath(cwd);
   const dir  = path.dirname(file);
   if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
+  // `settings` is a full {...SETTINGS_DEFAULTS, ...raw} dump: don't let it plant a
+  // defaulted resumeSession:false that the loop would mistake for explicit.
+  omitDefaultedKeys(settings, readRawSettings(cwd));
   // settings.json holds serverApiKey + the wsUrl token — write owner-only.
   writeFileSecure(file, JSON.stringify(settings, null, 2) + '\n');
 }

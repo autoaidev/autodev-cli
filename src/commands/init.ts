@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Command } from 'commander';
 import { log } from '../logger';
-import { SETTINGS_DEFAULTS } from '../core/settingsLoader';
+import { SETTINGS_DEFAULTS, omitDefaultedKeys } from '../core/settingsLoader';
 import { writeFileSecure } from '../core/secureFile';
 import { ensureProjectGitignore } from '../core/projectGitignore';
 import { installHooks, areHooksInstalled } from '../hooksManager';
@@ -58,6 +58,12 @@ interface InitOpts {
   sessionName?: string;
 }
 
+/** profilePath is never read (deprecated) — make `--profile` take effect via customProfileRefs. */
+function addProfileRef(settings: Record<string, unknown>, ref: string): void {
+  const refs = Array.isArray(settings.customProfileRefs) ? settings.customProfileRefs as string[] : [];
+  if (!refs.includes(ref)) { settings.customProfileRefs = [...refs, ref]; }
+}
+
 export function runInit(workspacePath: string | undefined, opts: InitOpts): void {
   const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
   if (!fs.existsSync(cwd)) {
@@ -91,7 +97,7 @@ export function runInit(workspacePath: string | undefined, opts: InitOpts): void
         const cur = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
         if (opts.git === true)         { cur.gitEnabled = true; }
         if (opts.fileBrowser === true) { cur.enableFileBrowser = true; }
-        if (opts.profile)              { cur.profilePath = opts.profile; }
+        if (opts.profile)              { cur.profilePath = opts.profile; addProfileRef(cur, opts.profile); }
         writeFileSecure(configPath, JSON.stringify(cur, null, 2));
         log.gray(`Patched ${configPath} with customization toggles`);
       } catch { /* ignore */ }
@@ -107,9 +113,10 @@ export function runInit(workspacePath: string | undefined, opts: InitOpts): void
       hooksScope: 'project',
     };
     // If a legacy file exists, port its values forward so users keep their config.
+    let legacy: Record<string, unknown> | undefined;
     if (fs.existsSync(legacyConfig)) {
       try {
-        const legacy = JSON.parse(fs.readFileSync(legacyConfig, 'utf8')) as Record<string, unknown>;
+        legacy = JSON.parse(fs.readFileSync(legacyConfig, 'utf8')) as Record<string, unknown>;
         settings = { ...settings, ...legacy };
         log.gray(`Imported config from legacy ${legacyConfig}`);
       } catch { /* ignore parse errors */ }
@@ -117,8 +124,11 @@ export function runInit(workspacePath: string | undefined, opts: InitOpts): void
     // Apply customization toggles last so they win over legacy values.
     if (opts.git === true)         { settings.gitEnabled = true; }
     if (opts.fileBrowser === true) { settings.enableFileBrowser = true; }
-    if (opts.profile)              { settings.profilePath = opts.profile; }
+    if (opts.profile)              { settings.profilePath = opts.profile; addProfileRef(settings, opts.profile); }
     if (opts.sessionName)          { settings.sessionName = opts.sessionName; }
+    // Never persist a defaulted resumeSession:false — on disk it looks explicit
+    // and blocks the loop's resumeSession=true default (opencode.db explosion).
+    omitDefaultedKeys(settings, legacy);
     writeFileSecure(configPath, JSON.stringify(settings, null, 2));
     log.success(`Created ${configPath}`);
   }
@@ -180,7 +190,7 @@ export function initCommand(program: Command): void {
     .option('--session-name <name>', 'Session display name (opencode --title, copilot --name, shown in pixel-office)')
     .option('--git', 'Enable git auto-commit (sets gitEnabled=true)')
     .option('--file-browser', 'Enable file browser tab (sets enableFileBrowser=true)')
-    .option('--profile <path>', 'Use this AUTODEV.md profile (sets profilePath)')
+    .option('--profile <path>', 'Reference this profile file from PROGRAM.md (adds it to customProfileRefs)')
     .option('--force', 'Overwrite existing files')
     .action((workspacePath: string | undefined, opts: InitOpts) => {
       runInit(workspacePath, opts);

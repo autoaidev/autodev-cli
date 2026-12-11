@@ -742,33 +742,62 @@ export function moveTaskToFailed(filePath: string, task: Pick<Task, 'id' | 'text
 /** A line the user re-queued by un-checking a cancelled / failed line. */
 export interface RequeuedLine {
   kind: 'cancelled' | 'failed';
-  /** Id the terminal line carried. */
-  oldId: string;
-  /** Id the re-queued line carries now (fresh for a cancelled task; the same for a failed one). */
-  id: string;
+  /** Id the terminal line carried (undefined for an id-less terminal line). */
+  oldId?: string;
+  /** Id the re-queued line carries now (fresh for a cancelled task; the same for a failed one; none when it had none). */
+  id?: string;
   text: string;
+}
+
+/** A candidate for {@link requeueUncheckedTerminalLines}: an open line ending in a terminal label. */
+export interface RequeueCandidate {
+  kind: 'cancelled' | 'failed';
+  /** The line's task id, if any. */
+  id?: string;
+  /**
+   * The line still starts with the `<date>` markCancelled / moveTaskToFailed
+   * wrote after `[x]` — `- [ ] <date> [id] text (label)`: the `[x]` was flipped
+   * back by hand. Strong evidence the line really was terminal.
+   */
+  dated: boolean;
+}
+
+export interface RequeueOptions {
+  /** Fresh id for a re-queued CANCELLED task (default shortId). */
+  mintId?: () => string;
+  /**
+   * Is there evidence this candidate really was a terminal line (and nobody else
+   * owns it)? Default: only the `dated` form — a line whose text merely ENDS in
+   * "(cancelled)" is ordinary task text and is never touched without evidence.
+   */
+  accept?: (c: RequeueCandidate) => boolean;
 }
 
 /**
  * The documented RE-QUEUE rule for terminal lines (A6 / G17 / Q2):
  *
- *   An OPEN line (`[ ]` / `[~]`) that carries a task id AND still ends with the
- *   ` (cancelled)` / ` (failed: …)` label is a terminal line the user un-checked
- *   — `- [ ] <date> [id] text (cancelled)` (the date is left over from `[x]`) or
- *   `- [ ] [id] text (cancelled)`. It is re-queued: rewritten to a clean
- *   `- [ ] [id] text`. A re-queued CANCELLED task gets a FRESH id (its old id stays
- *   cancelled everywhere — registry, office, tombstones — and is never resurrected);
- *   a re-queued FAILED task keeps its id (failed → queued{requeued} is a legal
- *   transition).
+ *   An OPEN line (`[ ]` / `[~]`) that still ends with the ` (cancelled)` /
+ *   ` (failed: …)` label AND for which there is EVIDENCE it really was a terminal
+ *   line (`opts.accept`; the loop accepts: the leftover `<date>` prefix of an
+ *   un-checked `[x] <date> …` line, a tombstoned id for cancelled, an id the
+ *   loop / registry knows failed for failed — and never an id the enqueuer is
+ *   still delivering) is re-queued: rewritten to a clean `- [ ] [id] text`. A
+ *   re-queued CANCELLED task gets a FRESH id (its old id stays cancelled
+ *   everywhere — registry, office, tombstones — and is never resurrected); a
+ *   re-queued FAILED task keeps its id (failed → queued{requeued} is a legal
+ *   transition); an id-less terminal line is re-queued without an id.
  *
  *   An open line with a cancelled (tombstoned) id but WITHOUT the label is what a
  *   provider writes when it restores its own stale copy of TODO.md (grok), so the
  *   loop re-cancels it. To re-run a cancelled task, un-check it and keep the label
- *   (or submit it again).
+ *   (or submit it again). A line whose text merely ends in "(cancelled)" with no
+ *   evidence is left exactly as written.
  *
  * One atomic write when anything matched. Returns what was re-queued.
  */
-export function requeueUncheckedTerminalLines(filePath: string, mintId: () => string = shortId): RequeuedLine[] {
+export function requeueUncheckedTerminalLines(filePath: string, opts: RequeueOptions = {}): RequeuedLine[] {
+  const mintId = opts.mintId ?? shortId;
+  const accept = opts.accept ?? ((c: RequeueCandidate) => c.dated);
   const entries = readEntries(filePath);
   if (!entries) { return []; }
   const out: RequeuedLine[] = [];
@@ -777,20 +806,23 @@ export function requeueUncheckedTerminalLines(filePath: string, mintId: () => st
     if (!p || p.status === 'done') { continue; }
     let id = p.id;
     let body = p.text;
+    let dated = false;
     if (!id) {
       const dm = body.match(/^\d{4}-\d{2}-\d{2}\s+(.+)$/u);
-      if (!dm) { continue; }
-      const ex = extractId(dm[1]);
-      if (!ex.id) { continue; }
-      id = ex.id; body = ex.text;
+      if (dm) {
+        dated = true;
+        const ex = extractId(dm[1]);
+        id = ex.id; body = ex.text;
+      }
     }
     const lm = body.match(TERMINAL_LABEL_RE);
     if (!lm) { continue; }
     const text = baseText(body).trim();
     if (!text) { continue; }
     const kind: RequeuedLine['kind'] = lm[1] === 'cancelled' ? 'cancelled' : 'failed';
-    const newId = kind === 'cancelled' ? mintId() : id;
-    entries[i] = { text: `${linePrefix(entries[i].text)}[ ] [${newId}] ${text}`, cr: entries[i].cr };
+    if (!accept({ kind, id, dated })) { continue; }
+    const newId = !id ? undefined : kind === 'cancelled' ? mintId() : id;
+    entries[i] = { text: `${linePrefix(entries[i].text)}[ ] ${newId ? `[${newId}] ` : ''}${text}`, cr: entries[i].cr };
     out.push({ kind, oldId: id, id: newId, text });
   }
   if (out.length) { writeFileAtomicSync(filePath, joinEntries(entries)); }

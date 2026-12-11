@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
 import { execSync } from 'child_process';
-import { parseTodo, pickNextTask, countRemaining, Task, pruneTodoToArchive, shortId, stableIdForLine, stableIdSalt, isFailedLine } from './todo';
+import { parseTodo, pickNextTask, countRemaining, Task, pruneTodoToArchive, shortId, stableIdForLine, stableIdSalt, isFailedLine, isCancelledLine, stableIdsForLines, RequeueCandidate } from './todo';
 import { todoWriter } from './todoWriteManager';
 import { buildPrompt } from './prompt';
 import { rebuildProfile } from './messageBuilder';
@@ -593,6 +593,10 @@ export class TaskLoopRunner implements LoopControl {
    * `[~]` (no `## Failed` move), random A2A task ids (webhook.ts).
    */
   private _harnessOn = true;
+  /** Round 2 #4: the reminder sendToAi in flight (null when none). */
+  private _reminderSend: Promise<unknown> | null = null;
+  /** Round 2 #4: the last running task whose cancel was finalized. */
+  private _lastCancelledId: string | null = null;
   /** B12: hook lines the bus forwarder will send on the next tick (bounded). */
   private _busFwdQueue: Array<{ line: Record<string, unknown>; sessionName: string | undefined }> = [];
   private _busFwdScheduled = false;
@@ -2074,6 +2078,8 @@ export class TaskLoopRunner implements LoopControl {
   /** _handleSteer + the steer-delivered event. The caller's ack fires unchanged. */
   private async _steerWithEvents(
     text: string, id: string | undefined, mode: 'queue' | 'interrupt', onDelivered?: () => void,
+    /** false for an interrupt's fallback delivery: steer() already emitted steer.accepted. */
+    emitAccepted = true,
   ): Promise<SteerReceipt['delivery'] | 'dropped'> {
     let delivery: SteerReceipt['delivery'] | 'dropped' | null = null;
     let pending = false;
@@ -2087,7 +2093,7 @@ export class TaskLoopRunner implements LoopControl {
     delivery = await this._handleSteer(text, ack, id);
     // steer.accepted strictly before steer.delivered (an ack that fired inside
     // _handleSteer is held in `pending` until here).
-    if (delivery !== 'dropped') { this._emitSteerAccepted(id ?? '', mode, delivery); }
+    if (delivery !== 'dropped' && emitAccepted) { this._emitSteerAccepted(id ?? '', mode, delivery); }
     if (pending) { emit(); }
     return delivery;
   }
@@ -2117,7 +2123,31 @@ export class TaskLoopRunner implements LoopControl {
 
   /** The parsed TODO line carrying `id`, if any. */
   private _findLine(todoPath: string, id: string): Task | undefined {
-    try { return parseTodo(todoPath).find(t => t.id === id); } catch { return undefined; }
+    let parsed: Task[];
+    try { parsed = parseTodo(todoPath); } catch { return undefined; }
+    // An open line wins over an older `[x]` line that carries the same id.
+    const open = parsed.find(t => t.id === id && t.status !== 'done');
+    if (open) { return open; }
+    const any = parsed.find(t => t.id === id);
+    if (any) { return any; }
+    // An id-less line whose stable id is `id` — the id the harness registry
+    // adopted it under (and the one dispatch will write). Returned WITH that id
+    // so a cancel writes `[id]` + the label into the line.
+    const ids = this._lineIds(parsed);
+    const i = ids.findIndex((x, k) => x === id && !parsed[k].id);
+    return i >= 0 ? { ...parsed[i], id } : undefined;
+  }
+
+  /**
+   * THE line → id mapping (round 2 #7): todo.ts stableIdsForLines over the FULL
+   * parsed file, the workspace salt, and tombstoned ids reserved — exactly what
+   * the harness engine / registry use (they reserve LoopControl.isCancelled ids),
+   * so an id-less line has one id everywhere.
+   */
+  private _lineIds(parsed: ReadonlyArray<Task>): string[] {
+    let salt = '';
+    try { salt = this._workspaceRoot ? stableIdSalt(this._workspaceRoot) : ''; } catch { salt = ''; }
+    return stableIdsForLines(parsed, { salt, reserved: (x) => this._tombstones.has(x) });
   }
 
   /**
@@ -2133,8 +2163,36 @@ export class TaskLoopRunner implements LoopControl {
       if (!fs.existsSync(todoPath)) { return; }
       ids = new Set(parseTodo(todoPath).map(t => t.id).filter((x): x is string => !!x));
     } catch { return; }
-    const n = this._tombstones.prune((id) => ids.has(id));
-    if (n) { this._cb?.log(`🧹 Dropped ${n} cancel tombstone(s) whose TODO.md line is gone`); }
+    // Round 2 #5: an id archived to DONE.md is still "present" — a provider's
+    // stale copy of TODO.md can restore its `[ ] [id]` line after the archive —
+    // and so is a line the enqueuer is still delivering / repairing. Those
+    // tombstones age out through the FIFO cap instead.
+    const archived = this._archivedIds();
+    const n = this._tombstones.prune((id) => ids.has(id) || archived.has(id) || this._enqueuer.isTracking(id));
+    if (n) { this._cb?.log(`🧹 Dropped ${n} cancel tombstone(s) whose line is gone`); }
+  }
+
+  /** Task ids mentioned in the workspace DONE.md archive (bounded read: last 4 MB). */
+  private _archivedIds(): Set<string> {
+    const out = new Set<string>();
+    const root = this._workspaceRoot;
+    if (!root) { return out; }
+    try {
+      const file = path.join(root, 'DONE.md');
+      const st = fs.statSync(file);
+      const max = 4 * 1024 * 1024;
+      let text: string;
+      if (st.size <= max) { text = fs.readFileSync(file, 'utf8'); }
+      else {
+        const fd = fs.openSync(file, 'r');
+        try { const buf = Buffer.alloc(max); fs.readSync(fd, buf, 0, max, st.size - max); text = buf.toString('utf8'); }
+        finally { fs.closeSync(fd); }
+      }
+      const re = /\[(task-(?:\d{4}-\d{2}-\d{2}|\d{8})-[a-f0-9]{6}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-f0-9]{16})\]/gi;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) { out.add(m[1]); }
+    } catch { /* no archive */ }
+    return out;
   }
 
   /**
@@ -2198,11 +2256,18 @@ export class TaskLoopRunner implements LoopControl {
       }
     })();
     let t: ReturnType<typeof setTimeout> | undefined;
-    const ok = await Promise.race([
+    const TIMEOUT = Symbol('timeout');
+    const res = await Promise.race<boolean | typeof TIMEOUT>([
       work,
-      new Promise<boolean>((r) => { t = setTimeout(() => r(false), Math.max(0, this.cancelTimeoutMs)); t.unref?.(); }),
+      new Promise<typeof TIMEOUT>((r) => { t = setTimeout(() => r(TIMEOUT), Math.max(0, this.cancelTimeoutMs)); t.unref?.(); }),
     ]);
     if (t) { clearTimeout(t); }
+    let ok = res === true;
+    if (res === TIMEOUT) {
+      // The provider cancel hung past the bound: try the launcher kill as a last resort.
+      log('⚠️ cancel: the provider cancel timed out — trying to kill the launched turn process');
+      ok = await killFallback();
+    }
     if (!ok) { log('⚠️ cancel: the provider did not confirm the turn ended — moving on'); }
     return ok;
   }
@@ -2217,10 +2282,29 @@ export class TaskLoopRunner implements LoopControl {
    */
   private _recancelAfterSend(taskId: string | undefined): void {
     const rc = this._cancel;
-    if (!rc || rc.taskId !== taskId || rc.recancelled) { return; }
+    if (!rc || rc.taskId !== taskId) {
+      // Round 2 #4: the cancel was already finalized while this (reminder) send
+      // was still starting a turn for the cancelled task. Stop that turn — but
+      // only when no other task's turn is running (a root-scoped cancel would
+      // otherwise hit the NEXT task).
+      if (taskId && this._lastCancelledId === taskId && !this._currentTaskId) {
+        this._cb?.log(`⏹ a turn for cancelled task ${taskId} started after its cancel — stopping it`);
+        void this._cancelProviderTurn();
+      }
+      return;
+    }
+    if (rc.recancelled) { return; }
     rc.recancelled = true;
     this._cb?.log('⏹ cancel landed while the turn was starting — stopping the started turn too');
     rc.done = rc.done.then(() => this._cancelProviderTurn());
+  }
+
+  /** Round 2 #4: remember the reminder send in flight so the finalizer can wait for it (bounded). */
+  private _trackReminderSend<T>(p: Promise<T>): Promise<T> {
+    this._reminderSend = p;
+    const clear = (): void => { if (this._reminderSend === p) { this._reminderSend = null; } };
+    p.then(clear, clear);
+    return p;
   }
 
   /**
@@ -2235,6 +2319,20 @@ export class TaskLoopRunner implements LoopControl {
     const rec = this._cancel;
     if (!rec) { return; }
     try {
+      // Round 2 #4: a reminder send still starting a turn for this task may start
+      // it AFTER the provider cancel saw nothing in flight. Wait for that send
+      // (bounded), then make sure the started turn is cancelled too — before
+      // reading rec.done (which the re-cancel replaces).
+      const pendingSend = this._reminderSend;
+      if (pendingSend) {
+        let tm: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          pendingSend.then(() => undefined, () => undefined),
+          new Promise<void>((r) => { tm = setTimeout(r, Math.max(0, this.cancelTimeoutMs)); tm.unref?.(); }),
+        ]);
+        if (tm) { clearTimeout(tm); }
+        this._recancelAfterSend(rec.taskId);
+      }
       // Only a CONFIRMED-over turn may have its exit file unblocked: an empty exit
       // file is what keeps the next dispatch from landing on a per-turn CLI that
       // is still editing the repo ("CLI still running — skipping send").
@@ -2256,13 +2354,14 @@ export class TaskLoopRunner implements LoopControl {
           this._cb?.log(`⚡ Interrupted turn ended — re-dispatching ${rec.taskId} with the steer`);
         } else {
           // The task finished before the interrupt landed — deliver it as a plain steer.
-          void this._steerWithEvents(rec.resume.text, rec.resume.steerId, 'interrupt', rec.resume.onDelivered);
+          void this._steerWithEvents(rec.resume.text, rec.resume.steerId, 'interrupt', rec.resume.onDelivered, false);
         }
       } else {
         if (line) { await todoWriter.markCancelled(todoPath, line).catch(() => false); }
         this._emitCancelled(rec.taskId, line?.text ?? rec.text, rec.reason);
       }
     } finally {
+      if (!rec.resume) { this._lastCancelledId = rec.taskId; }
       if (this._cancel === rec) { this._cancel = null; }
       rec.resolveFinalized();
     }
@@ -2279,6 +2378,16 @@ export class TaskLoopRunner implements LoopControl {
         if (line) { await todoWriter.markCancelled(todoPath, line).catch(() => false); }
         this._forgetTask(rec.taskId);
         this._emitCancelled(rec.taskId, line?.text ?? rec.text, rec.reason);
+      } else if (todoPath) {
+        // An interrupt steer never re-dispatched (the loop is stopping): keep it
+        // as a TODO line (the turn-boundary buffer is already flushed) and ack it
+        // as buffered — never silently dropped.
+        const rs = rec.resume;
+        const ok = await todoWriter.append(todoPath, rs.text, shortId()).then(() => true, () => false);
+        if (ok) {
+          try { rs.onDelivered?.(); } catch { /* ignore */ }
+          this._emitSteerDelivered(rs.steerId, 'interrupt', 'buffered');
+        }
       }
     } finally { rec.resolveFinalized(); }
   }
@@ -2293,6 +2402,9 @@ export class TaskLoopRunner implements LoopControl {
       // tombstone it so the loop re-cancels it on sight.
       if (this._enqueuer.isTracking(taskId)) {
         this._tombstones.add(taskId, reason);
+        // Stop the verifier re-appending it (and ack the office delivery: the
+        // office learns the outcome from the cancel frame, never a redelivery).
+        this._enqueuer.forget(taskId, { ack: true });
         this._emitCancelled(taskId, '', reason);
         return { id: taskId, state: 'cancelled', done: resolved };
       }
@@ -2300,11 +2412,27 @@ export class TaskLoopRunner implements LoopControl {
     }
     if (line.status === 'done') { return { id: taskId, state: 'terminal', done: resolved }; }
     this._tombstones.add(taskId, reason); // sync: the loop can no longer dispatch it
+    this._enqueuer.forget(taskId, { ack: true }); // round 2 #5: no verifier re-append of a cancelled line
     if (this._resumeDispatch?.taskId === taskId) { this._resumeDispatch = null; }
     this._forgetTask(taskId);
     await todoWriter.markCancelled(todoPath, line).catch(() => false);
     this._emitCancelled(taskId, line.text, reason);
     return { id: taskId, state: 'cancelled', done: resolved };
+  }
+
+  /**
+   * Re-queue evidence for an un-checked terminal line (todo.ts
+   * requeueUncheckedTerminalLines): never an id the enqueuer is still
+   * delivering; then the leftover `<date>` of a flipped `[x] <date> …` line, a
+   * tombstoned id (cancelled), or an id the loop / registry knows failed.
+   */
+  private _acceptRequeue(c: RequeueCandidate): boolean {
+    if (c.id && this._enqueuer.isTracking(c.id)) { return false; }
+    if (c.dated) { return true; }
+    if (!c.id) { return false; }
+    if (c.kind === 'cancelled') { return this._tombstones.has(c.id); }
+    if (this._blockedTasks.has(c.id)) { return true; }
+    try { return this._liveEngine()?.registry.get(c.id)?.state === 'failed'; } catch { return false; }
   }
 
   /** Drop every per-task retry / blocked / attempt record for `key`. */
@@ -2419,17 +2547,30 @@ export class TaskLoopRunner implements LoopControl {
    * (A5): an id that exists only in memory would split the loop's id-keyed and
    * text-keyed retry / blocked bookkeeping.
    */
-  private async _ensureTaskId(todoPath: string, task: Task, tasks: Task[]): Promise<Task> {
+  private async _ensureTaskId(todoPath: string, task: Task, tasks: Task[]): Promise<Task | null> {
     if (task.id) { return task; }
-    let salt = '';
-    try { salt = this._workspaceRoot ? stableIdSalt(this._workspaceRoot) : ''; } catch { salt = ''; }
     // Occurrence = identical lines above it, so duplicate texts get distinct ids;
     // bump past any id already in the file (an earlier duplicate adopted it) and
     // past cancelled (tombstoned) ids — a re-added cancelled text starts fresh.
-    // ONE function shared with the harness registry's adoption (todo.ts).
-    const id = stableIdForLine(tasks, task, { salt, reserved: (x) => this._tombstones.has(x) });
+    // ONE mapping shared with the harness registry's adoption (_lineIds); `tasks`
+    // is the FULL parsed file (never the tombstone-filtered pick list, whose
+    // occurrence counts would differ).
+    const idx = tasks.indexOf(task);
+    let id = idx >= 0 ? this._lineIds(tasks)[idx] : undefined;
+    if (!id) {
+      let salt = '';
+      try { salt = this._workspaceRoot ? stableIdSalt(this._workspaceRoot) : ''; } catch { salt = ''; }
+      id = stableIdForLine(tasks, task, { salt, reserved: (x) => this._tombstones.has(x) });
+    }
     const ok = await todoWriter.assignId(todoPath, task, id).catch(() => false);
     if (!ok) {
+      // The line may have changed under us (a queued cancel rewrote it to
+      // `[x] … [S] … (cancelled)` first — the writes are serialized): dispatch
+      // only a line that is still open; null = skip it this iteration.
+      let cur: Task | undefined;
+      try { cur = parseTodo(todoPath).find(t => t.line === task.line && t.text === task.text); } catch { cur = undefined; }
+      if (!cur || cur.status === 'done') { return null; }
+      if (cur.id) { return cur; }
       this._cb?.log(`⚠️ Could not write task id ${id} back to TODO.md — dispatching the task without an id`);
       return task;
     }
@@ -2876,12 +3017,20 @@ export class TaskLoopRunner implements LoopControl {
       // A6 re-queue rule (todo.ts requeueUncheckedTerminalLines): a cancelled /
       // failed line the user un-checked (it still carries its label) is re-queued
       // as a clean `[ ]` line — a cancelled one under a FRESH id.
+      // Only with EVIDENCE the line really was terminal (round 2): a plain task
+      // whose text ends in "(cancelled)" is never rewritten, and an id the
+      // enqueuer is still delivering is never touched (its verifier would
+      // re-append the old id forever).
       if (tasks.some(t => t.status !== 'done' && /\((?:cancelled|failed:[^)]*)\)\s*$/u.test(t.text))) {
-        const requeued = await todoWriter.requeueUnchecked(todoPath).catch(() => []);
+        const requeued = await todoWriter.requeueUnchecked(todoPath, {
+          accept: (c) => this._acceptRequeue(c),
+        }).catch(() => []);
         for (const r of requeued) {
-          this._cb?.log(`↻ Re-queued un-checked ${r.kind} task${r.id !== r.oldId ? ` as ${r.id}` : ''}: ${discordLabel(r.text)}`);
-          if (r.kind === 'cancelled') { this._tombstones.remove(r.oldId); }
-          this._forgetTask(r.oldId);
+          this._cb?.log(`↻ Re-queued un-checked ${r.kind} task${r.id !== r.oldId && r.id ? ` as ${r.id}` : ''}: ${discordLabel(r.text)}`);
+          if (r.oldId) {
+            if (r.kind === 'cancelled') { this._tombstones.remove(r.oldId); }
+            this._forgetTask(r.oldId);
+          }
         }
         if (requeued.length) { tasks = parseTodo(todoPath); }
       }
@@ -2895,6 +3044,8 @@ export class TaskLoopRunner implements LoopControl {
         }
         tasks = parseTodo(todoPath);
       }
+      // The full parsed file — the id mapping (_ensureTaskId) needs it unfiltered.
+      const allTasks = tasks;
       // A3: a tombstoned line is never a candidate — filtered BEFORE any pick /
       // attempt bookkeeping, so a line the re-cancel above could not rewrite (or a
       // second copy) can never spin the loop or be force-completed.
@@ -3008,7 +3159,7 @@ export class TaskLoopRunner implements LoopControl {
           // skipped): deliver the steer through the normal queue path instead, so
           // it is delivered — and acked — deterministically (A12).
           if (t) { this._cb?.log(`⚡ Interrupted turn still running — delivering the steer as a queued steer instead`); }
-          void this._steerWithEvents(rd.text, rd.steerId, 'interrupt', rd.onDelivered);
+          void this._steerWithEvents(rd.text, rd.steerId, 'interrupt', rd.onDelivered, false);
         }
       }
       if (!task && cliIsRunning) {
@@ -3039,26 +3190,35 @@ export class TaskLoopRunner implements LoopControl {
       }
 
       if (!task) {
-        // A9: a `## Failed` line (`[x] … (failed: …)`) is NOT completed work — it
-        // needs attention, exactly like the pre-1.5 blocked `[~]` line it replaces,
-        // so it keeps all_tasks_done from firing. (`(cancelled)` lines do not:
-        // nothing is left to do for them.)
-        const remaining = countRemaining(tasks) + tasks.filter(isFailedLine).length;
+        // All-done is decided from ACTIONABLE work only ([ ] / [~] lines). A
+        // `## Failed` line (`[x] … (failed: …)`) is terminal — nothing the loop
+        // can do until the user re-queues it — so it never keeps the agent from
+        // going idle (or `start --once` from exiting). It is NOT completed work
+        // either: it is reported as the additive `needs_attention` count on the
+        // all-done / idle frames (absent when 0, so those frames are unchanged)
+        // and is never archived to DONE.md.
+        const remaining = countRemaining(tasks);
+        const needsAttention = tasks.filter(isFailedLine).length;
+        const attention = needsAttention > 0 ? { needs_attention: needsAttention } : {};
         if (remaining === 0) {
           if (!allTasksDoneNotified) {
             allTasksDoneNotified = true;
             this._idleNotified = true;
-            this._cb?.log('All tasks completed ✓ — polling for new tasks…');
+            this._cb?.log(needsAttention
+              ? `All actionable tasks completed ✓ — ${needsAttention} failed task(s) in ## Failed need attention — polling for new tasks…`
+              : 'All tasks completed ✓ — polling for new tasks…');
             this._notifyWebhook('all_tasks_done', {
               workDir:   this._workspaceRoot,
               gitRepo:   this._gitRepo,
               gitBranch: this._gitBranch,
+              ...attention,
             });
             // Explicit idle state — server flips badge to 'idle' on this signal.
             this._notifyWebhook('agent_idle', {
               workDir:   this._workspaceRoot,
               gitRepo:   this._gitRepo,
               gitBranch: this._gitBranch,
+              ...attention,
             });
             this._notifyDiscord('✅ All tasks done — waiting for more…');
             // Notify once-mode callers (e.g. `autodev start --once`) so they can
@@ -3185,7 +3345,9 @@ export class TaskLoopRunner implements LoopControl {
       // that would race the agent's own TODO writes (A16). Not with the harness
       // kill switch on (A7: pre-1.5 behaviour, no write-back).
       if (!task.id && !watchingInProgress && !cliIsRunning && this._harnessOn) {
-        task = await this._ensureTaskId(todoPath, task, tasks);
+        const withId = await this._ensureTaskId(todoPath, task, allTasks);
+        if (!withId) { this._clearCurrentTask(); continue; } // the line closed meanwhile
+        task = withId;
       }
       // Cancelled (queued cancel) while it was being picked — the cancel already
       // rewrote the line and reported it; never dispatch it. Checked BEFORE the
@@ -4013,7 +4175,7 @@ export class TaskLoopRunner implements LoopControl {
         if (resumeSteer) {
           const rs = resumeSteer;
           resumeSteer = null;
-          void this._steerWithEvents(rs.text, rs.steerId, 'interrupt', rs.onDelivered);
+          void this._steerWithEvents(rs.text, rs.steerId, 'interrupt', rs.onDelivered, false);
         }
         // The turn is over; the task is no longer "running" (a cancel while the
         // loop pauses below takes the queued path and completes at once).
@@ -5018,7 +5180,8 @@ export class TaskLoopRunner implements LoopControl {
         try {
           const reminderFile = writeMessageFile(this._workspaceRoot!, reminder);
           this._beginTurn(task.id);
-          await this._cb!.sendToAi(reminder, task.text, false, reminderFile);
+          const sent = this._trackReminderSend(this._cb!.sendToAi(reminder, task.text, false, reminderFile));
+          await sent;
           if (gone()) { this._recancelAfterSend(task.id); return; }
         } catch { /* ignore */ }
       };
@@ -5237,7 +5400,8 @@ export class TaskLoopRunner implements LoopControl {
         this._cb?.log(`⚠️ Check-in: reminding AI to mark TODO.md (${elapsedMin}m, JSONL quiet for ${Math.round(INACTIVITY_MS / 60_000)}m)`);
         try {
           const reminderFile = writeMessageFile(this._workspaceRoot!, reminder);
-          await this._cb!.sendToAi(reminder, task.text, false, reminderFile);
+          const sent = this._trackReminderSend(this._cb!.sendToAi(reminder, task.text, false, reminderFile));
+          await sent;
           if (gone()) { this._recancelAfterSend(task.id); return; }
         } catch { /* ignore */ }
       }, 3_000);

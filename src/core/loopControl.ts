@@ -166,6 +166,17 @@ export class TaskEnqueuer {
   /** Is a line with this id still awaiting durable confirmation? */
   isTracking(id: string): boolean { return this._verifier.has(id); }
 
+  /**
+   * Stop delivering `id` (it was cancelled while still being verified): the
+   * verifier never re-appends it again. `ack:true` sends its deferred office ack
+   * now (the office learns the outcome from the cancel frame, not a redelivery).
+   */
+  forget(id: string, opts: { ack?: boolean } = {}): void {
+    if (!this._verifier.has(id)) { return; }
+    this._verifier.forget(id, { ack: !!opts.ack });
+    this._meta.delete(id);
+  }
+
   /** Number of lines awaiting confirmation. */
   get trackedCount(): number { return this._verifier.size; }
 

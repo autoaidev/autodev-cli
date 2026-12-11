@@ -80,13 +80,19 @@ export function requestShutdown(reason: string, exitCode = 0, opts: ShutdownOpti
   if (_inProgress) { return _inProgress; }
   const timeoutMs = opts.timeoutMs ?? _timeoutMs ?? shutdownTimeoutMs();
   const log = opts.log ?? _log;
+  // Bind the process surface NOW. Reading the module-level `_proc` when the
+  // backstop timer / final exit fires would let a later install/reset swap the
+  // target under an in-flight teardown — e.g. a test resets `_proc` back to the
+  // real process and a stale teardown then calls process.exit(130) on the
+  // runner (the gracefulShutdown smoke "exit 130" flake).
+  const proc = _proc;
   _inProgress = (async () => {
     const deadline = Date.now() + timeoutMs;
     // Hard backstop: even if a step never settles (or the loop is wedged on a
     // timer), the process exits shortly after the budget.
     const hard = setTimeout(() => {
       log(`[autodev] shutdown exceeded ${timeoutMs}ms — exiting now.`);
-      _proc.exit(exitCode);
+      proc.exit(exitCode);
     }, timeoutMs + 500);
     for (const s of [..._steps]) {
       const remaining = deadline - Date.now();
@@ -99,7 +105,7 @@ export function requestShutdown(reason: string, exitCode = 0, opts: ShutdownOpti
       }
     }
     clearTimeout(hard);
-    _proc.exit(exitCode);
+    proc.exit(exitCode);
   })();
   return _inProgress;
 }
@@ -114,6 +120,7 @@ export function installShutdownSignals(opts: ShutdownOptions & { proc?: Shutdown
   if (opts.timeoutMs !== undefined) { _timeoutMs = opts.timeoutMs; }
   if (_installed) { return; }
   _installed = true;
+  const sigProc = _proc; // the process whose signals these handlers listen to
   let firstAt = 0;
   const handle = (sig: 'SIGINT' | 'SIGTERM'): void => {
     const code = sig === 'SIGINT' ? 130 : 143;
@@ -124,15 +131,15 @@ export function installShutdownSignals(opts: ShutdownOptions & { proc?: Shutdown
       // force. Only a deliberate second signal skips the graceful teardown.
       if (Date.now() - firstAt < FORCE_EXIT_DEBOUNCE_MS) { return; }
       _log(`[autodev] ${sig} again — forcing exit.`);
-      _proc.exit(code);
+      sigProc.exit(code);
       return;
     }
     firstAt = Date.now();
     void requestShutdown(sig, code);
   };
   try {
-    _proc.on('SIGINT', () => handle('SIGINT'));
-    _proc.on('SIGTERM', () => handle('SIGTERM'));
+    sigProc.on('SIGINT', () => handle('SIGINT'));
+    sigProc.on('SIGTERM', () => handle('SIGTERM'));
   } catch { /* signal handlers unavailable in this environment */ }
 }
 

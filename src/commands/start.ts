@@ -89,7 +89,7 @@ export function startCommand(program: Command): void {
         if (lock.locked && lock.by === 'harness' && !lockOff) {
           // A harness server owns the root: refuse (nothing has started yet, so
           // no shutdown path is needed — just end the action).
-          log.error(`✖ A harness server (pid ${lock.pid}) already owns this workspace (.autodev/harness.json) — refusing to start a second loop.`);
+          log.error(`✖ A harness server (pid ${lock.pid}) already owns this workspace (.autodev/harness.lock) — refusing to start a second loop.`);
           log.gray('  Drive it through its API, stop it first, or run `autodev start --force` to start anyway.');
           process.exitCode = EXIT_ROOT_BUSY;
           return;

@@ -1,6 +1,6 @@
 {
   "name": "autodev-cli",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "AutoAIDev CLI — autonomous AI task loop with VS Code / Cursor launcher",
   "author": "Peter Ivanov <peter@microweber.com>",
   "license": "MIT",
@@ -16,7 +16,7 @@
     "autodev": "./bin/autodev.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=18"
   },
   "main": "./out/index.js",
   "types": "./out/index.d.ts",

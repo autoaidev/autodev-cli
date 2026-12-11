@@ -139,7 +139,7 @@ export async function runHarnessHost(cwd: string, opts: HarnessHostOptions, tran
       ? `Another autodev loop (pid ${lock.pid}) already owns this workspace (office presence lock) — refusing to ${verb}.`
       : lock.by === 'loop'
         ? `Another autodev loop (pid ${lock.pid}) already owns this workspace (.autodev/harness.lock) — refusing to ${verb}.`
-        : `A harness server (pid ${lock.pid}) already owns this workspace (.autodev/harness.json) — refusing to ${verb} a second loop.`);
+        : `A harness server (pid ${lock.pid}) already owns this workspace (.autodev/harness.lock) — refusing to ${verb} a second loop.`);
     return;
   }
   let claim: AcquireRootLockResult;

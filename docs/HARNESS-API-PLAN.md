@@ -535,4 +535,4 @@ Recorded as each phase shipped.
 - **`AUTODEV_NO_OFFICE`.** `harness serve|stdio --no-office` sets `AUTODEV_NO_OFFICE=1` for the process and its children, so provider-launched `autodev mcp-operate` bridges refuse to reach the office too (not only the loop's own WS).
 - **`GET /v1/events.ndjson`** returns one JSON object `{"events":[…],"next":"<cursor>"}`, not one event per line as the name suggests.
 - **SDK reset handling.** On `stream.reset` the SDK reconnects from `<epoch>:<oldest_seq - 1>` so the new epoch's buffered events are replayed (de-dupe key = epoch + seq); `autodev harness watch --task` ends on an already-terminal task and re-reads the task after a reset.
-- **Package.** `engines.node >=20` (the CLI's own dependencies need it; the SDK module alone runs on 18) and `typesVersions` so `moduleResolution: node10` consumers resolve `autodev-cli/harness`.
+- **Package.** `engines.node >=18` (the CLI runs on 18; some optional dependencies such as mailparser declare 20) and `typesVersions` so `moduleResolution: node10` consumers resolve `autodev-cli/harness`.

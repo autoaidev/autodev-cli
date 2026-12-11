@@ -527,7 +527,7 @@ It returns as soon as events arrive, or empty after `wait` seconds. Pass `next` 
 import { HarnessClient, HarnessClientError } from 'autodev-cli/harness';
 ```
 
-`autodev-cli/harness` has no dependencies and no side effects on import. The module itself needs Node 18 or newer (global `fetch`); the `autodev-cli` package as a whole declares `engines.node >=20`, which its CLI dependencies need. TypeScript resolves `autodev-cli/harness` with `moduleResolution` `node10` (via `typesVersions`), `node16`/`nodenext` and `bundler`. It also re-exports the contract types: `Task`, `TaskState`, `HarnessEvent`, `AgentSnapshot`, `Prompt`, `SteerAccepted`, `TERMINAL_STATES` and the rest.
+`autodev-cli/harness` has no dependencies and no side effects on import. The module itself needs Node 18 or newer (global `fetch`); the `autodev-cli` package as a whole declares `engines.node >=18`. TypeScript resolves `autodev-cli/harness` with `moduleResolution` `node10` (via `typesVersions`), `node16`/`nodenext` and `bundler`. It also re-exports the contract types: `Task`, `TaskState`, `HarnessEvent`, `AgentSnapshot`, `Prompt`, `SteerAccepted`, `TERMINAL_STATES` and the rest.
 
 ### Connecting
 
@@ -830,4 +830,4 @@ A lock that exists but cannot be read (permissions) is never removed.
 
 **Limitation.** The VS Code extension's in-process loop does not take the root lock yet, so it can still run beside a CLI loop on the same workspace.
 
-**Harness changes in the same release:** held steers for queued tasks and `steer.delivered{delivery:"dropped"}` (§3, steer); the SDK replays a new epoch's events after `stream.reset`; `watch --task` ends on an already-terminal task; the package declares `engines.node >=20` and `typesVersions` for `autodev-cli/harness`.
+**Harness changes in the same release:** held steers for queued tasks and `steer.delivered{delivery:"dropped"}` (§3, steer); the SDK replays a new epoch's events after `stream.reset`; `watch --task` ends on an already-terminal task; the package declares `engines.node >=18` and `typesVersions` for `autodev-cli/harness`.

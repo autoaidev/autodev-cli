@@ -9,7 +9,7 @@
 //   cancel   → tombstone + line rewrite (queued) or the cancel invariant (running)
 //   command  → TaskLoopRunner._handleCommand (/restart /clear /retry /resume /cancel)
 //   snapshot → loop state for GET /v1/agent
-//   onLifecycle / onDelivered / onSteerDelivered → local listeners that fire with
+//   onLifecycle / onDelivered / onSteerAccepted / onSteerDelivered → local listeners that fire with
 //              or without an office binding (G5, G14)
 //
 // `TaskEnqueuer` is the ONE enqueue body: it used to live inline in
@@ -55,6 +55,8 @@ export interface TaskDeliveredEvent {
 export type LifecycleListener = (type: string, payload: Record<string, unknown>) => void;
 export type DeliveredListener = (ev: TaskDeliveredEvent) => void;
 export type SteerDeliveredListener = (ev: { id: string; mode: 'queue' | 'interrupt'; delivery: SteerReceipt['delivery']; task_id: string | null }) => void;
+/** Fired when the loop accepted a steer (before it is delivered) — the `steer.accepted` event. */
+export type SteerAcceptedListener = (ev: { id: string; mode: 'queue' | 'interrupt'; delivery: SteerReceipt['delivery']; task_id: string | null }) => void;
 
 export interface SteerOptions {
   mode?: 'queue' | 'interrupt';
@@ -105,6 +107,7 @@ export interface LoopControl {
   onLifecycle(listener: LifecycleListener): () => void;
   onDelivered(listener: DeliveredListener): () => void;
   onSteerDelivered(listener: SteerDeliveredListener): () => void;
+  onSteerAccepted(listener: SteerAcceptedListener): () => void;
 }
 
 export interface TaskEnqueuerOptions {

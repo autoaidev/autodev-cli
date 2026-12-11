@@ -139,7 +139,8 @@ export interface HookBusOptions {
 }
 
 export interface TurnContext {
-  task_id: string;
+  /** null for a turn on a task that has no id yet (an id-less watched `[~]` line). */
+  task_id: string | null;
   turn_id: string;
   attempt?: number;
 }
@@ -173,6 +174,19 @@ export type SubscriptionCloseReason = 'closed' | 'overflow' | 'bus_closed' | 'si
 export interface LifecycleListener {
   (frame: string, payload: Record<string, unknown>): void;
 }
+
+/**
+ * Sees every hooks-events.jsonl line the bus handles, in file order per source:
+ * `record` lines (in-process writers; already redacted + stamped, `json` is the
+ * exact line written) and `tail` lines (out-of-process writers; the parsed line
+ * as written, NOT redacted — a listener that ships it must redact). The office
+ * forwarder (taskLoop, `hookForwarder: 'bus'`) is the consumer. Lifecycle frames
+ * never reach it.
+ */
+export type RawLineListener = (line: Record<string, unknown>, json: string, origin: 'record' | 'tail') => void;
+
+/** Synchronous tap on every published envelope (the engine feeds the registry from it). */
+export type EventTap = (ev: HarnessEvent) => void;
 
 /** Published by the bus: lets the caller collect what one call produced. */
 export type Published = HarnessEvent[];
@@ -262,7 +276,7 @@ export class Subscription {
 
 // ── the bus ────────────────────────────────────────────────────────────────
 
-interface OpenTurn { task_id: string; turn_id: string; startedAt: number }
+interface OpenTurn { task_id: string | null; turn_id: string; startedAt: number }
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v);
@@ -310,6 +324,8 @@ export class HookBus {
   private readonly _norm: EnvelopeNormalizer;
   private readonly _subs = new Set<Subscription>();
   private readonly _lifecycle = new Set<LifecycleListener>();
+  private readonly _rawLine = new Set<RawLineListener>();
+  private readonly _taps = new Set<EventTap>();
   private readonly _turnHints = new Map<string, TurnOutcome>();
   private readonly _recentErrors = new Map<string, number>();
   private _turn: OpenTurn | null = null;
@@ -370,7 +386,7 @@ export class HookBus {
   get ring(): EventRing { return this._ring; }
   get subscriberCount(): number { return this._subs.size; }
   get closed(): boolean { return this._closed; }
-  get currentTurn(): { task_id: string; turn_id: string } | null {
+  get currentTurn(): { task_id: string | null; turn_id: string } | null {
     return this._turn ? { task_id: this._turn.task_id, turn_id: this._turn.turn_id } : null;
   }
   get agentState(): AgentStateData | null { return this._agentState; }
@@ -415,7 +431,8 @@ export class HookBus {
     } finally {
       this._collect = prev;
     }
-    if (this._o.persist !== false) {
+    const persist = this._o.persist !== false;
+    if (persist || this._rawLine.size) {
       const line: Record<string, unknown> = { ...red };
       if (line['timestamp'] === undefined) { line['timestamp'] = new Date(this._clock()).toISOString(); }
       if (!preStamped) {
@@ -424,10 +441,14 @@ export class HookBus {
       }
       line[HOOK_LINE_KEYS.seq] = this._ring.lastSeq;
       line[HOOK_LINE_KEYS.marker] = this.nonce;
-      try {
-        fs.mkdirSync(path.dirname(this.file), { recursive: true });
-        fs.appendFileSync(this.file, JSON.stringify(line) + '\n', 'utf8');
-      } catch { /* telemetry write must never break a task */ }
+      const json = JSON.stringify(line);
+      if (persist) {
+        try {
+          fs.mkdirSync(path.dirname(this.file), { recursive: true });
+          fs.appendFileSync(this.file, json + '\n', 'utf8');
+        } catch { /* telemetry write must never break a task */ }
+      }
+      this._emitRawLine(line, json, 'record');
     }
     return out;
   }
@@ -473,6 +494,26 @@ export class HookBus {
       this._collect = prev;
     }
     return out;
+  }
+
+  /** Every hook line the bus records or tails (see RawLineListener). Returns an unsubscribe fn. */
+  onRawLine(l: RawLineListener): () => void {
+    this._rawLine.add(l);
+    return () => { this._rawLine.delete(l); };
+  }
+
+  /**
+   * Synchronous tap on every envelope as it is published (before subscribers are
+   * scheduled). Not a subscriber: no cap, no backpressure, no filtering. A tap
+   * may publish (re-entrant appends keep seq order). Returns an unsubscribe fn.
+   */
+  onEvent(l: EventTap): () => void {
+    this._taps.add(l);
+    return () => { this._taps.delete(l); };
+  }
+
+  private _emitRawLine(line: Record<string, unknown>, json: string, origin: 'record' | 'tail'): void {
+    for (const l of [...this._rawLine]) { try { l(line, json, origin); } catch { /* listener bug ≠ bus bug */ } }
   }
 
   /** Listen to every lifecycle frame (the TaskRegistry hooks in here). Returns an unsubscribe fn. */
@@ -607,6 +648,9 @@ export class HookBus {
     const entry = this._ring.append(d);
     this._lastPublishAt = this._clock();
     if (this._collect) { this._collect.push(entry.ev); }
+    if (this._taps.size) {
+      for (const t of [...this._taps]) { try { t(entry.ev); } catch { /* tap bug ≠ bus bug */ } }
+    }
     this._onPublish(entry);
     return entry.ev;
   }
@@ -849,6 +893,7 @@ export class HookBus {
     let obj: unknown;
     try { obj = JSON.parse(s); } catch { return; }
     if (!isObj(obj) || obj[HOOK_LINE_KEYS.marker] === this.nonce) { return; }
+    if (this._rawLine.size) { this._emitRawLine(obj, s, 'tail'); }
     try {
       const red = this._redact(obj);
       const stamped = Object.prototype.hasOwnProperty.call(obj, HOOK_LINE_KEYS.task);
@@ -870,6 +915,8 @@ export class HookBus {
     if (this._watcher) { try { this._watcher.close(); } catch { /* ignore */ } this._watcher = null; }
     for (const sub of [...this._subs]) { sub._close('bus_closed'); }
     this._lifecycle.clear();
+    this._rawLine.clear();
+    this._taps.clear();
     // No bus-aware loop any more: writers fall back to "no key" (bus-time inference).
     if (this._wroteTurnFile) { removeCurrentTurn(this.root); }
     this._turn = null;

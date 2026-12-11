@@ -15,8 +15,9 @@ import * as path from 'path';
 export interface CurrentTurn {
   task_id: string | null;
   turn_id: string | null;
-  /** ISO time of the last write. */
+  /** Not written any more (the file is exactly `{task_id, turn_id}`); '' when absent. */
   at: string;
+  /** Not written any more; 0 when absent. */
   pid: number;
 }
 
@@ -24,14 +25,17 @@ export function currentTurnPath(root: string): string {
   return path.join(root, '.autodev', 'current-turn.json');
 }
 
-/** Atomic (tmp → rename) write. Never throws. */
+/**
+ * THE writer of current-turn.json (atomic tmp → rename; never throws). The file
+ * format is exactly `{task_id, turn_id}` — what the loop has always written and
+ * what the hook scripts read. Called by the HookBus on turn boundaries (and by
+ * the loop directly only when it runs without a harness engine).
+ */
 export function writeCurrentTurn(root: string, ctx: { task_id: string | null; turn_id: string | null } | null): void {
   const file = currentTurnPath(root);
-  const body: CurrentTurn = {
+  const body = {
     task_id: ctx?.task_id ?? null,
     turn_id: ctx?.turn_id ?? null,
-    at: new Date().toISOString(),
-    pid: process.pid,
   };
   const tmp = `${file}.${process.pid}.tmp`;
   try {

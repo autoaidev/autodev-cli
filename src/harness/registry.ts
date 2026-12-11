@@ -25,10 +25,9 @@
 // aside to `tasks.json.bad` and the registry starts empty.
 // ---------------------------------------------------------------------------
 
-import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { shortId } from '../todo';
+import { shortId, stableTaskId, stableIdsForLines } from '../todo';
 import type { Task as TodoTask } from '../todo';
 import type {
   HarnessErrorCode,
@@ -88,12 +87,14 @@ export interface TaskInternal {
   lastError: string | null;
   /** Last FINAL assistant message (≤ 32 KB tail); copied to `final_message` on terminal. */
   lastMessage: string | null;
+  /** The loop's dispatch-attempt counter (`_taskAttempts`), mirrored write-through. */
+  loopAttempts: number;
 }
 
 export function emptyInternal(): TaskInternal {
   return {
     hardFailAttempts: 0, strandCount: 0, noProgressCount: 0, blocked: false,
-    pendingRetry: false, cancelRequested: null, lastError: null, lastMessage: null,
+    pendingRetry: false, cancelRequested: null, lastError: null, lastMessage: null, loopAttempts: 0,
   };
 }
 
@@ -199,9 +200,13 @@ export function isValidTaskId(id: unknown): id is string {
   return typeof id === 'string' && TASK_ID_RE.test(id);
 }
 
-/** Stable id for a TODO line without `[id]` (16 hex — accepted by todo.ts's parser). */
+/**
+ * Stable id for a TODO line without `[id]` (16 hex — accepted by todo.ts's
+ * parser): todo.ts `stableTaskId(text, 0)`, the id the loop's own backfill gives
+ * the first line with this text. Line-aware adoption uses `stableIdForLine`.
+ */
 export function stableTaskIdForText(text: string): string {
-  return crypto.createHash('sha256').update(text.trim(), 'utf8').digest('hex').slice(0, 16);
+  return stableTaskId(text.trim(), 0);
 }
 
 /** Keep the last `max` bytes of `s` (UTF-8 safe). */
@@ -441,6 +446,20 @@ export class TaskRegistry {
     return { task: cloneTask(rec.task), created: true };
   }
 
+  /**
+   * A task adopted from TODO.md (`source:'todo'`) whose real origin became known
+   * later (the enqueuer reports office / discord / email / harness at delivery).
+   * Only ever refines `todo`; returns whether it changed.
+   */
+  refineSource(id: string, source: TaskSource): boolean {
+    const r = this._recs.get(id);
+    if (!r || r.task.source !== 'todo' || source === 'todo' || !SOURCES.includes(source)) { return false; }
+    r.task.source = source;
+    r.task.updated_at = this._iso();
+    this._schedule();
+    return true;
+  }
+
   /** Set `delivered_at` once (TodoTaskVerifier confirmed the line). Idempotent. */
   markDelivered(id: string, at?: string): Task {
     const r = this._recs.get(id);
@@ -480,6 +499,22 @@ export class TaskRegistry {
     return { task: cloneTask(r.task), pending: true };
   }
 
+  /**
+   * Roll back a task the engine could not hand to the loop (submit → enqueue
+   * failed). Removes the record and its idempotency key(s) without a transition;
+   * the engine reports the failure itself. Only for a task still `queued` with no
+   * history beyond its creation. Returns false when it was not discarded.
+   */
+  discard(id: string): boolean {
+    const r = this._recs.get(id);
+    if (!r || r.task.state !== 'queued' || r.task.transitions.length > 1) { return false; }
+    this._recs.delete(id);
+    this._msgBuf.delete(id);
+    for (const [k, v] of [...this._idem]) { if (v.id === id) { this._idem.delete(k); } }
+    this._schedule();
+    return true;
+  }
+
   /** Engine finalizer (§3.5 step 3): move a cancel-requested task to `cancelled`. */
   finalizeCancel(id: string, reason?: TaskReason): Task {
     const r = this._recs.get(id);
@@ -508,6 +543,7 @@ export class TaskRegistry {
       case 'task_cancelled': return this._onCancelled(payload);
       case 'task_progress': return this._onProgress(payload);
       case 'task_checkin': return this._onCheckin(payload);
+      case 'task_stranded': return this._onStranded(payload);
       case 'rate_limit': return this._onPause(payload, 'retrying', 'rate_limited');
       case 'reauth_required': return this._onPause(payload, 'queued', 'reauth_required');
       default: return { task: null, steps: [], ignored: `not a task frame: ${type}` };
@@ -559,6 +595,8 @@ export class TaskRegistry {
           }
         } else {
           this._msgBuf.set(id, buf);
+          this._dirty = true;
+          return { task: cloneTask(r.task), steps };
         }
         break;
       }
@@ -579,7 +617,11 @@ export class TaskRegistry {
         }
         break;
       }
-      default: break;
+      default:
+        // A pure seq bump (tool/turn/… events): mark dirty, persist with the next
+        // real change or flush — never one tasks.json write per streamed event.
+        this._dirty = true;
+        return { task: cloneTask(r.task), steps };
     }
     this._schedule();
     return { task: cloneTask(r.task), steps };
@@ -599,16 +641,31 @@ export class TaskRegistry {
   adoptFromTodo(parsed: readonly TodoTask[], opts: { startup?: boolean; source?: TaskSource } = {}): AdoptResult {
     const out: AdoptResult = { adopted: [], reconciled: [], needsIdWriteBack: [] , skipped: 0 };
     const source = opts.source ?? 'todo';
+    // Ids already spoken for in this file: explicit `[id]`s, and records matched by
+    // an earlier line of this call (two identical id-less lines are two tasks).
+    const claimed = new Set<string>(parsed.map((x) => x?.id).filter((x): x is string => !!x));
+    // The id the loop's dispatch backfill would write for each line (todo.ts —
+    // same function family as the loop's stableIdForLine).
+    const lineIds = stableIdsForLines(parsed.filter((x) => !!x));
+    let li = -1;
     for (const t of parsed) {
-      if (!t || typeof t.text !== 'string' || !t.text.trim()) { continue; }
+      if (!t) { continue; }
+      li++;
+      if (typeof t.text !== 'string' || !t.text.trim()) { continue; }
       let r = t.id ? this._recs.get(t.id) : undefined;
+      const lineId = t.id ?? lineIds[li];
       if (!r && !t.id) {
-        r = this._findRecByText(t.text) ?? this._recs.get(stableTaskIdForText(t.text));
+        r = this._recs.get(lineId);
+        if (!r || claimed.has(r.task.id)) {
+          const byText = this._findRecByText(t.text);
+          r = byText && !claimed.has(byText.task.id) ? byText : undefined;
+        }
+        if (r) { claimed.add(r.task.id); } else { claimed.add(lineId); }
       }
       if (!r) {
         if (t.status === 'done') { continue; }
         if (this.counts().nonTerminal >= this._maxNonTerminal) { out.skipped++; continue; }
-        const id = t.id ?? stableTaskIdForText(t.text);
+        const id = lineId;
         if (!t.id) { out.needsIdWriteBack.push({ line: t.line, id, text: t.text }); }
         if (t.status === 'in-progress') {
           const rec = this._create({ id, text: t.text, source, priority: 'normal', state: 'running', cause: 'picked' });
@@ -990,6 +1047,25 @@ export class TaskRegistry {
     if (!r) { return { task: null, steps: [], ignored: 'check-in for unknown task' }; }
     if (r.task.state !== 'running') { return { task: cloneTask(r.task), steps: [], ignored: `check-in while ${r.task.state}` }; }
     const steps = this._apply(r, 'retrying', { reason: 'no_progress', cause: 'retry' }) ?? [];
+    return { task: cloneTask(r.task), steps };
+  }
+
+  /**
+   * The engine's stranded sweep reset a `[~]` line to `[ ]` (local-only frame,
+   * never sent to the office): running / waiting_input / retrying →
+   * interrupted → queued{stranded}. A task already queued is a no-op.
+   */
+  private _onStranded(payload: Record<string, unknown>): ApplyResult {
+    const { rec: r } = this._resolve(payload, false);
+    if (!r) { return { task: null, steps: [], ignored: 'stranded for unknown task' }; }
+    const c = num(payload['count']);
+    if (c !== null) { r.internal.strandCount = c; }
+    const st = r.task.state;
+    if (st !== 'running' && st !== 'waiting_input' && st !== 'retrying') {
+      this._schedule();
+      return { task: cloneTask(r.task), steps: [], ignored: `stranded while ${st}` };
+    }
+    const steps = this._apply(r, 'interrupted', { reason: 'stranded', cause: 'interrupted' }) ?? [];
     return { task: cloneTask(r.task), steps };
   }
 

@@ -221,6 +221,13 @@ export interface AutodevSettings {
    */
   maxStrandRetries: number;
   /**
+   * How hook events reach the office (pixel-office `hook_event` frames):
+   * 'poll' (default) — tail `.autodev/hooks-events.jsonl` every 10 s;
+   * 'bus' — forward each line as the harness HookBus sees it (no 10 s latency).
+   * Behind a flag until the bus path is validated (HARNESS-API-PLAN Q6).
+   */
+  hookForwarder: 'poll' | 'bus';
+  /**
    * Move completed [x] tasks from TODO.md into DONE.md every N
    * completed tasks (0 = disabled). Keeps the active TODO file short.
    */
@@ -360,6 +367,7 @@ export const SETTINGS_DEFAULTS: AutodevSettings = {
   maxTaskAttempts: 3,
   maxProviderRetries: 10,
   maxStrandRetries: 3,
+  hookForwarder: 'poll',
   pruneTodoEveryNTasks: 0,
   journalLearnEveryNTasks: 0,
   profileEveryNTasks: 200,

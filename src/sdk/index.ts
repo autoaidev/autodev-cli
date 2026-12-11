@@ -8,6 +8,11 @@ import { closeAllClaudeTuiClients } from '../providers/claudeTuiProvider';
 import { closeAllCopilotSdkSessions } from '../providers/copilotSdkProvider';
 import { closeAllGrokTuiSessions } from '../providers/grokTuiProvider';
 import { closeAllDummySessions } from '../providers/dummy/ProviderState';
+import type { HarnessHandle } from '../harness/engine';
+import type { LoopControl } from '../core/loopControl';
+
+export { HarnessEngine, harnessEngineEnabled } from '../harness/engine';
+export type { HarnessHandle, HarnessEngineOptions, EngineSubmitInput, EngineCancelResult, EngineSnapshot } from '../harness/engine';
 
 // ---------------------------------------------------------------------------
 // AutoDev standalone SDK — use without VS Code.
@@ -37,6 +42,12 @@ export interface LoopStartOptions {
    * provider sessions.
    */
   onRemovedFromOffice?: (reason: string) => void;
+  /**
+   * Called once the loop's harness engine (HookBus + TaskRegistry) is live —
+   * before the provider starts. `harness serve` attaches its transports here.
+   * Not called when the engine is disabled (AUTODEV_HARNESS_ENGINE=0).
+   */
+  onHarness?: (h: HarnessHandle) => void;
 }
 
 class LoopApi {
@@ -56,8 +67,9 @@ class LoopApi {
       ?? 'claude-tui';
     // `todoPath` rides on the callbacks object: the runner reads it in start()
     // (in-memory override of settings.todoPath).
-    const callbacks: LoopCallbacks & { todoPath?: string } = {
+    const callbacks: LoopCallbacks = {
       ...(options.todoPath ? { todoPath: options.todoPath } : {}),
+      ...(options.onHarness ? { onHarness: options.onHarness } : {}),
       workspaceRoot: root,
       fileWatcher: new NodeFileWatcher(),
       sendToAi: (prompt: string, _label: string, includeProfile?: boolean, messageFile?: string) =>
@@ -90,6 +102,15 @@ class LoopApi {
 
     await this._runner.start(callbacks);
   }
+
+  /** The running loop's harness handle ({engine, bus, registry, control}); null when not running. */
+  get harness(): HarnessHandle | null { return this._runner.harness; }
+
+  /** The loop's control seam (enqueue / steer / cancel / snapshot). */
+  get control(): LoopControl { return this._runner.control; }
+
+  /** Notified each time a start() creates the harness engine. Returns an unsubscribe fn. */
+  onHarness(listener: (h: HarnessHandle) => void): () => void { return this._runner.onHarness(listener); }
 
   stop(): void {
     this._runner.stop();

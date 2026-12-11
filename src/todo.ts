@@ -406,6 +406,50 @@ export function stableTaskId(text: string, occurrence = 0): string {
 }
 
 /**
+ * THE id an id-less line of `tasks` gets (the loop's dispatch backfill AND the
+ * harness registry's adoption use this one function, so both agree): the
+ * occurrence index is the number of identical lines above it, bumped past any
+ * id already present in the file. A line that already has an id returns it.
+ */
+export function stableIdForLine(tasks: ReadonlyArray<Pick<Task, 'id' | 'text' | 'line'>>, task: Pick<Task, 'id' | 'text' | 'line'>): string {
+  if (task.id) { return task.id; }
+  let occurrence = tasks.filter(t => t.line < task.line && t.text === task.text).length;
+  const taken = new Set(tasks.map(t => t.id).filter((x): x is string => !!x));
+  let id = stableTaskId(task.text, occurrence);
+  while (taken.has(id)) { id = stableTaskId(task.text, ++occurrence); }
+  return id;
+}
+
+/**
+ * `stableIdForLine` for every line of `tasks` in one O(n) pass (same result per
+ * line; for watchers / adoption over a whole file). Index-aligned with `tasks`.
+ */
+export function stableIdsForLines(tasks: ReadonlyArray<Pick<Task, 'id' | 'text' | 'line'>>): string[] {
+  const taken = new Set(tasks.map(t => t.id).filter((x): x is string => !!x));
+  // Lines sorted by line number give "identical lines above" as a running count.
+  const order = tasks.map((t, i) => i).sort((a, b) => tasks[a].line - tasks[b].line);
+  const seen = new Map<string, number>();
+  const out = new Array<string>(tasks.length);
+  let k = 0;
+  while (k < order.length) {
+    // Lines sharing one line number (not produced by the parser) see the same count.
+    const ln = tasks[order[k]].line;
+    const group: number[] = [];
+    while (k < order.length && tasks[order[k]].line === ln) { group.push(order[k]); k++; }
+    for (const i of group) {
+      const t = tasks[i];
+      if (t.id) { out[i] = t.id; continue; }
+      let occurrence = seen.get(t.text) ?? 0;
+      let id = stableTaskId(t.text, occurrence);
+      while (taken.has(id)) { id = stableTaskId(t.text, ++occurrence); }
+      out[i] = id;
+    }
+    for (const i of group) { seen.set(tasks[i].text, (seen.get(tasks[i].text) ?? 0) + 1); }
+  }
+  return out;
+}
+
+/**
  * Write `id` into the line of an id-less `task` (`- [ ] text` → `- [ ] [id] text`).
  * Returns true when the line now carries the id. A line that already has an id is
  * left untouched (returns true only if it is this id).

@@ -71,9 +71,12 @@ export function writeCurrentTurn(root: string, ctx: { task_id: string | null; tu
 
 /** Is the process that wrote this file still the one running under its pid? */
 export function currentTurnWriterAlive(t: Pick<CurrentTurn, 'pid' | 'pidStart'>): boolean {
-  if (!t.pid) { return true; } // older writer without a pid: trusted as before
+  if (!t.pid || t.pid <= 0) { return true; } // older writer without a pid: trusted as before
   if (t.pid === process.pid) { return !t.pidStart || selfStart() === null || t.pidStart === selfStart(); }
-  if (t.pid <= 1 || !pidAlive(t.pid)) { return false; }
+  // pid 1 is legitimate: a deployer Docker agent runs the loop AS PID 1 (no
+  // --init). It is always "alive" (init / EPERM), so only the start identity can
+  // tell the container's loop from the host's init — compare it when present.
+  if (!pidAlive(t.pid)) { return false; }
   if (!t.pidStart) { return true; }
   const now = processIdentity(t.pid);
   return now === null || now === t.pidStart;

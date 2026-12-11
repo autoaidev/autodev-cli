@@ -88,14 +88,18 @@ export function processIdentity(pid: number): string | null {
 
 /**
  * Is the harness/loop named by `info` still running?
- *   - pid must be > 1 (pid 1 = init: always "alive" via EPERM, never ours) and alive;
+ *   - pid must be alive; pid 1 (always "alive" via init / EPERM) only with a
+ *     matching recorded start identity (Docker PID-1 loop), never without;
  *   - linux: the recorded `pidStart` must match /proc/<pid>/stat starttime — a
  *     record WITHOUT pidStart is stale (every writer on linux records it; a
  *     hand-written / truncated file must not lock the root forever);
  *   - other OSes (no cheap start identity): liveness only.
  */
 export function isLiveHarness(info: { pid: number; pidStart?: string | null } | null | undefined): boolean {
-  if (!info || !Number.isInteger(info.pid) || info.pid <= 1 || !pidAlive(info.pid)) { return false; }
+  if (!info || !Number.isInteger(info.pid) || info.pid <= 0 || !pidAlive(info.pid)) { return false; }
+  // pid 1 is always "alive" (init / EPERM) — it counts only with a MATCHING start
+  // identity (a harness running as PID 1 in a Docker container without --init).
+  if (info.pid === 1 && (!info.pidStart || processIdentity(1) !== info.pidStart)) { return false; }
   if (process.platform !== 'linux') { return true; } // no cheap identity: liveness only
   if (!info.pidStart) { return false; }              // linux writers always record it → stale record
   const now = processIdentity(info.pid);

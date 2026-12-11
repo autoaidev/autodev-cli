@@ -20,7 +20,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { AcpSession, decodeAcpUpdateStandard } from '../out/providers/acp/AcpSession.js';
-import { CANCELLED_EXIT_CODE, CANCEL_ESCALATION_MS, cancelBudget } from '../out/providers/base/cancel.js';
+import { CANCELLED_EXIT_CODE, CANCEL_ESCALATION_MS, CANCEL_HEADROOM_MS, CANCEL_MAX_TOTAL_MS, LOOP_CANCEL_TIMEOUT_MS, cancelBudget } from '../out/providers/base/cancel.js';
+import { grokCancelSettled, readGrokTurnEndSince, GROK_CANCEL_QUIET_MS } from '../out/providers/grok/tui.js';
+import { createRequire } from 'node:module';
 import { sendClaudeTuiPrompt, cancelClaudeTui, isClaudeTuiBusy, __setClaudeTuiClientForTest } from '../out/providers/claude/tui.js';
 import { sendCopilotSdkPrompt, cancelCopilotSdk, isCopilotSdkBusy, __setCopilotSdkForTest, closeAllCopilotSdkSessions } from '../out/providers/copilot/sdk.js';
 
@@ -104,8 +106,70 @@ await ok('A13: cancelBudget — grace + escalation, below the loop timeout by de
   const past = cancelBudget(10, Date.now() - 60_000);
   assert.strictEqual(past.graceLeft(), 0);
   assert.strictEqual(past.left(), 0);
-  assert.strictEqual(past.left(250), 250, 'minimum honoured');
-  assert.ok(30_000 + CANCEL_ESCALATION_MS < 35_000, 'default grace + escalation < the loop cancelTimeoutMs (35 s)');
+  assert.strictEqual(past.left(250), 0, 'a minMs floor never pierces the hard cap');
+  const soft = cancelBudget(10, Date.now() - 10_000);
+  assert.strictEqual(soft.left(250), 250, 'minMs floor honoured inside the hard cap');
+});
+
+await ok('round-2 #6: ONE shared constant — every budget ≤ loop timeout − 2 s headroom', async () => {
+  assert.strictEqual(CANCEL_MAX_TOTAL_MS + CANCEL_HEADROOM_MS, LOOP_CANCEL_TIMEOUT_MS);
+  assert.ok(CANCEL_HEADROOM_MS >= 2000);
+  const require = createRequire(import.meta.url);
+  const { TaskLoopRunner } = require('../out/taskLoop.js');
+  assert.strictEqual(new TaskLoopRunner().cancelTimeoutMs, LOOP_CANCEL_TIMEOUT_MS, 'the loop waits exactly the shared constant');
+  const now = Date.now();
+  for (const [grace, minTotal] of [[30_000, 0], [60_000, 0], [0, 12_000], [30_000, 12_000], [40_000, 40_000]]) {
+    const b = cancelBudget(grace, now, { minTotalMs: minTotal });
+    assert.ok(b.graceLeft() <= CANCEL_MAX_TOTAL_MS && b.left() <= CANCEL_MAX_TOTAL_MS && b.left(60_000) <= CANCEL_MAX_TOTAL_MS,
+      `grace ${grace} / minTotal ${minTotal}: capped at ${CANCEL_MAX_TOTAL_MS}`);
+  }
+  assert.ok(cancelBudget(0, now, { minTotalMs: 12_000 }).left() >= 11_900, 'tmux minimum reserved even with grace 0');
+  assert.strictEqual(30_000 + CANCEL_ESCALATION_MS, CANCEL_MAX_TOTAL_MS, 'default grace + escalation = the cap');
+});
+
+await ok('round-2 #3: ACP cancel stops re-sending session/cancel once a new turn started', async () => {
+  const logFile = path.join(TMP, 'acp-methods.log');
+  const { sess } = makeSession({ FAKE_ACP_CANCEL_MODE: 'ignore', FAKE_ACP_LOG: logFile });
+  const turn = sess.runTurn('WORK', () => {});
+  await waitFor(() => sess.isBusy(), 5000, 'busy');
+  const t0 = Date.now();
+  const pc = sess.cancelTurn({ graceMs: 5000, restart: false });
+  await sleep(700);
+  sess._turnGen++; // what a new runTurn does (the old one ended)
+  const res = await pc;
+  assert.strictEqual(res, true, 'the cancelled turn is over');
+  assert.ok(Date.now() - t0 < 2000, `stopped waiting promptly (${Date.now() - t0} ms), no escalation`);
+  const count = () => fs.readFileSync(logFile, 'utf8').split('\n').filter((l) => l === 'session/cancel').length;
+  const n = count();
+  await sleep(1200);
+  assert.strictEqual(count(), n, 'no session/cancel sent at the new turn');
+  assert.ok(sess.isAlive(), 'agent not SIGKILLed under the new turn');
+  sess.close();
+  await turn;
+});
+
+await ok('round-2 #1: grok-tui cancel — a stale footer / scrollback is not "still running"', async () => {
+  const stale = 'answer text\n\nShift+Tab:mode │ Ctrl+c:cancel';
+  const running = '⠧ Waiting for response… 1.5s … [stop]';
+  assert.strictEqual(grokCancelSettled({ sessionAlive: true, turnEndedSinceEscape: true, visiblePane: running, paneQuietMs: 0 }), true, 'turn_ended since the Escape → settled, whatever the pane says');
+  assert.strictEqual(grokCancelSettled({ sessionAlive: true, turnEndedSinceEscape: false, visiblePane: stale, paneQuietMs: GROK_CANCEL_QUIET_MS }), true, 'stale Ctrl+c footer that does not repaint → settled');
+  assert.strictEqual(grokCancelSettled({ sessionAlive: true, turnEndedSinceEscape: false, visiblePane: 'Shift+Tab:mode │ Ctrl+x:shortcuts', paneQuietMs: 0 }), true, 'idle footer in the visible pane → settled');
+  assert.strictEqual(grokCancelSettled({ sessionAlive: false, turnEndedSinceEscape: false, visiblePane: '', paneQuietMs: 0 }), true, 'session gone → settled');
+  assert.strictEqual(grokCancelSettled({ sessionAlive: true, turnEndedSinceEscape: false, visiblePane: running, paneQuietMs: 300 }), false, 'running indicator + repainting + no turn_ended → still running (only then kill)');
+
+  const ev = path.join(TMP, 'events.jsonl');
+  fs.writeFileSync(ev, JSON.stringify({ type: 'turn_ended', outcome: 'completed' }) + '\n'); // a PREVIOUS turn
+  const start = fs.statSync(ev).size;
+  let r = readGrokTurnEndSince(ev, start);
+  assert.strictEqual(r.ended, false, 'an older turn_ended (before the Escape) does not count');
+  fs.appendFileSync(ev, JSON.stringify({ type: 'tool_call', name: 'x' }) + '\n');
+  r = readGrokTurnEndSince(ev, r.offset);
+  assert.strictEqual(r.ended, false);
+  fs.appendFileSync(ev, JSON.stringify({ type: 'turn_ended', outcome: 'cancelled' }) + '\n' + '{"type":"partial');
+  r = readGrokTurnEndSince(ev, r.offset);
+  assert.strictEqual(r.ended, true, 'a cancelled turn_ended after the Escape counts');
+  assert.strictEqual(r.offset, fs.statSync(ev).size - '{"type":"partial'.length, 'partial last line left for the next read');
+  assert.deepStrictEqual(readGrokTurnEndSince(path.join(TMP, 'missing.jsonl'), 0), { ended: false, offset: 0 }, 'missing file → no');
 });
 
 await ok('A13: ACP forced cancel finishes within grace + escalation', async () => {

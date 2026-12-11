@@ -33,18 +33,15 @@ export function taskkillArgs(pid: number): string[] {
   return ['/PID', String(pid), '/T', '/F'];
 }
 
-/**
- * Collect every transitive descendant pid of `pid` by walking /proc (Linux
- * only). Best-effort: returns [] if /proc is unavailable or unreadable.
- */
-function collectDescendantsProc(pid: number): number[] {
-  const out: number[] = [];
+/** One process-table snapshot: pid → ppid (POSIX). */
+export type ProcessTable = Map<number, number>;
+
+/** Snapshot via /proc (linux). null when /proc is unavailable. */
+function processTableProc(): ProcessTable | null {
   try {
-    // parent pid -> [child pids], built from a single /proc snapshot.
-    const childrenByParent = new Map<number, number[]>();
+    const table: ProcessTable = new Map();
     for (const name of fs.readdirSync('/proc')) {
       if (!/^\d+$/.test(name)) { continue; }
-      const p = Number(name);
       try {
         const stat = fs.readFileSync(`/proc/${name}/stat`, 'utf8');
         // The comm (field 2) is wrapped in parens and may itself contain spaces
@@ -52,65 +49,66 @@ function collectDescendantsProc(pid: number): number[] {
         //   <state> <ppid> <pgrp> ...
         const rparen = stat.lastIndexOf(')');
         if (rparen < 0) { continue; }
-        const rest = stat.slice(rparen + 2).split(' ');
-        const ppid = Number(rest[1]);
-        if (!Number.isFinite(ppid)) { continue; }
-        const arr = childrenByParent.get(ppid);
-        if (arr) { arr.push(p); } else { childrenByParent.set(ppid, [p]); }
+        const ppid = Number(stat.slice(rparen + 2).split(' ')[1]);
+        if (Number.isFinite(ppid)) { table.set(Number(name), ppid); }
       } catch { /* process vanished mid-scan */ }
     }
-    const stack = [pid];
-    const seen = new Set<number>();
-    while (stack.length) {
-      const cur = stack.pop() as number;
-      for (const c of childrenByParent.get(cur) ?? []) {
-        if (seen.has(c)) { continue; }
-        seen.add(c);
-        out.push(c);
-        stack.push(c);
-      }
-    }
-  } catch { /* /proc unavailable (e.g. darwin) */ }
-  return out;
+    return table;
+  } catch { return null; }
 }
 
-/**
- * Collect every transitive descendant of `pid` from ONE `ps` snapshot (darwin /
- * other POSIX without /proc). Best-effort: [] when `ps` is unavailable.
- */
-function collectDescendantsPs(pid: number): number[] {
-  const out: number[] = [];
+/** Snapshot via ONE `ps -A` call (darwin / other POSIX). null when unavailable. */
+function processTablePs(): ProcessTable | null {
   try {
     const r = child_process.spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
-    if (r.status !== 0 || typeof r.stdout !== 'string') { return out; }
-    const childrenByParent = new Map<number, number[]>();
+    if (r.status !== 0 || typeof r.stdout !== 'string') { return null; }
+    const table: ProcessTable = new Map();
     for (const line of r.stdout.split('\n')) {
       const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
-      if (!m) { continue; }
-      const c = Number(m[1]);
-      const pp = Number(m[2]);
-      const arr = childrenByParent.get(pp);
-      if (arr) { arr.push(c); } else { childrenByParent.set(pp, [c]); }
+      if (m) { table.set(Number(m[1]), Number(m[2])); }
     }
-    const stack = [pid];
-    const seen = new Set<number>();
-    while (stack.length) {
-      const cur = stack.pop() as number;
-      for (const c of childrenByParent.get(cur) ?? []) {
-        if (seen.has(c)) { continue; }
-        seen.add(c);
-        out.push(c);
-        stack.push(c);
-      }
+    return table;
+  } catch { return null; }
+}
+
+/** Counter of process-table snapshots taken (test/diagnostic seam: one per kill at most). */
+let _snapshots = 0;
+export function processTableSnapshotCount(): number { return _snapshots; }
+
+/** One snapshot of the process table on this platform (null on win32 / failure). */
+export function snapshotProcessTable(): ProcessTable | null {
+  if (process.platform === 'win32') { return null; }
+  _snapshots++;
+  return process.platform === 'linux' ? (processTableProc() ?? processTablePs()) : processTablePs();
+}
+
+/** Transitive descendants of `pid` in a snapshot, parents before children. */
+export function descendantsIn(table: ProcessTable, pid: number): number[] {
+  const childrenByParent = new Map<number, number[]>();
+  for (const [c, pp] of table) {
+    const arr = childrenByParent.get(pp);
+    if (arr) { arr.push(c); } else { childrenByParent.set(pp, [c]); }
+  }
+  const out: number[] = [];
+  const stack = [pid];
+  const seen = new Set<number>([pid]);
+  while (stack.length) {
+    const cur = stack.pop() as number;
+    for (const c of childrenByParent.get(cur) ?? []) {
+      if (seen.has(c)) { continue; }
+      seen.add(c);
+      out.push(c);
+      stack.push(c);
     }
-  } catch { /* best effort */ }
+  }
   return out;
 }
 
 /** Every transitive descendant pid of `pid` on this platform ([] on win32). */
 export function collectDescendants(pid: number): number[] {
   if (!Number.isInteger(pid) || pid <= 1 || process.platform === 'win32') { return []; }
-  return process.platform === 'linux' ? collectDescendantsProc(pid) : collectDescendantsPs(pid);
+  const t = snapshotProcessTable();
+  return t ? descendantsIn(t, pid) : [];
 }
 
 /**
@@ -143,48 +141,67 @@ export function ownProcessGroup(): number {
       const pgrp = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]);
       return Number.isInteger(pgrp) && pgrp > 0 ? pgrp : 0;
     }
+    // darwin/BSD: a `ps` spawn — cache a positive answer (node never setsid()s itself).
+    if (_ownPgrp > 0) { return _ownPgrp; }
     const r = child_process.spawnSync('ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
     const pgrp = Number(String(r.stdout ?? '').trim());
-    return Number.isInteger(pgrp) && pgrp > 0 ? pgrp : 0;
+    if (Number.isInteger(pgrp) && pgrp > 0) { _ownPgrp = pgrp; return pgrp; }
+    return 0;
+  } catch { return 0; }
+}
+let _ownPgrp = 0;
+
+/** Cached ancestor chain, valid while our ppid is unchanged (a re-parent — our
+ *  parent died — changes process.ppid and invalidates it). */
+let _ancestorCache: { ppid: number; set: Set<number> } | null = null;
+
+function ancestorsFrom(parentOf: (p: number) => number): Set<number> {
+  const out = new Set<number>([process.pid]);
+  if (process.ppid > 0) { out.add(process.ppid); }
+  let cur = process.ppid;
+  for (let i = 0; i < 256 && Number.isInteger(cur) && cur > 1; i++) {
+    out.add(cur);
+    cur = parentOf(cur);
+  }
+  return out;
+}
+
+function parentFromProc(p: number): number {
+  try {
+    const stat = fs.readFileSync(`/proc/${p}/stat`, 'utf8');
+    return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
   } catch { return 0; }
 }
 
 /**
  * This process and its ancestor chain (parent, grandparent, … up to init), so a
- * tree kill can never take out ourselves or whoever spawned us (B6). Linux walks
- * /proc; darwin/other uses one `ps` snapshot; win32 knows only self + parent.
- * Always contains process.pid (and process.ppid when > 0). Never throws.
+ * tree kill can never take out ourselves or whoever spawned us (B6). Cached
+ * until our ppid changes. Linux walks /proc (a few small reads); darwin/other
+ * derive it from a process-table snapshot — `table` when the caller already has
+ * one, else ONE `ps` call; win32 knows only self + parent. Always contains
+ * process.pid (and process.ppid when > 0). Never throws.
  */
-export function selfAndAncestors(): Set<number> {
-  const out = new Set<number>([process.pid]);
-  if (process.ppid > 0) { out.add(process.ppid); }
-  if (process.platform === 'win32') { return out; }
+export function selfAndAncestors(table?: ProcessTable | null): Set<number> {
+  const ppid = process.ppid;
+  if (_ancestorCache && _ancestorCache.ppid === ppid) { return _ancestorCache.set; }
+  let set: Set<number>;
   try {
-    let parentOf: (p: number) => number;
-    if (process.platform === 'linux') {
-      parentOf = (p) => {
-        try {
-          const stat = fs.readFileSync(`/proc/${p}/stat`, 'utf8');
-          return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
-        } catch { return 0; }
-      };
+    if (process.platform === 'win32') {
+      set = new Set<number>([process.pid]);
+      if (ppid > 0) { set.add(ppid); }
+    } else if (process.platform === 'linux' && !table) {
+      set = ancestorsFrom(parentFromProc);
     } else {
-      const map = new Map<number, number>();
-      const r = child_process.spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
-      for (const line of String(r.stdout ?? '').split('\n')) {
-        const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
-        if (m) { map.set(Number(m[1]), Number(m[2])); }
-      }
-      parentOf = (p) => map.get(p) ?? 0;
+      const t = table ?? snapshotProcessTable();
+      set = t ? ancestorsFrom((p) => t.get(p) ?? 0) : new Set<number>([process.pid, ppid].filter((x) => x > 0));
     }
-    let cur = process.ppid;
-    for (let i = 0; i < 256 && Number.isInteger(cur) && cur > 1; i++) {
-      out.add(cur);
-      cur = parentOf(cur);
-    }
-  } catch { /* best effort: self + parent */ }
-  return out;
+  } catch { set = new Set<number>([process.pid, ppid].filter((x) => x > 0)); }
+  _ancestorCache = { ppid, set };
+  return set;
 }
+
+/** Test seam: drop the cached ancestor chain. */
+export function __resetAncestorCacheForTest(): void { _ancestorCache = null; }
 
 /**
  * Force-kill an entire process tree rooted at `pid`, cross-platform.
@@ -193,13 +210,21 @@ export function selfAndAncestors(): Set<number> {
  * Refuses (no-op) when `pid` is THIS process or one of its ANCESTORS: the
  * descendant walk would otherwise signal us and our siblings, and `kill(-pid)`
  * on an ancestor's group would take out whoever spawned us. Self + ancestors are
- * also never signalled as "descendants". Returns false when refused.
+ * also never signalled as "descendants". Returns false when refused. At most ONE
+ * process-table snapshot per call (shared by the ancestor check on darwin/BSD
+ * and the descendant walk); `opts.table` reuses the caller's.
  */
-export function killProcessTree(pid: number, opts?: { signal?: NodeJS.Signals }): boolean {
+export function killProcessTree(pid: number, opts?: { signal?: NodeJS.Signals; table?: ProcessTable | null }): boolean {
   const signal = opts?.signal ?? 'SIGKILL';
   if (!Number.isInteger(pid) || pid <= 1) { return false; }
+  let table: ProcessTable | null | undefined = opts?.table;
+  // darwin/BSD: one snapshot serves both the (uncached) ancestor check and the walk.
+  if (table === undefined && process.platform !== 'linux' && process.platform !== 'win32'
+    && !(_ancestorCache && _ancestorCache.ppid === process.ppid)) {
+    table = snapshotProcessTable();
+  }
   let protectedPids: Set<number>;
-  try { protectedPids = selfAndAncestors(); } catch { protectedPids = new Set([process.pid, process.ppid]); }
+  try { protectedPids = selfAndAncestors(table); } catch { protectedPids = new Set([process.pid, process.ppid]); }
   if (protectedPids.has(pid)) { return false; }
 
   if (process.platform === 'win32') {
@@ -211,7 +236,8 @@ export function killProcessTree(pid: number, opts?: { signal?: NodeJS.Signals })
 
   // POSIX. Kill descendants FIRST so a killed parent can't re-parent live
   // children to init before we reach them (that is the orphan bug).
-  for (const d of collectDescendants(pid)) {
+  if (table === undefined) { table = snapshotProcessTable(); }
+  for (const d of table ? descendantsIn(table, pid) : []) {
     if (protectedPids.has(d)) { continue; }
     try { process.kill(d, signal); } catch { /* already gone */ }
   }
@@ -247,10 +273,12 @@ export async function killProcessTreeAndWait(
 ): Promise<boolean> {
   try {
     if (!Number.isInteger(pid) || pid <= 1) { return true; }
-    const protectedPids = selfAndAncestors();
+    // ONE snapshot: the ancestor check, the awaited set and the kill walk share it.
+    const table = snapshotProcessTable();
+    const protectedPids = selfAndAncestors(table);
     if (protectedPids.has(pid)) { return false; } // refused: never kill ourselves / our ancestors
-    const tree = [pid, ...collectDescendants(pid)].filter((p) => !protectedPids.has(p));
-    killProcessTree(pid, { signal: opts?.signal });
+    const tree = [pid, ...(table ? descendantsIn(table, pid) : [])].filter((p) => !protectedPids.has(p));
+    killProcessTree(pid, { signal: opts?.signal, table });
     const deadline = Date.now() + Math.max(0, opts?.timeoutMs ?? 5000);
     for (;;) {
       if (!tree.some(isPidAlive)) { return true; }

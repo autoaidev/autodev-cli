@@ -443,7 +443,10 @@ export function isOpenCodeHooksInstalled(workspaceRoot: string): boolean {
     // (another CLI copy's) counts as installed — never downgraded.
     const expectedDir = path.join(workspaceRoot, '.autodev').replace(/\\/g, '/');
     const rev = openCodePluginRevision(content);
-    return rev !== null && rev >= OPENCODE_PLUGIN_VERSION && content.includes(expectedDir);
+    if (rev === null || rev < OPENCODE_PLUGIN_VERSION || !content.includes(expectedDir)) { return false; }
+    // Same revision but different content (hand edit / un-bumped dev build) →
+    // repair; a newer revision is another copy's and is left alone.
+    return rev > OPENCODE_PLUGIN_VERSION || content === buildPluginContent(workspaceRoot);
   } catch {
     return false;
   }

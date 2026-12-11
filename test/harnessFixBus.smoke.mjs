@@ -22,7 +22,8 @@ import { RING_MAX_EVENTS, RING_MAX_BYTES } from '../out/harness/ring.js';
 import { readCurrentTurn, writeCurrentTurn, currentTurnPath } from '../out/harness/currentTurn.js';
 import { recordHookEvent } from '../out/core/hookSink.js';
 import { EnvelopeNormalizer, classifyHook, preTruncateStrings, PRE_TRUNCATE_HALF_BYTES } from '../out/harness/normalize.js';
-import { killProcessTree, killProcessTreeAndWait, selfAndAncestors, isPidAlive } from '../out/core/killProcessTree.js';
+import { killProcessTree, killProcessTreeAndWait, selfAndAncestors, isPidAlive, processTableSnapshotCount } from '../out/core/killProcessTree.js';
+import { processIdentity } from '../out/core/rootLock.js';
 import { isOperateForwardableHook } from '../out/commands/mcpOperate.js';
 import hm from '../out/hooksManager.js';
 import oc from '../out/openCodeHooksManager.js';
@@ -87,6 +88,14 @@ console.log('B3: current-turn.json liveness');
   }
   fs.writeFileSync(currentTurnPath(root), JSON.stringify({ task_id: 'OLD', turn_id: 't-3' }));
   ok(readCurrentTurn(root).task_id === 'OLD', 'file from an older writer (no pid) is trusted as before');
+  // round-2 #2: a Docker loop runs AS PID 1 — compare its start identity, never reject pid 1 outright.
+  const id1 = processIdentity(1);
+  fs.writeFileSync(currentTurnPath(root), JSON.stringify({ task_id: 'PID1', turn_id: 't-1', pid: 1, pidStart: id1 }));
+  ok(process.platform !== 'linux' || id1 === null || readCurrentTurn(root).task_id === 'PID1', 'writer is PID 1 with a matching identity → live');
+  fs.writeFileSync(currentTurnPath(root), JSON.stringify({ task_id: 'PID1', turn_id: 't-1', pid: 1, pidStart: '999999999999' }));
+  ok(process.platform !== 'linux' || id1 === null || readCurrentTurn(root).task_id === null, 'PID 1 with another identity (host init) → nulls');
+  fs.writeFileSync(currentTurnPath(root), JSON.stringify({ task_id: 'PID1', turn_id: 't-1', pid: 1 }));
+  ok(readCurrentTurn(root).task_id === 'PID1', 'PID 1 without a recorded identity → trusted (cannot tell)');
 
   // hook-append.mjs (Claude/Copilot hooks) honours the dead pid too.
   hm.installClaudeHooks(root);
@@ -132,6 +141,11 @@ console.log('B4: hook scripts / opencode plugin are upgrade-only + atomic');
   ok(hm.refreshHookScriptsIfStale(root) === true && fs.readFileSync(append, 'utf8') === hm.hookScriptBodies().append, 'older revision → upgraded');
   ok(fs.readFileSync(event, 'utf8') === newer, '…while the newer sibling stays');
   ok(fs.readdirSync(sdir).every((f) => !f.endsWith('.tmp')), 'no tmp files left behind (atomic write)');
+  // round-2 #4: same revision, different body → repaired (still never downgraded).
+  fs.writeFileSync(event, hm.hookScriptBodies().event.replace('stampTurn(d, jsonlPath);', '/* hand edit */'));
+  ok(hm.hookScriptRevisionOnDisk(event) === hm.HOOK_SCRIPTS_VERSION, 'hand-edited file keeps the current revision line');
+  ok(hm.refreshHookScriptsIfStale(root) === true && fs.readFileSync(event, 'utf8') === hm.hookScriptBodies().event, 'same revision + different body → repaired');
+  ok(hm.refreshHookScriptsIfStale(root) === false, 'identical bodies → nothing rewritten');
 
   const ocRoot = mk('f2-oc-');
   oc.installOpenCodeHooks(ocRoot);
@@ -144,6 +158,8 @@ console.log('B4: hook scripts / opencode plugin are upgrade-only + atomic');
   ok(fs.readFileSync(plugin, 'utf8') === newerPlugin, 'installOpenCodeHooks does not downgrade a newer plugin');
   fs.writeFileSync(plugin, src.replace(/^.*\n/, `// __autodev_opencode_hooks__ v${oc.OPENCODE_PLUGIN_VERSION - 1}\n`));
   ok(oc.isOpenCodeHooksInstalled(ocRoot) === false, 'older plugin revision → not installed');
+  fs.writeFileSync(plugin, src.replace('process.kill(t.pid, 0)', 'void 0'));
+  ok(oc.isOpenCodeHooksInstalled(ocRoot) === false, 'same plugin revision with a different body → not installed (repair)');
   oc.installOpenCodeHooks(ocRoot);
   ok(fs.readFileSync(plugin, 'utf8') === src, 'older plugin upgraded');
   ok(fs.readdirSync(path.dirname(plugin)).every((f) => !f.endsWith('.tmp')), 'no tmp plugin files left behind');
@@ -203,6 +219,22 @@ console.log('B6: killProcessTree never targets self / ancestors');
   const killed = await killProcessTreeAndWait(victim.pid, { timeoutMs: 5000 });
   ok(killed === true && !isPidAlive(victim.pid), 'an ordinary child tree is still reaped');
   ok(killProcessTree(process.pid) === false, 'in-process: kill(self) refused');
+  // round-2 #5: ancestors cached; at most ONE process-table snapshot per kill.
+  selfAndAncestors();
+  const v2 = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' });
+  await sleep(100);
+  let n0 = processTableSnapshotCount();
+  ok(selfAndAncestors() === selfAndAncestors(), 'ancestor set cached (same object while ppid is unchanged)');
+  ok(processTableSnapshotCount() === n0, 'cached ancestor lookups take no snapshot');
+  await killProcessTreeAndWait(v2.pid, { timeoutMs: 5000 });
+  ok(processTableSnapshotCount() - n0 === 1, `killProcessTreeAndWait: exactly one snapshot (${processTableSnapshotCount() - n0})`);
+  const v3 = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' });
+  await sleep(100);
+  n0 = processTableSnapshotCount();
+  killProcessTree(v3.pid);
+  ok(processTableSnapshotCount() - n0 === 1, 'killProcessTree: exactly one snapshot');
+  await sleep(100);
+  ok(!isPidAlive(v3.pid), 'and it still kills');
 }
 
 // ── B8 ─────────────────────────────────────────────────────────────────────

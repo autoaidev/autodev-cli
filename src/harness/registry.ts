@@ -29,7 +29,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { shortId, stableTaskId, stableIdsForLines } from '../todo';
+import { shortId, stableTaskId, stableIdsForLines, isCancelledLine, isFailedLine } from '../todo';
 import type { Task as TodoTask } from '../todo';
 import type {
   HarnessErrorCode,
@@ -185,6 +185,12 @@ export interface TaskRegistryOptions {
    * Default '' (unsalted; pure in-memory tests).
    */
   idSalt?: string;
+  /**
+   * Ids an id-less line must not be given (the loop's cancelled/tombstoned ids —
+   * LoopControl.isCancelled), bumped past exactly like the loop's dispatch
+   * backfill does, so both sides map a line to the same id. Default none.
+   */
+  reservedId?: (id: string) => boolean;
 }
 
 interface Rec {
@@ -283,6 +289,7 @@ export class TaskRegistry {
   private readonly _idemMax: number;
   private readonly _idemTtl: number;
   private readonly _salt: string;
+  private readonly _reserved?: (id: string) => boolean;
 
   constructor(opts: TaskRegistryOptions = {}) {
     const persist = opts.persist !== false;
@@ -302,6 +309,7 @@ export class TaskRegistry {
     this._idemMax = opts.limits?.idempotencyMax ?? IDEMPOTENCY_MAX;
     this._idemTtl = opts.limits?.idempotencyTtlMs ?? IDEMPOTENCY_TTL_MS;
     this._salt = opts.idSalt ?? '';
+    this._reserved = opts.reservedId;
     this._load();
   }
 
@@ -687,7 +695,7 @@ export class TaskRegistry {
     const claimed = new Set<string>(parsed.map((x) => x?.id).filter((x): x is string => !!x));
     // The id the loop's dispatch backfill would write for each line (todo.ts —
     // same function family as the loop's stableIdForLine).
-    const lineIds = stableIdsForLines(parsed.filter((x) => !!x), { salt: this._salt });
+    const lineIds = stableIdsForLines(parsed.filter((x) => !!x), { salt: this._salt, reserved: this._safeReserved() });
     let li = -1;
     for (const t of parsed) {
       if (!t) { continue; }
@@ -696,12 +704,12 @@ export class TaskRegistry {
       let r = t.id ? this._recs.get(t.id) : undefined;
       const lineId = t.id ?? lineIds[li];
       if (!r && !t.id) {
+        // ONE line → id mapping with the loop (round 2 #7): an id-less line is the
+        // record of its stable id, never a record matched by text (whose id the
+        // loop would not write at dispatch).
         r = this._recs.get(lineId);
-        if (!r || claimed.has(r.task.id)) {
-          const byText = this._findRecByText(t.text);
-          r = byText && !claimed.has(byText.task.id) ? byText : undefined;
-        }
-        if (r) { claimed.add(r.task.id); } else { claimed.add(lineId); }
+        if (r && claimed.has(r.task.id)) { r = undefined; }
+        claimed.add(lineId);
       }
       if (!r) {
         if (t.status === 'done') { continue; }
@@ -725,10 +733,23 @@ export class TaskRegistry {
       const st = r.task.state;
       let changed = false;
       if (t.status === 'done' && !isTerminal(st)) {
-        const cancelled = r.internal.cancelRequested !== null || /\(cancelled\)\s*$/.test(t.text);
-        const steps = cancelled
-          ? this._apply(r, 'cancelled', { reason: r.internal.cancelRequested ?? 'cancelled_by_client', cause: 'outcome' })
-          : this._drive(r, 'succeeded', { reason: 'agent_done', cause: 'outcome', verified: true });
+        // Only the DATED forms markCancelled / moveTaskToFailed write count: a
+        // hand-written `[x] text (cancelled)` is an ordinary completed task.
+        const cancelled = r.internal.cancelRequested !== null || isCancelledLine(t);
+        // A `[x] <date> … (failed: <reason>)` line (G17 `## Failed`) is a FAILURE, never a success.
+        const failedM = cancelled || !isFailedLine(t) ? null : /\s\(failed:\s*([^)]*)\)\s*$/.exec(t.text);
+        let steps: AppliedTransition[] | null;
+        if (cancelled) {
+          steps = this._apply(r, 'cancelled', { reason: r.internal.cancelRequested ?? 'cancelled_by_client', cause: 'outcome' });
+        } else if (failedM) {
+          const raw = failedM[1].trim();
+          const reason: TaskReason = (KNOWN_REASONS as readonly string[]).includes(raw) ? raw as TaskReason : 'provider_error';
+          r.internal.blocked = true;
+          r.internal.pendingRetry = false;
+          steps = this._drive(r, 'failed', { reason, cause: 'outcome' });
+        } else {
+          steps = this._drive(r, 'succeeded', { reason: 'agent_done', cause: 'outcome', verified: true });
+        }
         changed = !!steps?.length;
       } else if (opts.startup && t.status !== 'done' && (st === 'running' || st === 'waiting_input' || st === 'retrying')) {
         changed = !!this._apply(r, 'interrupted', { reason: 'stranded', cause: 'interrupted' })?.length;
@@ -911,6 +932,12 @@ export class TaskRegistry {
       this._recs.delete(r.task.id);
       this._msgBuf.delete(r.task.id);
     }
+  }
+
+  private _safeReserved(): ((id: string) => boolean) | undefined {
+    const f = this._reserved;
+    if (!f) { return undefined; }
+    return (id: string) => { try { return !!f(id); } catch { return false; } };
   }
 
   /**

@@ -152,7 +152,15 @@ export function countRemaining(tasks: Task[]): number {
  */
 function rewriteCheckbox(filePath: string, task: Task, fromMarker: RegExp, newMarker: string): void {
   const content = fs.readFileSync(filePath, 'utf8');
-  const lines = content.split('\n');
+  // CRLF-safe: match on each line WITHOUT its `\r` (`.+$` never matches across
+  // it) and put the ending back on write — a CRLF TODO.md used to be written
+  // back unchanged, so a task was re-dispatched forever.
+  const entries = splitEntries(content);
+  const lines = entries.map((e) => e.text);
+  const write = (): void => {
+    lines.forEach((t, i) => { entries[i] = { text: t, cr: entries[i].cr }; });
+    writeFileAtomicSync(filePath, joinEntries(entries));
+  };
   const src = fromMarker.source;
 
   const rewrite = (ln: string): string | null => {
@@ -166,7 +174,7 @@ function rewriteCheckbox(filePath: string, task: Task, fromMarker: RegExp, newMa
     const rewritten = rewrite(lines[lineIdx]);
     if (rewritten !== null) {
       lines[lineIdx] = rewritten;
-      fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
+      write();
       return;
     }
   }
@@ -182,7 +190,7 @@ function rewriteCheckbox(filePath: string, task: Task, fromMarker: RegExp, newMa
     const lineText = idMatch ? idMatch[2] : rawText;
     if ((task.id && lineId === task.id) || lineText === task.text) {
       lines[i] = `${m[1]}${newMarker} ${rawText}`;
-      fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
+      write();
       return;
     }
   }
@@ -211,7 +219,13 @@ export function resetAllInProgress(filePath: string): void {
 export function markDone(filePath: string, task: Task): void {
   const date = new Date().toISOString().slice(0, 10);
   const content = fs.readFileSync(filePath, 'utf8');
-  const lines = content.split('\n');
+  // CRLF-safe (see rewriteCheckbox): per-line `\r` stripped, restored on write.
+  const entries = splitEntries(content);
+  const lines = entries.map((e) => e.text);
+  const write = (): void => {
+    lines.forEach((t, i) => { entries[i] = { text: t, cr: entries[i].cr }; });
+    writeFileAtomicSync(filePath, joinEntries(entries));
+  };
 
   // Primary: replace by line number — preserves the full original text including
   // any [task-id] prefix, which the regex approach would miss (task.text strips the ID).
@@ -222,7 +236,7 @@ export function markDone(filePath: string, task: Task): void {
     if (m) {
       // Preserve everything after the marker (including any [task-id] prefix)
       lines[lineIdx] = `${m[1]}[x] ${date}  ${m[2].trimStart()}`;
-      fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
+      write();
       return;
     }
   }
@@ -240,7 +254,7 @@ export function markDone(filePath: string, task: Task): void {
     const matches = (task.id && lineId === task.id) || lineText === task.text;
     if (matches) {
       lines[i] = `${m[1]}[x] ${date}  ${rawText}`;
-      fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
+      write();
       return;
     }
   }
@@ -254,6 +268,8 @@ export function appendTask(filePath: string, text: string, id?: string): string 
   const taskId = id ?? shortId();
   const line = `- [ ] [${taskId}] ${text}`;
   let content = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
+  // Keep a CRLF file CRLF (the parser copes with either; mixed endings are just noise).
+  const eol = content.includes('\r\n') ? '\r\n' : '\n';
   const todoMatch = content.match(/^(##\s+Todo\s*\n)/mu);
   if (todoMatch && todoMatch.index !== undefined) {
     const afterHeading = todoMatch.index + todoMatch[0].length;
@@ -264,11 +280,11 @@ export function appendTask(filePath: string, text: string, id?: string): string 
     // Ensure the preceding content ends with a newline so the new task is on its own line
     const before = content.slice(0, insertAt);
     const after  = content.slice(insertAt);
-    const sep = before.length > 0 && !before.endsWith('\n') ? '\n' : '';
-    content = before + sep + line + '\n' + after;
+    const sep = before.length > 0 && !before.endsWith('\n') ? eol : '';
+    content = before + sep + line + eol + after;
   } else {
-    const sep = content.length > 0 && !content.endsWith('\n') ? '\n' : '';
-    content += sep + `## Todo\n${line}\n`;
+    const sep = content.length > 0 && !content.endsWith('\n') ? eol : '';
+    content += sep + `## Todo${eol}${line}${eol}`;
   }
   fs.writeFileSync(filePath, content, 'utf8');
   return taskId;
@@ -514,6 +530,43 @@ export function stableIdSalt(root: string): string {
   return salt;
 }
 
+const ARCHIVE_ID_RE = /\[(task-(?:\d{4}-\d{2}-\d{2}|\d{8})-[a-f0-9]{6}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-f0-9]{16})\]/gi;
+const ARCHIVE_SCAN_MAX = 4 * 1024 * 1024;
+const _archiveCache = new Map<string, { key: string; ids: Set<string> }>();
+
+/**
+ * Task ids mentioned in `<root>/DONE.md` (pruneTodoToArchive's archive) — ids
+ * that belonged to a task and must not be handed to a new line. Reads at most
+ * the last 4 MB; cached per root by size + mtime, so calling it per mapping is
+ * cheap. Empty when there is no archive.
+ */
+export function archivedTaskIds(root: string): Set<string> {
+  const file = path.join(path.resolve(root), 'DONE.md');
+  let st: fs.Stats;
+  try { st = fs.statSync(file); } catch { _archiveCache.delete(file); return new Set(); }
+  const key = `${st.size}:${st.mtimeMs}`;
+  const hit = _archiveCache.get(file);
+  if (hit && hit.key === key) { return hit.ids; }
+  const ids = new Set<string>();
+  try {
+    let text: string;
+    if (st.size <= ARCHIVE_SCAN_MAX) { text = fs.readFileSync(file, 'utf8'); }
+    else {
+      const fd = fs.openSync(file, 'r');
+      try {
+        const buf = Buffer.alloc(ARCHIVE_SCAN_MAX);
+        fs.readSync(fd, buf, 0, ARCHIVE_SCAN_MAX, st.size - ARCHIVE_SCAN_MAX);
+        text = buf.toString('utf8');
+      } finally { fs.closeSync(fd); }
+    }
+    ARCHIVE_ID_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = ARCHIVE_ID_RE.exec(text)) !== null) { ids.add(m[1]); }
+  } catch { /* unreadable → empty */ }
+  _archiveCache.set(file, { key, ids });
+  return ids;
+}
+
 /** Options for the stable-id functions. */
 export interface StableIdOptions {
   /** Workspace salt (stableIdSalt(root)). '' / absent = unsalted (pure function tests). */
@@ -645,14 +698,21 @@ function baseText(text: string): string {
   return text.replace(TERMINAL_LABEL_RE, '');
 }
 
-/** True for a `[x] … (failed: <reason>)` line (G17 `## Failed`): needs attention, not completed. */
-export function isFailedLine(t: Pick<Task, 'status' | 'text'>): boolean {
-  return t.status === 'done' && /\s\(failed:[^)]*\)\s*$/u.test(t.text);
+/**
+ * True for a `[x] <date> … (failed: <reason>)` line (G17 `## Failed`): needs
+ * attention, not completed. Requires the `<date>` moveTaskToFailed writes.
+ */
+export function isFailedLine(t: Pick<Task, 'status' | 'text' | 'completedDate'>): boolean {
+  return t.status === 'done' && !!t.completedDate && /\s\(failed:[^)]*\)\s*$/u.test(t.text);
 }
 
-/** True for a `[x] … (cancelled)` line (Q2): terminal, but not completed work. */
-export function isCancelledLine(t: Pick<Task, 'status' | 'text'>): boolean {
-  return t.status === 'done' && /\s\(cancelled\)\s*$/u.test(t.text);
+/**
+ * True for a `[x] <date> … (cancelled)` line (Q2): terminal, but not completed
+ * work. Requires the dated form markCancelled writes, so a hand-written
+ * `- [x] Report on what got (cancelled)` stays an ordinary completed task.
+ */
+export function isCancelledLine(t: Pick<Task, 'status' | 'text' | 'completedDate'>): boolean {
+  return t.status === 'done' && !!t.completedDate && /\s\(cancelled\)\s*$/u.test(t.text);
 }
 
 /**
@@ -742,33 +802,62 @@ export function moveTaskToFailed(filePath: string, task: Pick<Task, 'id' | 'text
 /** A line the user re-queued by un-checking a cancelled / failed line. */
 export interface RequeuedLine {
   kind: 'cancelled' | 'failed';
-  /** Id the terminal line carried. */
-  oldId: string;
-  /** Id the re-queued line carries now (fresh for a cancelled task; the same for a failed one). */
-  id: string;
+  /** Id the terminal line carried (undefined for an id-less terminal line). */
+  oldId?: string;
+  /** Id the re-queued line carries now (fresh for a cancelled task; the same for a failed one; none when it had none). */
+  id?: string;
   text: string;
+}
+
+/** A candidate for {@link requeueUncheckedTerminalLines}: an open line ending in a terminal label. */
+export interface RequeueCandidate {
+  kind: 'cancelled' | 'failed';
+  /** The line's task id, if any. */
+  id?: string;
+  /**
+   * The line still starts with the `<date>` markCancelled / moveTaskToFailed
+   * wrote after `[x]` — `- [ ] <date> [id] text (label)`: the `[x]` was flipped
+   * back by hand. Strong evidence the line really was terminal.
+   */
+  dated: boolean;
+}
+
+export interface RequeueOptions {
+  /** Fresh id for a re-queued CANCELLED task (default shortId). */
+  mintId?: () => string;
+  /**
+   * Is there evidence this candidate really was a terminal line (and nobody else
+   * owns it)? Default: only the `dated` form — a line whose text merely ENDS in
+   * "(cancelled)" is ordinary task text and is never touched without evidence.
+   */
+  accept?: (c: RequeueCandidate) => boolean;
 }
 
 /**
  * The documented RE-QUEUE rule for terminal lines (A6 / G17 / Q2):
  *
- *   An OPEN line (`[ ]` / `[~]`) that carries a task id AND still ends with the
- *   ` (cancelled)` / ` (failed: …)` label is a terminal line the user un-checked
- *   — `- [ ] <date> [id] text (cancelled)` (the date is left over from `[x]`) or
- *   `- [ ] [id] text (cancelled)`. It is re-queued: rewritten to a clean
- *   `- [ ] [id] text`. A re-queued CANCELLED task gets a FRESH id (its old id stays
- *   cancelled everywhere — registry, office, tombstones — and is never resurrected);
- *   a re-queued FAILED task keeps its id (failed → queued{requeued} is a legal
- *   transition).
+ *   An OPEN line (`[ ]` / `[~]`) that still ends with the ` (cancelled)` /
+ *   ` (failed: …)` label AND for which there is EVIDENCE it really was a terminal
+ *   line (`opts.accept`; the loop accepts: the leftover `<date>` prefix of an
+ *   un-checked `[x] <date> …` line, a tombstoned id for cancelled, an id the
+ *   loop / registry knows failed for failed — and never an id the enqueuer is
+ *   still delivering) is re-queued: rewritten to a clean `- [ ] [id] text`. A
+ *   re-queued CANCELLED task gets a FRESH id (its old id stays cancelled
+ *   everywhere — registry, office, tombstones — and is never resurrected); a
+ *   re-queued FAILED task keeps its id (failed → queued{requeued} is a legal
+ *   transition); an id-less terminal line is re-queued without an id.
  *
  *   An open line with a cancelled (tombstoned) id but WITHOUT the label is what a
  *   provider writes when it restores its own stale copy of TODO.md (grok), so the
  *   loop re-cancels it. To re-run a cancelled task, un-check it and keep the label
- *   (or submit it again).
+ *   (or submit it again). A line whose text merely ends in "(cancelled)" with no
+ *   evidence is left exactly as written.
  *
  * One atomic write when anything matched. Returns what was re-queued.
  */
-export function requeueUncheckedTerminalLines(filePath: string, mintId: () => string = shortId): RequeuedLine[] {
+export function requeueUncheckedTerminalLines(filePath: string, opts: RequeueOptions = {}): RequeuedLine[] {
+  const mintId = opts.mintId ?? shortId;
+  const accept = opts.accept ?? ((c: RequeueCandidate) => c.dated);
   const entries = readEntries(filePath);
   if (!entries) { return []; }
   const out: RequeuedLine[] = [];
@@ -777,20 +866,23 @@ export function requeueUncheckedTerminalLines(filePath: string, mintId: () => st
     if (!p || p.status === 'done') { continue; }
     let id = p.id;
     let body = p.text;
+    let dated = false;
     if (!id) {
       const dm = body.match(/^\d{4}-\d{2}-\d{2}\s+(.+)$/u);
-      if (!dm) { continue; }
-      const ex = extractId(dm[1]);
-      if (!ex.id) { continue; }
-      id = ex.id; body = ex.text;
+      if (dm) {
+        dated = true;
+        const ex = extractId(dm[1]);
+        id = ex.id; body = ex.text;
+      }
     }
     const lm = body.match(TERMINAL_LABEL_RE);
     if (!lm) { continue; }
     const text = baseText(body).trim();
     if (!text) { continue; }
     const kind: RequeuedLine['kind'] = lm[1] === 'cancelled' ? 'cancelled' : 'failed';
-    const newId = kind === 'cancelled' ? mintId() : id;
-    entries[i] = { text: `${linePrefix(entries[i].text)}[ ] [${newId}] ${text}`, cr: entries[i].cr };
+    if (!accept({ kind, id, dated })) { continue; }
+    const newId = !id ? undefined : kind === 'cancelled' ? mintId() : id;
+    entries[i] = { text: `${linePrefix(entries[i].text)}[ ] ${newId ? `[${newId}] ` : ''}${text}`, cr: entries[i].cr };
     out.push({ kind, oldId: id, id: newId, text });
   }
   if (out.length) { writeFileAtomicSync(filePath, joinEntries(entries)); }

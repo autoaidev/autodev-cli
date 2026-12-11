@@ -104,6 +104,13 @@ export interface LoopControl {
   command(name: string): boolean;
   snapshot(): LoopSnapshot;
   isCancelled(taskId: string | undefined): boolean;
+  /**
+   * Ids an id-less TODO line must never be given (cancelled, archived, finished
+   * tasks) — the reservation of THE line → id mapping, shared by the loop's
+   * dispatch backfill and the harness registry / engine. Optional: absent →
+   * isCancelled.
+   */
+  isReservedId?(id: string): boolean;
   onLifecycle(listener: LifecycleListener): () => void;
   onDelivered(listener: DeliveredListener): () => void;
   onSteerDelivered(listener: SteerDeliveredListener): () => void;
@@ -165,6 +172,17 @@ export class TaskEnqueuer {
 
   /** Is a line with this id still awaiting durable confirmation? */
   isTracking(id: string): boolean { return this._verifier.has(id); }
+
+  /**
+   * Stop delivering `id` (it was cancelled while still being verified): the
+   * verifier never re-appends it again. `ack:true` sends its deferred office ack
+   * now (the office learns the outcome from the cancel frame, not a redelivery).
+   */
+  forget(id: string, opts: { ack?: boolean } = {}): void {
+    if (!this._verifier.has(id)) { return; }
+    this._verifier.forget(id, { ack: !!opts.ack });
+    this._meta.delete(id);
+  }
 
   /** Number of lines awaiting confirmation. */
   get trackedCount(): number { return this._verifier.size; }

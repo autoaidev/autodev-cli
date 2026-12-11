@@ -52,30 +52,52 @@ export async function withTimeout<T>(p: Promise<T>, ms: number, fallback: T): Pr
 }
 
 /**
- * Hard bound (ms) on everything a provider cancel does AFTER its grace: the
- * kill / evict / dispose escalation plus the wait for the turn to unwind. Every
- * provider cancel finishes within `graceMs + CANCEL_ESCALATION_MS` (default
- * 30 s + 3 s), strictly below the loop's own `cancelTimeoutMs` (35 s), so an
- * escalation never outlives the loop's wait and then acts on the NEXT turn.
- * (A user who raises AUTODEV_CANCEL_GRACE_MS past ~32 s also needs a larger
- * loop timeout — the loop then just reports "not confirmed" and moves on.)
+ * The task loop's own wait for a provider cancel (`TaskLoopRunner.cancelTimeoutMs`,
+ * src/taskLoop.ts). Every provider-side budget below is DERIVED from it, so the
+ * two cannot drift: a provider cancel always ends before the loop stops waiting
+ * and moves on to the next task (otherwise a late escalation would act on the
+ * NEXT turn).
  */
-export const CANCEL_ESCALATION_MS = 3000;
+export const LOOP_CANCEL_TIMEOUT_MS = 35_000;
 
-/** A cancel's time budget, measured from its start: the in-band interrupt (and
- *  the wait for the turn to end) gets `graceMs`; the escalation gets what is left
- *  of `graceMs + CANCEL_ESCALATION_MS`. */
+/** Minimum slack between the end of any provider cancel and the loop's timeout. */
+export const CANCEL_HEADROOM_MS = 2_000;
+
+/** Absolute ceiling of ONE provider cancel, nested calls included
+ *  (= LOOP_CANCEL_TIMEOUT_MS − CANCEL_HEADROOM_MS = 33 s). */
+export const CANCEL_MAX_TOTAL_MS = LOOP_CANCEL_TIMEOUT_MS - CANCEL_HEADROOM_MS;
+
+/**
+ * Time a provider cancel may spend AFTER its grace: the kill / evict / dispose
+ * escalation plus the wait for the turn to unwind. With the default 30 s grace,
+ * grace + escalation = CANCEL_MAX_TOTAL_MS exactly. A larger
+ * AUTODEV_CANCEL_GRACE_MS is clamped by CANCEL_MAX_TOTAL_MS (the escalation then
+ * gets what is left).
+ */
+export const CANCEL_ESCALATION_MS = 3_000;
+
+/** A cancel's time budget, measured from its start. The in-band interrupt (and
+ *  the wait for the turn to end) gets `graceMs`; the escalation gets the rest of
+ *  `max(graceMs + CANCEL_ESCALATION_MS, minTotalMs)`; EVERYTHING is hard-capped
+ *  at CANCEL_MAX_TOTAL_MS from the start — `minMs` floors never pierce the cap. */
 export interface CancelBudget {
-  /** ms left of the grace (≥ 0). */
+  /** ms left of the grace (≥ 0, ≤ the hard cap). */
   graceLeft(): number;
-  /** ms left of the whole budget, grace + escalation (≥ `minMs`). */
+  /** ms left of the whole budget (≥ `minMs` while the hard cap allows, never past it). */
   left(minMs?: number): number;
+  /** ms left until the hard cap (CANCEL_MAX_TOTAL_MS from the start). */
+  hardLeft(): number;
 }
 
-export function cancelBudget(graceMs: number, now: number = Date.now()): CancelBudget {
+export function cancelBudget(graceMs: number, now: number = Date.now(), opts: { minTotalMs?: number } = {}): CancelBudget {
   const g = Math.max(0, graceMs);
+  const hardEnd = now + CANCEL_MAX_TOTAL_MS;
+  const softEnd = Math.min(hardEnd, now + Math.max(g + CANCEL_ESCALATION_MS, opts.minTotalMs ?? 0));
+  const graceEnd = Math.min(hardEnd, now + g);
+  const hardLeft = (): number => Math.max(0, hardEnd - Date.now());
   return {
-    graceLeft: () => Math.max(0, now + g - Date.now()),
-    left: (minMs = 0) => Math.max(minMs, now + g + CANCEL_ESCALATION_MS - Date.now()),
+    graceLeft: () => Math.max(0, graceEnd - Date.now()),
+    left: (minMs = 0) => Math.min(hardLeft(), Math.max(minMs, softEnd - Date.now())),
+    hardLeft,
   };
 }

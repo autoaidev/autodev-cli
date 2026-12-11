@@ -37,7 +37,7 @@ import * as path from 'path';
 import { HookBus, type HookBusOptions, type TurnContext } from '../core/hookBus';
 import { onShutdown } from '../core/shutdown';
 import type { CancelResult, LoopControl, TaskDeliveredEvent } from '../core/loopControl';
-import { parseTodo, stableIdSalt, stableIdsForLines, type Task as TodoTask } from '../todo';
+import { isCancelledLine, isFailedLine, parseTodo, stableIdSalt, stableIdsForLines, type Task as TodoTask } from '../todo';
 import { CLI_VERSION } from '../version';
 import {
   HarnessError, TaskRegistry,
@@ -177,10 +177,16 @@ export class MirroredSet extends Set<string> {
   }
 }
 
-interface TodoItem { id: string; text: string; state: 'pending' | 'in_progress' | 'completed' }
+interface TodoItem { id: string; text: string; state: 'pending' | 'in_progress' | 'completed' | 'failed' | 'cancelled' }
 
 function todoState(t: TodoTask): TodoItem['state'] {
-  return t.status === 'done' ? 'completed' : t.status === 'in-progress' ? 'in_progress' : 'pending';
+  if (t.status === 'done') {
+    // `## Failed` / `(cancelled)` lines are terminal but not completed work.
+    if (isFailedLine(t)) { return 'failed'; }
+    if (isCancelledLine(t)) { return 'cancelled'; }
+    return 'completed';
+  }
+  return t.status === 'in-progress' ? 'in_progress' : 'pending';
 }
 
 function errMsg(e: unknown): string { return e instanceof Error ? e.message : String(e); }
@@ -245,6 +251,8 @@ export class HarnessEngine {
     this.registry = new TaskRegistry({
       maxAttempts: opts.maxAttempts,
       idSalt: this._salt,
+      // Same reserved ids as the loop's dispatch backfill (round 2 #7).
+      reservedId: (id) => this._isReserved(id),
       log: (m) => this._log(m),
       ...(opts.registry ?? {}),
       root: this.root,
@@ -390,6 +398,14 @@ export class HarnessEngine {
   endTurn(outcome?: TurnOutcome): void {
     if (this._closed) { return; }
     try { this.bus.setCurrentTurn(null, { outcome }); } catch (e) { this._log(`harness: turn.ended failed: ${errMsg(e)}`); }
+  }
+
+  /** An id an id-less line must not be mapped to — the loop's LoopControl.isReservedId (one predicate). */
+  private _isReserved(id: string): boolean {
+    try {
+      const c = this.control;
+      return c.isReservedId ? c.isReservedId(id) : c.isCancelled(id);
+    } catch { return false; }
   }
 
   /** A14: re-check missing TODO.md lines now (tests / transports). */
@@ -539,7 +555,7 @@ export class HarnessEngine {
     const items = new Map<string, TodoItem>();
     let parsed: TodoTask[] = [];
     try { parsed = parseTodo(p); } catch { parsed = []; }
-    const ids = stableIdsForLines(parsed, { salt: this._salt });
+    const ids = stableIdsForLines(parsed, { salt: this._salt, reserved: (id) => this._isReserved(id) });
     for (let i = 0; i < parsed.length; i++) {
       if (items.size >= TODO_TRACK_MAX) { break; }
       const t = parsed[i];

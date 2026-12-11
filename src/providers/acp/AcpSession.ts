@@ -1108,7 +1108,12 @@ export class AcpSession {
       this.cancel();
       let inflightSeen = this._inflight.size;
       let lastSend = Date.now();
-      const ended = await this._waitUntil(() => !this.isBusy(), graceMs, () => {
+      // A new primary turn (generation bump) means the cancelled one is over:
+      // stop waiting AND stop re-sending session/cancel — it would cancel the
+      // NEXT turn (A13 / round-2 #3).
+      const turnChanged = (): boolean => this._turnGen !== gen;
+      const ended = await this._waitUntil(() => !this.isBusy() || turnChanged(), budget.graceLeft(), () => {
+        if (turnChanged()) { return; }
         const n = this._inflight.size;
         if ((n !== inflightSeen && n > 0) || Date.now() - lastSend >= 500) {
           this.cancel();
@@ -1116,11 +1121,11 @@ export class AcpSession {
         }
         inflightSeen = n;
       });
-      if (ended) {
+      if (ended && !turnChanged()) {
         this.hooks.log('ACP: turn cancelled — agent process kept alive');
         return true;
       }
-      if (this._turnGen !== gen) {
+      if (turnChanged()) {
         // A NEW primary turn started meanwhile: the one we were cancelling ended.
         // Never SIGKILL the agent under the next turn.
         this.hooks.log('ACP: the cancelled turn already ended (a new turn started) — not escalating');

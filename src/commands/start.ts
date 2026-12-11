@@ -4,7 +4,7 @@ import { Command } from 'commander';
 import { log } from '../logger';
 import { AutoDev, LoopStartOptions } from '../sdk';
 import { CLI_VERSION } from '../version';
-import { foreignLoopOwner, readPresenceLock } from '../presenceGuard';
+import { checkRootLock } from '../core/rootLock';
 import { TODO_TEMPLATE } from './init';
 import { installHooks, areHooksInstalled } from '../hooksManager';
 import { clearUserStopped } from '../core/stopMarker';
@@ -24,30 +24,44 @@ export function startCommand(program: Command): void {
       `AI provider: ${PROVIDERS.join(' | ')} (default: .autodev/settings.json, else your \`autodev defaults\` runner, else claude-tui)`,
     )
     .option('-m, --model <model>', 'Model for this run (default: the workspace\'s <runner>Model, else your `autodev defaults` model, else the runner\'s own default)')
-    .option('--todo <file>', 'Path to TODO.md (relative to workspace)', 'TODO.md')
+    .option('--todo <file>', 'Path to the TODO file (relative to workspace; default: .autodev/settings.json todoPath, else TODO.md)')
     .option('--once', 'Run until the TODO drains, then exit (default: poll forever)')
     .option('--session-name <name>', 'Display name for this session (opencode --title, copilot --name, shown in pixel-office)')
     .option('--force', 'Start even if another loop already owns this workspace (bypass the duplicate-loop guard)')
-    .action(async (workspacePath: string | undefined, opts: { provider?: string; model?: string; todo: string; once?: boolean; sessionName?: string; force?: boolean }) => {
+    .action(async (workspacePath: string | undefined, opts: { provider?: string; model?: string; todo?: string; once?: boolean; sessionName?: string; force?: boolean }) => {
       const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
-      const todoFile = path.resolve(cwd, opts.todo);
+      // --todo > workspace settings `todoPath` > <workspace>/TODO.md. Only an
+      // explicit flag is forwarded to the loop (todoPath option); the settings
+      // value is already honoured by the loop itself.
+      const settingsTodo = String(loadSettingsForRoot(cwd).todoPath ?? '');
+      const todoFile = path.resolve(cwd, opts.todo || settingsTodo || 'TODO.md');
 
-      // ── Duplicate-loop guard ───────────────────────────────────────────────
-      // The running `autodev start` loop drops .autodev/ws-presence.lock
-      // ({pid, slug, ts}) once its WS connects and refreshes ts every heartbeat.
-      // If a DIFFERENT, still-alive loop already holds a FRESH lock for this
-      // workspace, a second loop would open a competing WS that (last-wins on the
-      // server's slug index) evicts the first every ~5s — a WebSocket flap. Bail
-      // out cleanly instead. --force bypasses (intentional takeover/restart). At
-      // boot we haven't written our own lock yet, so the guard only ever sees the
-      // OTHER loop's lock — never our own — and never kills a lone re-connecting
-      // loop.
+      // ── Root lock / duplicate-loop guard (core/rootLock.ts) ────────────────
+      // One loop per workspace root. Two owners can hold a root:
+      //   - a harness server: .autodev/harness.json naming a live process (pid +
+      //     start identity, so a recycled pid never counts);
+      //   - an office-bound loop: .autodev/ws-presence.lock ({pid, slug, ts}),
+      //     dropped once its WS connects and refreshed every heartbeat. A second
+      //     loop would open a competing WS that (last-wins on the server's slug
+      //     index) evicts the first every ~5s — a WebSocket flap.
+      // Bail out instead. --force bypasses (intentional takeover/restart). At
+      // boot we haven't written a lock of our own, so the guard only ever sees
+      // ANOTHER process's lock — never our own — and never kills a lone
+      // re-connecting loop.
       if (!opts.force) {
-        const ownerPid = foreignLoopOwner(readPresenceLock(cwd));
-        if (ownerPid !== null) {
-          log.warn(`⚠ Another autodev loop (pid ${ownerPid}) already owns this workspace — exiting to avoid a duplicate connection.`);
+        const lock = checkRootLock(cwd);
+        if (lock.locked && lock.by === 'ws-presence') {
+          log.warn(`⚠ Another autodev loop (pid ${lock.pid}) already owns this workspace — exiting to avoid a duplicate connection.`);
           log.gray('  Run `autodev start --force` to take over anyway.');
           process.exit(0);
+        }
+        if (lock.locked) {
+          // A harness server owns the root: refuse with a non-zero code (nothing
+          // has started yet, so no shutdown path is needed — just end the action).
+          log.error(`✖ A harness server (pid ${lock.pid}) already owns this workspace (.autodev/harness.json) — refusing to start a second loop.`);
+          log.gray('  Drive it through its API, stop it first, or run `autodev start --force` to start anyway.');
+          process.exitCode = 1;
+          return;
         }
       }
 
@@ -189,6 +203,7 @@ export function startCommand(program: Command): void {
           cwd,
           provider: resolvedProvider.provider as LoopStartOptions['provider'],
           ...(opts.once ? { once: true } : {}),
+          ...(opts.todo ? { todoPath: todoFile } : {}),
           log: log.auto,
           // The office deleted this character (agent_removed frame). The loop has
           // already written .autodev/stopped (so no supervisor/app resurrects it)

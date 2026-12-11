@@ -28,6 +28,7 @@ import * as child_process from 'child_process';
 import { AcpSession, decodeAcpUpdateStandard } from '../acp/AcpSession';
 import type { AcpHostHooks, AcpLaunchSpec, AcpTurnResult } from '../acp/AcpSession';
 import { eventTypeFor } from '../base/ProviderNormalizer';
+import { recordHookEvent } from '../../core/hookSink';
 import { OpencodeProviderUsage } from './ProviderUsage';
 import { redactSecrets, redactDeep } from '../../core/redactSecrets';
 import { CANCELLED_EXIT_CODE, cancelGraceMs, waitUntil } from '../base/cancel';
@@ -115,12 +116,9 @@ export function opencodeAcpEnabled(env: NodeJS.ProcessEnv = process.env): boolea
 
 // --- canonical hook emission (parity with grok ACP + the opencode-sdk sink) --
 function _emitOpencodeHook(root: string, hookEventName: string, extra: Record<string, unknown> = {}): void {
-  try {
-    const dir = path.join(root, '.autodev');
-    if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
-    const ev = { hook_event_name: hookEventName, event_type: eventTypeFor(hookEventName), provider: 'opencode-sdk', cwd: root, timestamp: new Date().toISOString(), ...extra };
-    fs.appendFileSync(path.join(dir, 'hooks-events.jsonl'), JSON.stringify(ev) + '\n', 'utf8');
-  } catch { /* non-critical */ }
+  // One ingest point (§4.5): HookBus when present, else legacy append + stamp.
+  const ev = { hook_event_name: hookEventName, event_type: eventTypeFor(hookEventName), provider: 'opencode-sdk', cwd: root, timestamp: new Date().toISOString(), ...extra };
+  recordHookEvent(root, ev);
 }
 
 /** Get (or lazily create) the persistent opencode ACP session for a root. */
@@ -143,7 +141,9 @@ function _getOrCreate(root: string, model: string | undefined, log: (msg: string
     log,
   };
   const cfgPath = _writeAcpConfig(root, model);
-  const extraEnv: Record<string, string> = cfgPath ? { OPENCODE_CONFIG: cfgPath } : {};
+  // AUTODEV_ROOT: the autodev hooks plugin (openCodeHooksManager) writes its
+  // out-of-process lines to THIS root's hooks-events.jsonl (§4.5).
+  const extraEnv: Record<string, string> = { AUTODEV_ROOT: root, ...(cfgPath ? { OPENCODE_CONFIG: cfgPath } : {}) };
   sess = new AcpSession({ root, model, bin: OPENCODE_BIN, hooks, spec: OPENCODE_ACP_SPEC, initialSessionId: seedId, extraEnv });
   _acpSessions.set(root, sess);
   return sess;

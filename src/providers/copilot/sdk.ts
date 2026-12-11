@@ -15,7 +15,8 @@
 import * as fs   from 'fs';
 import * as os   from 'os';
 import * as path from 'path';
-import { appendHookEvent } from '../../hookEventNormalizer';
+import { normalizeEvent } from '../../hookEventNormalizer';
+import { recordHookEvent } from '../../core/hookSink';
 import { LiveNarrationStreamer, appendHookEventLine } from '../../core/liveNarration';
 import { extractCopilotUsage } from './ProviderUsage';
 import { setLatestUsage } from '../base/usageRegistry';
@@ -454,12 +455,12 @@ async function _sendAsync(
         // chat shows the whole message a second time as one big trailing bubble.
         const isStreamedAssistantMessage = ev.type === 'assistant.message' && localState.deltasSeen;
         if (!isStreamedAssistantMessage) {
-          appendHookEvent(
-            hooksJsonlPath, 'copilot-sdk',
-            ev as unknown as Record<string, unknown>,
-            fs, path,
-            (e) => localState.log?.('Copilot SDK [hooks write error]: ' + String(e)),
-          );
+          // One ingest point (§4.5): normalize, then HookBus when present, else
+          // the legacy append + `_task_id`/`_turn_id` stamp.
+          const hookEv = normalizeEvent('copilot-sdk', ev as unknown as Record<string, unknown>);
+          if (hookEv && !recordHookEvent(root, hookEv as unknown as Record<string, unknown>)) {
+            localState.log?.('Copilot SDK [hooks write error]: ' + hooksJsonlPath);
+          }
         }
       }
       if (!localState.stdoutFile) { return; }

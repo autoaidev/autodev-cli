@@ -13,6 +13,15 @@ import * as path from 'path';
 
 const PLUGIN_FILENAME = 'autodev-hooks.ts';
 const PLUGIN_MARKER   = '// __autodev_opencode_hooks__';
+/**
+ * Plugin template revision, written on the marker line. Bump it whenever the
+ * template changes: `isOpenCodeHooksInstalled()` treats any other revision as
+ * stale, so the dispatcher's install-if-missing path rewrites old installs.
+ *   v2 — `AUTODEV_ROOT` env overrides the baked dir; `_task_id`/`_turn_id`
+ *        stamped from `.autodev/current-turn.json` at write time (§4.5).
+ */
+export const OPENCODE_PLUGIN_VERSION = 2;
+const PLUGIN_VERSION_LINE = `${PLUGIN_MARKER} v${OPENCODE_PLUGIN_VERSION}`;
 
 function pluginDir(workspaceRoot: string): string {
   return path.join(workspaceRoot, '.opencode', 'plugins');
@@ -34,16 +43,35 @@ function buildPluginContent(workspaceRoot: string): string {
   const autodevDir = JSON.stringify(
     path.join(workspaceRoot, '.autodev').replace(/\\/g, '/'),
   );
-  return `${PLUGIN_MARKER}
+  return `${PLUGIN_VERSION_LINE}
 // AutoDev hooks plugin for OpenCode — auto-generated, do not edit.
 // Streams tool/session events to Pixel Office via <workspaceRoot>/.autodev/
-import { appendFileSync, mkdirSync, existsSync } from 'fs';
+import { appendFileSync, mkdirSync, existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 
-// Dir is baked in at install time (workspace-scoped, always forward slashes)
-const AUTODEV_DIR: string = ${autodevDir};
-// Global file for session-ID discovery; per-session files for state tracking
+// Workspace dir: AUTODEV_ROOT (set by the autodev process that launched
+// opencode) wins; otherwise the dir baked in at install time (workspace-scoped,
+// always forward slashes).
+const BAKED_AUTODEV_DIR: string = ${autodevDir};
+const ENV_ROOT: string = (typeof process !== 'undefined' && process.env && process.env.AUTODEV_ROOT) || '';
+const AUTODEV_DIR: string = ENV_ROOT ? join(ENV_ROOT, '.autodev').replace(/\\\\/g, '/') : BAKED_AUTODEV_DIR;
+// Workspace sink (the file the task loop / HookBus tails and that session-ID
+// discovery reads); per-session files for state tracking
 const GLOBAL_JSONL = join(AUTODEV_DIR, 'hooks-events.jsonl');
+const CURRENT_TURN = join(AUTODEV_DIR, 'current-turn.json');
+
+// Task correlation (§4.5): read at WRITE time; keys always present, null
+// between turns or when the file is missing / unreadable.
+function stampTurn(ev: Record<string, unknown>): void {
+  let task: string | null = null, turn: string | null = null;
+  try {
+    const t = JSON.parse(readFileSync(CURRENT_TURN, 'utf8'));
+    if (t && typeof t.task_id === 'string') { task = t.task_id; }
+    if (t && typeof t.turn_id === 'string') { turn = t.turn_id; }
+  } catch { }
+  ev['_task_id'] = task;
+  ev['_turn_id'] = turn;
+}
 
 function sessionJsonlPath(sessionId: string | null): string | null {
   if (!sessionId) { return null; }
@@ -136,6 +164,7 @@ function appendEvent(ev: Record<string, unknown>): void {
   try {
     if (!existsSync(AUTODEV_DIR)) { mkdirSync(AUTODEV_DIR, { recursive: true }); }
     ev['timestamp'] = new Date().toISOString();
+    stampTurn(ev);
     const line = JSON.stringify(ev) + '\\n';
     // Always write to global file (used for session-ID discovery)
     appendFileSync(GLOBAL_JSONL, line, 'utf8');
@@ -394,8 +423,10 @@ export function isOpenCodeHooksInstalled(workspaceRoot: string): boolean {
   try {
     const content = fs.readFileSync(pluginPath(workspaceRoot), 'utf8');
     // Check both the marker AND that the dir is workspace-scoped (not a stale install).
+    // A different template revision (older install) is stale → reinstall.
     const expectedDir = path.join(workspaceRoot, '.autodev').replace(/\\/g, '/');
-    return content.includes(PLUGIN_MARKER) && content.includes(expectedDir);
+    const firstLine = content.split('\n', 1)[0].trim();
+    return firstLine === PLUGIN_VERSION_LINE && content.includes(expectedDir);
   } catch {
     return false;
   }

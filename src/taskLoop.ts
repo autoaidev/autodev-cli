@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
 import { execSync } from 'child_process';
-import { parseTodo, pickNextTask, countRemaining, Task, pruneTodoToArchive, shortId, stableIdForLine, stableIdSalt, isFailedLine, isCancelledLine, stableIdsForLines, RequeueCandidate } from './todo';
+import { parseTodo, pickNextTask, countRemaining, Task, pruneTodoToArchive, shortId, stableIdForLine, stableIdSalt, isFailedLine, isCancelledLine, stableIdsForLines, RequeueCandidate, archivedTaskIds } from './todo';
 import { todoWriter } from './todoWriteManager';
 import { buildPrompt } from './prompt';
 import { rebuildProfile } from './messageBuilder';
@@ -595,6 +595,8 @@ export class TaskLoopRunner implements LoopControl {
   private _harnessOn = true;
   /** Round 2 #4: the reminder sendToAi in flight (null when none). */
   private _reminderSend: Promise<unknown> | null = null;
+  /** Round 3 #4: a late cancel of a turn started after its task's cancel was finalized (awaited before the next pick / send). */
+  private _lateCancel: Promise<void> | null = null;
   /** Round 2 #4: the last running task whose cancel was finalized. */
   private _lastCancelledId: string | null = null;
   /** B12: hook lines the bus forwarder will send on the next tick (bounded). */
@@ -2133,7 +2135,9 @@ export class TaskLoopRunner implements LoopControl {
     // An id-less line whose stable id is `id` — the id the harness registry
     // adopted it under (and the one dispatch will write). Returned WITH that id
     // so a cancel writes `[id]` + the label into the line.
-    const ids = this._lineIds(parsed);
+    // The id being looked up is not reserved against itself: the registry may
+    // have just moved it to `cancelled` (engine.cancel settles the registry first).
+    const ids = this._lineIds(parsed, id);
     const i = ids.findIndex((x, k) => x === id && !parsed[k].id);
     return i >= 0 ? { ...parsed[i], id } : undefined;
   }
@@ -2144,10 +2148,10 @@ export class TaskLoopRunner implements LoopControl {
    * the harness engine / registry use (they reserve LoopControl.isCancelled ids),
    * so an id-less line has one id everywhere.
    */
-  private _lineIds(parsed: ReadonlyArray<Task>): string[] {
+  private _lineIds(parsed: ReadonlyArray<Task>, unreserve?: string): string[] {
     let salt = '';
     try { salt = this._workspaceRoot ? stableIdSalt(this._workspaceRoot) : ''; } catch { salt = ''; }
-    return stableIdsForLines(parsed, { salt, reserved: (x) => this._tombstones.has(x) });
+    return stableIdsForLines(parsed, { salt, reserved: (x) => x !== unreserve && this.isReservedId(x) });
   }
 
   /**
@@ -2172,27 +2176,33 @@ export class TaskLoopRunner implements LoopControl {
     if (n) { this._cb?.log(`🧹 Dropped ${n} cancel tombstone(s) whose line is gone`); }
   }
 
-  /** Task ids mentioned in the workspace DONE.md archive (bounded read: last 4 MB). */
+  /** Task ids mentioned in the workspace DONE.md archive (todo.ts archivedTaskIds, cached by size+mtime). */
   private _archivedIds(): Set<string> {
-    const out = new Set<string>();
     const root = this._workspaceRoot;
-    if (!root) { return out; }
+    if (!root) { return new Set(); }
+    try { return archivedTaskIds(root); } catch { return new Set(); }
+  }
+
+  /**
+   * THE reservation predicate of the line → id mapping (round 3 #2), shared with
+   * the harness engine / registry through LoopControl.isReservedId: an id-less
+   * line is never given an id that already belonged to another task —
+   *   • a cancelled (tombstoned) id,
+   *   • an id archived in DONE.md (the old line was pruned there),
+   *   • an id the harness registry knows as a FINISHED task (the old line was
+   *     deleted).
+   * The A2A taskId IS the TODO id (G12), so a reused id would reopen / merge the
+   * office's old row. (A queued/running registry record is NOT reserved: that is
+   * the line's own in-memory adoption.)
+   */
+  isReservedId(id: string): boolean {
+    if (!id) { return false; }
+    if (this._tombstones.has(id)) { return true; }
+    if (this._archivedIds().has(id)) { return true; }
     try {
-      const file = path.join(root, 'DONE.md');
-      const st = fs.statSync(file);
-      const max = 4 * 1024 * 1024;
-      let text: string;
-      if (st.size <= max) { text = fs.readFileSync(file, 'utf8'); }
-      else {
-        const fd = fs.openSync(file, 'r');
-        try { const buf = Buffer.alloc(max); fs.readSync(fd, buf, 0, max, st.size - max); text = buf.toString('utf8'); }
-        finally { fs.closeSync(fd); }
-      }
-      const re = /\[(task-(?:\d{4}-\d{2}-\d{2}|\d{8})-[a-f0-9]{6}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-f0-9]{16})\]/gi;
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(text)) !== null) { out.add(m[1]); }
-    } catch { /* no archive */ }
-    return out;
+      const t = this._liveEngine()?.registry.get(id);
+      return !!t && (t.state === 'succeeded' || t.state === 'failed' || t.state === 'cancelled');
+    } catch { return false; }
   }
 
   /**
@@ -2287,9 +2297,13 @@ export class TaskLoopRunner implements LoopControl {
       // was still starting a turn for the cancelled task. Stop that turn — but
       // only when no other task's turn is running (a root-scoped cancel would
       // otherwise hit the NEXT task).
-      if (taskId && this._lastCancelledId === taskId && !this._currentTaskId) {
+      if (taskId && this._lastCancelledId === taskId && !this._currentTaskId && !this._lateCancel) {
         this._cb?.log(`⏹ a turn for cancelled task ${taskId} started after its cancel — stopping it`);
-        void this._cancelProviderTurn();
+        // Round 3 #4: the loop awaits this before it may pick / send the next task
+        // (a root-scoped cancel must never land on the next task's turn).
+        const p: Promise<void> = this._cancelProviderTurn().then(() => undefined, () => undefined)
+          .finally(() => { if (this._lateCancel === p) { this._lateCancel = null; } });
+        this._lateCancel = p;
       }
       return;
     }
@@ -2560,7 +2574,7 @@ export class TaskLoopRunner implements LoopControl {
     if (!id) {
       let salt = '';
       try { salt = this._workspaceRoot ? stableIdSalt(this._workspaceRoot) : ''; } catch { salt = ''; }
-      id = stableIdForLine(tasks, task, { salt, reserved: (x) => this._tombstones.has(x) });
+      id = stableIdForLine(tasks, task, { salt, reserved: (x) => this.isReservedId(x) });
     }
     const ok = await todoWriter.assignId(todoPath, task, id).catch(() => false);
     if (!ok) {
@@ -2986,6 +3000,8 @@ export class TaskLoopRunner implements LoopControl {
         await this._finalizeCancelled(todoPath);
         continue;
       }
+      // A late provider cancel (round 3 #4) settles before the next task is picked.
+      if (this._lateCancel) { await this._lateCancel; continue; }
 
       // --- Restore main provider after fallback period ends ---
       if (this._mainProviderBeforeFallback && this._mainProviderResumeAt &&
@@ -3547,6 +3563,8 @@ export class TaskLoopRunner implements LoopControl {
         && (progressProvider.startsWith('grok') || progressProvider.startsWith('opencode'));
       const progressSigBefore = trackNoProgress ? this._computeProgressSignature(todoPath) : '';
 
+      // …and before its turn is sent (a late cancel started after the pick).
+      if (this._lateCancel) { await this._lateCancel; }
       // @cancel-invariant:begin — every `await` below must be followed by an
       // isCancelled()/gone() check (test/cancelInvariant.smoke.mjs lints this).
       try {

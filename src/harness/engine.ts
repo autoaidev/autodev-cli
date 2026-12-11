@@ -400,9 +400,12 @@ export class HarnessEngine {
     try { this.bus.setCurrentTurn(null, { outcome }); } catch (e) { this._log(`harness: turn.ended failed: ${errMsg(e)}`); }
   }
 
-  /** A cancelled id an id-less line must not be mapped to (the loop's tombstones). */
+  /** An id an id-less line must not be mapped to — the loop's LoopControl.isReservedId (one predicate). */
   private _isReserved(id: string): boolean {
-    try { return this.control.isCancelled(id); } catch { return false; }
+    try {
+      const c = this.control;
+      return c.isReservedId ? c.isReservedId(id) : c.isCancelled(id);
+    } catch { return false; }
   }
 
   /** A14: re-check missing TODO.md lines now (tests / transports). */

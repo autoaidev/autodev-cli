@@ -754,5 +754,98 @@ await ok('R2 #9: _abandonCancel keeps an interrupt steer (TODO line + buffered a
   assert.equal(kills, 1);
 });
 
+// ══ round 3 ══════════════════════════════════════════════════════════════════
+
+await ok('R3 #1: legacy rewriters (markDone / markInProgress / resetToTodo / appendTask) are CRLF-safe', async () => {
+  const A = ID(3101);
+  const p = tmpTodo(`## Todo\r\n- [ ] [${A}] crlf task\r\n- [ ] other\r\n`);
+  const t = () => todo.parseTodo(p).find((x) => x.id === A);
+  todo.markInProgress(p, t()); assert.equal(t().status, 'in-progress');
+  todo.resetToTodo(p, t()); assert.equal(t().status, 'todo');
+  todo.markDone(p, t()); assert.equal(t().status, 'done');
+  todo.markDone(p, { status: 'todo', text: 'other', line: 99 }); // fallback scan path
+  assert.equal(todo.parseTodo(p).find((x) => x.text === 'other').status, 'done');
+  todo.appendTask(p, 'appended', 'task-2026-12-11-0a0a0a');
+  const raw = fs.readFileSync(p, 'utf8');
+  const lines = raw.split('\n');
+  assert.equal(lines.pop(), '');
+  assert.ok(lines.every((l) => l.endsWith('\r')), JSON.stringify(raw));
+});
+
+await ok('R3 #1: CRLF TODO.md + a provider that never marks done → the loop marks it done itself, task runs once', async () => {
+  const A = ID(3102);
+  const L = await startFakeLoop({
+    todoRaw: `# TODO\r\n\r\n## Todo\r\n- [ ] [${A}] never marked by the agent\r\n`,
+    behavior: (t) => t.exit(0), // exits without touching TODO.md (reminder turns too)
+  });
+  try {
+    await L.waitFor(() => L.events('task_done', A).length === 1, 30000, 'loop marked it done');
+    assert.equal(L.events('task_done', A)[0].p.reason, 'forced_done');
+    await sleep(4000);
+    assert.equal(L.dispatches('never marked by the agent'), 1, 'dispatched once, not re-run');
+    assert.equal(L.events('task_done', A).length, 1);
+    assert.equal(L.line(A).status, 'done');
+    assert.ok(L.todoText().split('\n').slice(0, -1).every((l) => l.endsWith('\r')), 'still CRLF');
+  } finally { await L.stop(); }
+});
+
+await ok('R3 #2: re-added id-less text never reuses an archived / deleted (finished) task id', async () => {
+  const L = await startFakeLoop({ todo: ['- [ ] reuse me'], behavior: (t) => t.done() });
+  try {
+    await L.waitFor(() => L.events('task_done').length === 1, 15000, 'first done');
+    const S1 = L.events('task_done')[0].p.task.id;
+    assert.ok(S1);
+    // archived to DONE.md, then the same text is added again
+    todo.pruneTodoToArchive(L.todoPath, L.root);
+    assert.ok(todo.archivedTaskIds(L.root).has(S1));
+    fs.appendFileSync(L.todoPath, '- [ ] reuse me\n');
+    await L.waitFor(() => L.events('task_done').length === 2, 15000, 'second done');
+    const S2 = L.events('task_done')[1].p.task.id;
+    assert.ok(S2 && S2 !== S1, `archived id not reused: ${S1} → ${S2}`);
+    // deleted (not archived) — the registry knows S2 finished
+    fs.writeFileSync(L.todoPath, L.todoText().split('\n').filter((l) => !l.includes(S2)).join('\n') + '- [ ] reuse me\n');
+    assert.equal(L.runner.isReservedId(S2), true);
+    await L.waitFor(() => L.events('task_done').length === 3, 15000, 'third done');
+    const S3 = L.events('task_done')[2].p.task.id;
+    assert.ok(S3 && S3 !== S1 && S3 !== S2, `finished id not reused: ${S3}`);
+    // the engine maps id-less lines through the same predicate
+    assert.equal(L.runner.harness.engine._isReserved(S1), true);
+  } finally { await L.stop(); }
+});
+
+await ok('R3 #4: a late re-cancel (no task running) is held as _lateCancel until it settles', async () => {
+  const X = ID(3401);
+  const r = new TaskLoopRunner();
+  r._workspaceRoot = tmpDir();
+  let release;
+  const calls = [];
+  r._cb = { log: () => {}, getActiveProvider: () => 'dummy', cancelProviderTurn: () => { calls.push(1); return new Promise((res) => { release = () => res(true); }); } };
+  r._lastCancelledId = X;
+  r._recancelAfterSend(X);
+  assert.equal(calls.length, 1);
+  assert.ok(r._lateCancel, 'the loop has something to await before the next pick / send');
+  r._recancelAfterSend(X);
+  assert.equal(calls.length, 1, 'never two at once');
+  release();
+  await r._lateCancel;
+  await sleep(10);
+  assert.equal(r._lateCancel, null);
+  const src = fs.readFileSync(new URL('../out/taskLoop.js', import.meta.url), 'utf8');
+  assert.ok((src.match(/if \(this\._lateCancel\) \{/g) || []).length >= 2, 'awaited at the loop top and before the send');
+});
+
+await ok('R3 #5: only the dated cancel / failed forms count; a plain "[x] … (cancelled)" task is completed work', async () => {
+  const plain = todo.parseTodoContent('- [x] Report on what got (cancelled)')[0];
+  const dated = todo.parseTodoContent(`- [x] 2026-12-01 [${ID(3501)}] dropped (cancelled)`)[0];
+  assert.equal(todo.isCancelledLine(plain), false);
+  assert.equal(todo.isCancelledLine(dated), true);
+  assert.equal(todo.isFailedLine(todo.parseTodoContent('- [x] note (failed: x)')[0]), false);
+  const X = ID(3502);
+  const r = new TaskRegistry({ persist: false });
+  r.submit({ text: 'Report on what got (cancelled)', id: X, source: 'harness' });
+  r.adoptFromTodo(todo.parseTodoContent(`- [x] [${X}] Report on what got (cancelled)`));
+  assert.equal(r.get(X).state, 'succeeded');
+});
+
 console.log(`harnessFixloop smoke: ${pass} passed`);
 process.exit(0);

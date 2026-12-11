@@ -29,7 +29,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { shortId, stableTaskId, stableIdsForLines } from '../todo';
+import { shortId, stableTaskId, stableIdsForLines, isCancelledLine, isFailedLine } from '../todo';
 import type { Task as TodoTask } from '../todo';
 import type {
   HarnessErrorCode,
@@ -733,9 +733,11 @@ export class TaskRegistry {
       const st = r.task.state;
       let changed = false;
       if (t.status === 'done' && !isTerminal(st)) {
-        const cancelled = r.internal.cancelRequested !== null || /\(cancelled\)\s*$/.test(t.text);
-        // A `[x] … (failed: <reason>)` line (G17 `## Failed`) is a FAILURE, never a success.
-        const failedM = cancelled ? null : /\s\(failed:\s*([^)]*)\)\s*$/.exec(t.text);
+        // Only the DATED forms markCancelled / moveTaskToFailed write count: a
+        // hand-written `[x] text (cancelled)` is an ordinary completed task.
+        const cancelled = r.internal.cancelRequested !== null || isCancelledLine(t);
+        // A `[x] <date> … (failed: <reason>)` line (G17 `## Failed`) is a FAILURE, never a success.
+        const failedM = cancelled || !isFailedLine(t) ? null : /\s\(failed:\s*([^)]*)\)\s*$/.exec(t.text);
         let steps: AppliedTransition[] | null;
         if (cancelled) {
           steps = this._apply(r, 'cancelled', { reason: r.internal.cancelRequested ?? 'cancelled_by_client', cause: 'outcome' });

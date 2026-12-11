@@ -152,7 +152,15 @@ export function countRemaining(tasks: Task[]): number {
  */
 function rewriteCheckbox(filePath: string, task: Task, fromMarker: RegExp, newMarker: string): void {
   const content = fs.readFileSync(filePath, 'utf8');
-  const lines = content.split('\n');
+  // CRLF-safe: match on each line WITHOUT its `\r` (`.+$` never matches across
+  // it) and put the ending back on write — a CRLF TODO.md used to be written
+  // back unchanged, so a task was re-dispatched forever.
+  const entries = splitEntries(content);
+  const lines = entries.map((e) => e.text);
+  const write = (): void => {
+    lines.forEach((t, i) => { entries[i] = { text: t, cr: entries[i].cr }; });
+    writeFileAtomicSync(filePath, joinEntries(entries));
+  };
   const src = fromMarker.source;
 
   const rewrite = (ln: string): string | null => {
@@ -166,7 +174,7 @@ function rewriteCheckbox(filePath: string, task: Task, fromMarker: RegExp, newMa
     const rewritten = rewrite(lines[lineIdx]);
     if (rewritten !== null) {
       lines[lineIdx] = rewritten;
-      fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
+      write();
       return;
     }
   }
@@ -182,7 +190,7 @@ function rewriteCheckbox(filePath: string, task: Task, fromMarker: RegExp, newMa
     const lineText = idMatch ? idMatch[2] : rawText;
     if ((task.id && lineId === task.id) || lineText === task.text) {
       lines[i] = `${m[1]}${newMarker} ${rawText}`;
-      fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
+      write();
       return;
     }
   }
@@ -211,7 +219,13 @@ export function resetAllInProgress(filePath: string): void {
 export function markDone(filePath: string, task: Task): void {
   const date = new Date().toISOString().slice(0, 10);
   const content = fs.readFileSync(filePath, 'utf8');
-  const lines = content.split('\n');
+  // CRLF-safe (see rewriteCheckbox): per-line `\r` stripped, restored on write.
+  const entries = splitEntries(content);
+  const lines = entries.map((e) => e.text);
+  const write = (): void => {
+    lines.forEach((t, i) => { entries[i] = { text: t, cr: entries[i].cr }; });
+    writeFileAtomicSync(filePath, joinEntries(entries));
+  };
 
   // Primary: replace by line number — preserves the full original text including
   // any [task-id] prefix, which the regex approach would miss (task.text strips the ID).
@@ -222,7 +236,7 @@ export function markDone(filePath: string, task: Task): void {
     if (m) {
       // Preserve everything after the marker (including any [task-id] prefix)
       lines[lineIdx] = `${m[1]}[x] ${date}  ${m[2].trimStart()}`;
-      fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
+      write();
       return;
     }
   }
@@ -240,7 +254,7 @@ export function markDone(filePath: string, task: Task): void {
     const matches = (task.id && lineId === task.id) || lineText === task.text;
     if (matches) {
       lines[i] = `${m[1]}[x] ${date}  ${rawText}`;
-      fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
+      write();
       return;
     }
   }
@@ -254,6 +268,8 @@ export function appendTask(filePath: string, text: string, id?: string): string 
   const taskId = id ?? shortId();
   const line = `- [ ] [${taskId}] ${text}`;
   let content = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
+  // Keep a CRLF file CRLF (the parser copes with either; mixed endings are just noise).
+  const eol = content.includes('\r\n') ? '\r\n' : '\n';
   const todoMatch = content.match(/^(##\s+Todo\s*\n)/mu);
   if (todoMatch && todoMatch.index !== undefined) {
     const afterHeading = todoMatch.index + todoMatch[0].length;
@@ -264,11 +280,11 @@ export function appendTask(filePath: string, text: string, id?: string): string 
     // Ensure the preceding content ends with a newline so the new task is on its own line
     const before = content.slice(0, insertAt);
     const after  = content.slice(insertAt);
-    const sep = before.length > 0 && !before.endsWith('\n') ? '\n' : '';
-    content = before + sep + line + '\n' + after;
+    const sep = before.length > 0 && !before.endsWith('\n') ? eol : '';
+    content = before + sep + line + eol + after;
   } else {
-    const sep = content.length > 0 && !content.endsWith('\n') ? '\n' : '';
-    content += sep + `## Todo\n${line}\n`;
+    const sep = content.length > 0 && !content.endsWith('\n') ? eol : '';
+    content += sep + `## Todo${eol}${line}${eol}`;
   }
   fs.writeFileSync(filePath, content, 'utf8');
   return taskId;
@@ -514,6 +530,43 @@ export function stableIdSalt(root: string): string {
   return salt;
 }
 
+const ARCHIVE_ID_RE = /\[(task-(?:\d{4}-\d{2}-\d{2}|\d{8})-[a-f0-9]{6}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-f0-9]{16})\]/gi;
+const ARCHIVE_SCAN_MAX = 4 * 1024 * 1024;
+const _archiveCache = new Map<string, { key: string; ids: Set<string> }>();
+
+/**
+ * Task ids mentioned in `<root>/DONE.md` (pruneTodoToArchive's archive) — ids
+ * that belonged to a task and must not be handed to a new line. Reads at most
+ * the last 4 MB; cached per root by size + mtime, so calling it per mapping is
+ * cheap. Empty when there is no archive.
+ */
+export function archivedTaskIds(root: string): Set<string> {
+  const file = path.join(path.resolve(root), 'DONE.md');
+  let st: fs.Stats;
+  try { st = fs.statSync(file); } catch { _archiveCache.delete(file); return new Set(); }
+  const key = `${st.size}:${st.mtimeMs}`;
+  const hit = _archiveCache.get(file);
+  if (hit && hit.key === key) { return hit.ids; }
+  const ids = new Set<string>();
+  try {
+    let text: string;
+    if (st.size <= ARCHIVE_SCAN_MAX) { text = fs.readFileSync(file, 'utf8'); }
+    else {
+      const fd = fs.openSync(file, 'r');
+      try {
+        const buf = Buffer.alloc(ARCHIVE_SCAN_MAX);
+        fs.readSync(fd, buf, 0, ARCHIVE_SCAN_MAX, st.size - ARCHIVE_SCAN_MAX);
+        text = buf.toString('utf8');
+      } finally { fs.closeSync(fd); }
+    }
+    ARCHIVE_ID_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = ARCHIVE_ID_RE.exec(text)) !== null) { ids.add(m[1]); }
+  } catch { /* unreadable → empty */ }
+  _archiveCache.set(file, { key, ids });
+  return ids;
+}
+
 /** Options for the stable-id functions. */
 export interface StableIdOptions {
   /** Workspace salt (stableIdSalt(root)). '' / absent = unsalted (pure function tests). */
@@ -645,14 +698,21 @@ function baseText(text: string): string {
   return text.replace(TERMINAL_LABEL_RE, '');
 }
 
-/** True for a `[x] … (failed: <reason>)` line (G17 `## Failed`): needs attention, not completed. */
-export function isFailedLine(t: Pick<Task, 'status' | 'text'>): boolean {
-  return t.status === 'done' && /\s\(failed:[^)]*\)\s*$/u.test(t.text);
+/**
+ * True for a `[x] <date> … (failed: <reason>)` line (G17 `## Failed`): needs
+ * attention, not completed. Requires the `<date>` moveTaskToFailed writes.
+ */
+export function isFailedLine(t: Pick<Task, 'status' | 'text' | 'completedDate'>): boolean {
+  return t.status === 'done' && !!t.completedDate && /\s\(failed:[^)]*\)\s*$/u.test(t.text);
 }
 
-/** True for a `[x] … (cancelled)` line (Q2): terminal, but not completed work. */
-export function isCancelledLine(t: Pick<Task, 'status' | 'text'>): boolean {
-  return t.status === 'done' && /\s\(cancelled\)\s*$/u.test(t.text);
+/**
+ * True for a `[x] <date> … (cancelled)` line (Q2): terminal, but not completed
+ * work. Requires the dated form markCancelled writes, so a hand-written
+ * `- [x] Report on what got (cancelled)` stays an ordinary completed task.
+ */
+export function isCancelledLine(t: Pick<Task, 'status' | 'text' | 'completedDate'>): boolean {
+  return t.status === 'done' && !!t.completedDate && /\s\(cancelled\)\s*$/u.test(t.text);
 }
 
 /**

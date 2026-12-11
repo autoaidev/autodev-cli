@@ -2,7 +2,7 @@
 
 The harness API lets another program drive an AutoDev agent and watch it in real time. You can submit tasks, cancel them, steer them, answer the agent's questions, and follow a typed, resumable event stream.
 
-One harness serves one agent workspace. It runs the same task loop as `autodev start`, in the same process, and adds a small HTTP server on `127.0.0.1`. Tasks still go through `TODO.md`, so the agent, the office and the harness all see the same queue.
+One harness serves one agent workspace. It runs the same task loop as `autodev start`, in the same process, and adds a small HTTP server on `127.0.0.1` (`harness serve`), or speaks JSON-RPC over its own stdin and stdout (`harness stdio`, §9). Tasks still go through `TODO.md`, so the agent, the office and the harness all see the same queue.
 
 The design notes are in [HARNESS-API-PLAN.md](HARNESS-API-PLAN.md). This page is the reference.
 
@@ -654,33 +654,130 @@ autodev harness ls --all
 
 ## 9. stdio JSON-RPC
 
-`autodev harness stdio [path] -p <provider>` (coming in the same release) runs the same loop and speaks newline-delimited JSON-RPC 2.0 on stdin and stdout instead of HTTP. It is meant for embedding: an IDE or a parent agent spawns the CLI as a child process. Stdout carries only JSON-RPC; logs go to stderr.
+```bash
+autodev harness stdio [path] -p <provider> [-m <model>] [--no-office]
+```
 
-Methods mirror the HTTP endpoints, with the same parameter names as the JSON bodies:
+`harness stdio` runs the same loop as `harness serve` and speaks newline-delimited JSON-RPC 2.0 on stdin and stdout instead of HTTP. It is meant for embedding: an IDE or a parent agent spawns the CLI as a child process and talks to it over its pipes. There is no token, because only the parent holds the pipes.
 
-| Method | HTTP equivalent |
-|---|---|
-| `agent.get`, `agent.pause`, `agent.resume`, `agent.stop` | `/v1/agent…` |
-| `task.submit`, `task.get`, `task.list`, `task.cancel`, `task.steer`, `task.result` | `/v1/tasks…` |
-| `prompt.list`, `prompt.answer` | `/v1/prompts…` |
-| `events.subscribe {since, task_id, types}`, `events.unsubscribe` | `/v1/events` |
+A minimal embedding in Node:
 
-Events arrive as `event` notifications whose params are the same envelope as in SSE. A `heartbeat` notification replaces the SSE heartbeat comment.
+```js
+import { spawn } from 'node:child_process';
+import readline from 'node:readline';
 
-Errors use the standard JSON-RPC codes plus:
+const agent = spawn('autodev', ['harness', 'stdio', './my-project', '-p', 'claude-cli'],
+  { stdio: ['pipe', 'pipe', 'inherit'] });              // stderr = the agent's log
+let nextId = 1;
+let started = false;
+const pending = new Map();
+const call = (method, params) => new Promise((resolve, reject) => {
+  const id = nextId++;
+  pending.set(id, { resolve, reject });
+  agent.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+});
 
-| JSON-RPC code | Harness code |
-|---|---|
-| -32001 | `task_not_found` |
-| -32002 | `invalid_state` (also "result not terminal") |
-| -32003 | `queue_full` |
-| -32004 | `stream_reset` |
-| -32005 | `too_many_subscribers` |
-| -32006 | `steer_queue_full` |
-| -32007 | `prompt_queue_full` |
-| -32008 | `prompt_not_found` |
+readline.createInterface({ input: agent.stdout }).on('line', async (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined) {                            // a response
+    const p = pending.get(msg.id);
+    pending.delete(msg.id);
+    if (msg.error) { p?.reject(msg.error); } else { p?.resolve(msg.result); }
+  } else if (msg.method === 'ready' && !started) {      // the engine is up
+    started = true;                                      // (ready repeats after a loop restart)
+    await call('events.subscribe', { types: 'task' });
+    const { task } = await call('task.submit', { text: 'Add a /health endpoint' });
+    console.log('submitted', task.id);
+  } else if (msg.method === 'event') {
+    const ev = msg.params.event;
+    console.log(ev.type, ev.task_id, ev.data);
+  }
+});
+// agent.stdin.end() stops the agent gracefully.
+```
 
----
+### Framing
+
+- One JSON object per line, in both directions. Lines end with `\n`; a trailing `\r` is ignored, and so are empty lines.
+- A request line may be at most **256 KB**. A longer line gets a `-32600` error (`data.code: "payload_too_large"`, `id: null`), the rest of that line is discarded, and the process keeps reading.
+- **Batches are not supported.** A JSON array gets one `-32600` error with `id: null`. Send one request per line instead; requests are handled concurrently, so you lose nothing.
+- A request without an `id` is a notification: it runs, and nothing is sent back (not even an error).
+- `params` must be an object (named parameters) or omitted.
+- Requests run concurrently, so responses can arrive out of order. Match them by `id`. A response to `events.subscribe` is always written before that subscription's first `event`.
+
+### Methods
+
+Every method maps one to one onto the HTTP endpoint, and `params` uses the same names as the HTTP body or query.
+
+| Method | Params | Result | HTTP equivalent |
+|---|---|---|---|
+| `agent.get` | — | `{agent}` | `GET /v1/agent` |
+| `agent.pause` | `{reason?}` | `{agent}` | `POST /v1/agent/pause` |
+| `agent.resume` | — | `{agent}` | `POST /v1/agent/resume` |
+| `agent.stop` | `{cancel?, reason?}` | `{agent}`, then the process exits 0 | `POST /v1/agent/stop` |
+| `task.submit` | `{text, id?, idempotency_key?, priority?, metadata?}` | `{task, created}`. `created:false` is an idempotent repeat (HTTP 200 instead of 202) | `POST /v1/tasks` |
+| `task.get` | `{id}` | `{task}` | `GET /v1/tasks/:id` |
+| `task.list` | `{state?, limit?, cursor?}` | `{tasks, next_cursor}` | `GET /v1/tasks` |
+| `task.cancel` | `{id, reason?}` | `{task}` | `POST /v1/tasks/:id/cancel` |
+| `task.steer` | `{id, text, mode?, idempotency_key?}` | `{steer}` | `POST /v1/tasks/:id/steer` |
+| `task.result` | `{id}` | `{task, final_message, output_file?, usage, …}` | `GET /v1/tasks/:id/result` |
+| `prompt.list` | `{state?}` | `{prompts}` | `GET /v1/prompts` |
+| `prompt.answer` | `{id, answers? \| text?}` | `{prompt}` | `POST /v1/prompts/:id/answer` |
+| `events.subscribe` | `{since?, task_id?, types?, include?}` | `{subscription_id, cursor}` | `GET /v1/events` |
+| `events.unsubscribe` | `{subscription_id}` | `{unsubscribed}` (`false` if it was already closed) | closing the SSE stream |
+
+`state`, `types` and `include` take a comma-separated string or an array of strings. `since` takes `"<epoch>:<seq>"` or a seq number, exactly like `since=` on SSE (§4); `task_id` filters to one task (it does not have to exist yet).
+
+### Notifications from the agent
+
+| Method | Params | When |
+|---|---|---|
+| `event` | `{subscription_id, event}` | Every event of a subscription. `event` is the same envelope as in SSE (§4), including `stream.reset` and `stream.overflow`. |
+| `heartbeat` | `{cursor}` | Every 15 s (`AUTODEV_HARNESS_HEARTBEAT_MS` overrides it). `cursor` is `"<epoch>:<seq>"` of the newest event, or `null` while the loop is starting. |
+| `ready` | `{epoch, cursor, version}` | Each time the engine starts, including after an in-process loop restart (new epoch). Task and event methods answer `-32603` with `data.not_ready: true` until the first `ready`. |
+| `subscription.closed` | `{subscription_id, reason}` | The agent ended a subscription on its own: `overflow` (after a `stream.overflow` event), `bus_closed` (loop restart or shutdown) or `sink_error`. Your own `events.unsubscribe` is not announced. |
+
+Up to 32 subscriptions can be open at once (`-32005 too_many_subscribers` after that). If you stop reading stdout, each subscription pauses, and after 2,000 events or 4 MB of backlog it gets `stream.overflow` and closes. Resubscribe with `since` set to the last `seq` you processed; the event buffer still has the rest. The process itself keeps running. While more than 1 MB of output is waiting to be read, the agent stops reading stdin and skips heartbeats; at most 64 requests run at once.
+
+### Errors
+
+Errors use the standard JSON-RPC codes plus the harness codes. The string code from the HTTP API (§6) is always in `error.data.code`:
+
+```json
+{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"no task with id task-x","data":{"code":"task_not_found"}}}
+```
+
+| JSON-RPC code | `data.code` | Meaning |
+|---|---|---|
+| -32700 | `bad_request` | The line is not valid JSON (`id: null`) |
+| -32600 | `bad_request` / `payload_too_large` | Not a request object, a batch, a bad `id`, or a line over 256 KB |
+| -32601 | `not_found` | Unknown method |
+| -32602 | `bad_request` | Invalid params (missing `id`, wrong types, unknown state or event type, …) |
+| -32603 | `internal` | Internal error. With `data.not_ready: true`: the loop is starting or restarting, retry after `ready` |
+| -32001 | `task_not_found` | No task with that id |
+| -32002 | `invalid_state` | Not allowed in the current state, including `task.result` before the task is terminal |
+| -32003 | `queue_full` | Too many open tasks |
+| -32004 | `stream_reset` | Reserved; resets arrive as `stream.reset` events |
+| -32005 | `too_many_subscribers` | More than 32 subscriptions |
+| -32006 | `steer_queue_full` | Too many undelivered steers |
+| -32007 | `prompt_queue_full` | Too many pending prompts |
+| -32008 | `prompt_not_found` | No prompt with that id |
+
+### Stdout is the protocol
+
+In stdio mode, stdout carries JSON-RPC and nothing else; every stdout line is a response or a notification.
+
+- All logging goes to stderr: the banner, the loop log, provider messages.
+- `process.stdout.write` is replaced by a diversion to stderr, so a stray `console.log` in any module can never corrupt the stream. Only the transport holds the real writer.
+- Shell commands the loop launches for per-turn CLI providers run with stdin ignored, and both their stdout and stderr are piped to the agent's stderr (in `start` and `serve` they still inherit the terminal).
+
+Read stderr, or redirect it to a file, so a chatty provider cannot fill the pipe and block the agent.
+
+### Lifecycle
+
+- **Root lock.** `harness stdio` takes the same root lock (`.autodev/harness.lock`) as `serve` and `start`, so it refuses to run on a workspace another loop or harness owns, and they refuse while it runs. It writes **no** `.autodev/harness.json` and no registry entry, because there is nothing another client could connect to. `harness ls --all` therefore does not list it.
+- **Stopping.** Closing stdin (EOF) shuts the agent down gracefully through the same path as Ctrl+C and exits 0. So does `agent.stop` (exit 0) and SIGTERM (exit 143) or SIGINT (exit 130). On the way out the root lock is released, and the agent waits up to 1.5 s for stdout to flush.
+- If stdout breaks (the parent died), the agent shuts down the same way.
 
 ## 10. Kill switch and limitations
 

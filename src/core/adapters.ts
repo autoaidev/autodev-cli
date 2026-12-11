@@ -67,7 +67,23 @@ export class NodeFileWatcher implements IFileWatcher {
 }
 
 /**
- * Spawns a shell process (stdout/stderr inherited to the parent process).
+ * Where launched children write. `'inherit'` (default): the child shares this
+ * process's stdin/stdout/stderr. `'stderr'`: stdin is ignored and the child's
+ * stdout AND stderr are piped to this process's stderr — used by
+ * `autodev harness stdio`, whose stdout belongs to JSON-RPC and whose stdin
+ * carries requests (docs/HARNESS-API-PLAN.md §7.3, stdout hygiene).
+ */
+export type LaunchOutputMode = 'inherit' | 'stderr';
+
+let _launchOutput: LaunchOutputMode = 'inherit';
+
+/** Process-wide launcher output mode (see LaunchOutputMode). */
+export function setLaunchOutputMode(mode: LaunchOutputMode): void { _launchOutput = mode; }
+export function launchOutputMode(): LaunchOutputMode { return _launchOutput; }
+
+/**
+ * Spawns a shell process (stdout/stderr inherited to the parent process, or
+ * piped to its stderr in `'stderr'` launch-output mode).
  * On Windows uses `powershell -Command`; on Unix uses `/bin/sh -c`.
  */
 export class NodeProcessLauncher implements IProcessLauncher {
@@ -79,7 +95,13 @@ export class NodeProcessLauncher implements IProcessLauncher {
     const [shell, flag] = process.platform === 'win32'
       ? ['powershell', '-Command']
       : ['/bin/sh', '-c'];
-    const proc = spawn(shell, [flag, cmd], { cwd, stdio: 'inherit', detached: false });
+    const toStderr = _launchOutput === 'stderr';
+    const proc = spawn(shell, [flag, cmd], { cwd, stdio: toStderr ? ['ignore', 'pipe', 'pipe'] : 'inherit', detached: false });
+    if (toStderr) {
+      // Both streams → our stderr (never our stdout). end:false — stderr stays open.
+      proc.stdout?.pipe(process.stderr, { end: false });
+      proc.stderr?.pipe(process.stderr, { end: false });
+    }
     const pid = proc.pid;
     if (typeof pid === 'number') {
       this._active.set(pid, proc);

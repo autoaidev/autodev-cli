@@ -19,7 +19,7 @@ import assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { hasExplicitSetting, settingsWritePath, loadSettingsForRoot } from '../out/core/settingsLoader.js';
+import { hasExplicitSetting, hasExplicitUserSetting, markExplicitSetting, settingsWritePath, loadSettingsForRoot } from '../out/core/settingsLoader.js';
 
 let passed = 0;
 const ok = (cond, msg) => { assert.ok(cond, msg); console.log('  ok:', msg); passed++; };
@@ -39,7 +39,7 @@ function mkWorkspace(raw) {
 function applyLoopDefault(root) {
   let wrote = false;
   const settings = loadSettingsForRoot(root);
-  if (!hasExplicitSetting(root, 'resumeSession')) {
+  if (!hasExplicitUserSetting(root, 'resumeSession')) {
     settings.resumeSession = true;
     const file = settingsWritePath(root);
     const onDisk = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
@@ -48,6 +48,7 @@ function applyLoopDefault(root) {
       fs.writeFileSync(file, JSON.stringify(onDisk, null, 2) + '\n', 'utf8');
       wrote = true;
     }
+    markExplicitSetting(root, 'resumeSession');
   }
   return { effective: settings.resumeSession, wrote };
 }

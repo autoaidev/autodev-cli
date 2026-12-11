@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { ProviderId } from '../providers';
+import { writeFileSecure } from './secureFile';
 
 // ---------------------------------------------------------------------------
 // AutoDev settings — pure Node.js loader (no VS Code dependency).
@@ -20,9 +21,15 @@ export interface AutodevSettings {
   discordOwners: string;
   loopInterval: number;
   taskTimeoutMinutes: number;
+  /** Minutes of provider-transcript silence mid-task before the loop sends ONE "update TODO.md" check-in reminder. */
   taskCheckInMinutes: number;
   retryOnTimeout: boolean;
   autoResetPendingTasks: boolean;
+  /**
+   * @deprecated Never read. The single-file AUTODEV.md profile it pointed at was
+   * replaced by the modular PROGRAM.md profile; use `customProfileRefs` (which
+   * `init --profile` now also appends to). Kept so existing files still parse.
+   */
   profilePath: string;
   todoPath: string;
   resumeSession: boolean;
@@ -411,6 +418,115 @@ export function hasExplicitSetting(root: string, key: keyof AutodevSettings): bo
     const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
     return Object.prototype.hasOwnProperty.call(raw, key);
   } catch { return false; }
+}
+
+/**
+ * Settings keys that are in the schema but no longer read by anything, mapped to
+ * a one-line reason/replacement. They stay in SETTINGS_DEFAULTS so files that set
+ * them still parse; `config set` / docs can surface the reason.
+ */
+export const DEPRECATED_SETTINGS: Partial<Record<keyof AutodevSettings, string>> = {
+  profilePath: 'never read since the modular PROGRAM.md profile replaced AUTODEV.md — use customProfileRefs instead',
+};
+
+/** Warning line for a deprecated settings key, or undefined if `key` is live. */
+export function deprecatedSettingWarning(key: string): string | undefined {
+  const reason = (DEPRECATED_SETTINGS as Record<string, string | undefined>)[key];
+  return reason ? `Setting "${key}" is deprecated (${reason}).` : undefined;
+}
+
+/**
+ * Raw-file key listing settings whose ON-DISK value is authoritative: the user set
+ * it on purpose (e.g. `autodev config set`), or the loop already resolved its
+ * default once (resumeSession). Needed because many writers (init/connect,
+ * `config set`, `mcp`, the VS Code sidebar) persist a FULL
+ * `{...SETTINGS_DEFAULTS, ...raw}` dump, so mere presence of a key on disk does
+ * not mean anyone chose it. Dump writers keep it (unknown raw keys survive the merge).
+ */
+export const EXPLICIT_SETTINGS_MARKER = '_explicit';
+
+/**
+ * Keys whose ABSENCE on disk is meaningful (a runtime default applies — e.g. the
+ * loop flips resumeSession to true unless the user set it), so they must never be
+ * persisted just because a defaults-dump writer spread SETTINGS_DEFAULTS.
+ */
+export const UNPERSISTED_DEFAULT_KEYS: ReadonlyArray<keyof AutodevSettings> = ['resumeSession'];
+
+/** Raw parsed settings file (canonical, else legacy); `{}` when missing/unparseable. */
+export function readRawSettings(root: string): Record<string, unknown> {
+  try {
+    const file = settingsReadPath(root);
+    if (!fs.existsSync(file)) { return {}; }
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
+  } catch { return {}; }
+}
+
+/**
+ * Drop UNPERSISTED_DEFAULT_KEYS from a settings object about to be written when
+ * the value is still the default and the key was NOT in the raw file before
+ * (`raw`). Mutates and returns `settings`. A value the file already had (or one
+ * set to a non-default) is kept, so this never erases a user's choice.
+ */
+export function omitDefaultedKeys<T extends object>(settings: T, raw: Record<string, unknown> | undefined): T {
+  const s = settings as Record<string, unknown>;
+  const defaults = SETTINGS_DEFAULTS as unknown as Record<string, unknown>;
+  for (const key of UNPERSISTED_DEFAULT_KEYS) {
+    if (raw && Object.prototype.hasOwnProperty.call(raw, key)) { continue; }
+    if (s[key] === defaults[key]) { delete s[key]; }
+  }
+  return settings;
+}
+
+/**
+ * True when `raw` looks like a machine-written FULL defaults dump (the shape
+ * init/connect/`config set`/`mcp`/the sidebar have always written: nearly every
+ * SETTINGS_DEFAULTS key present, most still at their default) rather than a
+ * sparse, hand-written file. A hand-edited file never lists ~30+ keys verbatim.
+ */
+export function isDefaultsDump(raw: Record<string, unknown>): boolean {
+  const defaults = SETTINGS_DEFAULTS as unknown as Record<string, unknown>;
+  let known = 0;
+  let atDefault = 0;
+  for (const key of Object.keys(defaults)) {
+    if (!Object.prototype.hasOwnProperty.call(raw, key)) { continue; }
+    known++;
+    if (JSON.stringify(raw[key]) === JSON.stringify(defaults[key])) { atDefault++; }
+  }
+  return known >= 30 && atDefault / known >= 0.6;
+}
+
+/**
+ * Like hasExplicitSetting, but a value that a defaults-dump writer merely copied
+ * from SETTINGS_DEFAULTS does NOT count as the user's choice. True when the key is
+ * on disk AND (it is listed in the `_explicit` marker, OR its value differs from
+ * the default, OR the file is not a full defaults dump).
+ */
+export function hasExplicitUserSetting(root: string, key: keyof AutodevSettings): boolean {
+  const raw = readRawSettings(root);
+  if (!Object.prototype.hasOwnProperty.call(raw, key)) { return false; }
+  const marker = raw[EXPLICIT_SETTINGS_MARKER];
+  if (Array.isArray(marker) && marker.includes(key)) { return true; }
+  const def = (SETTINGS_DEFAULTS as unknown as Record<string, unknown>)[key];
+  if (JSON.stringify(raw[key]) !== JSON.stringify(def)) { return true; }
+  return !isDefaultsDump(raw);
+}
+
+/**
+ * Record that the user explicitly set `key` (adds it to the raw `_explicit`
+ * marker list; owner-only write). Call after a deliberate user write such as
+ * `autodev config set <key> <value>`. Never throws.
+ */
+export function markExplicitSetting(root: string, key: string): void {
+  try {
+    const raw = readRawSettings(root);
+    const cur = Array.isArray(raw[EXPLICIT_SETTINGS_MARKER]) ? raw[EXPLICIT_SETTINGS_MARKER] as unknown[] : [];
+    if (cur.includes(key)) { return; }
+    raw[EXPLICIT_SETTINGS_MARKER] = [...cur, key];
+    const file = settingsWritePath(root);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSecure(file, JSON.stringify(raw, null, 2) + '\n');
+  } catch { /* best effort */ }
 }
 
 /** Path that should be used for reads — canonical if present, else legacy. */

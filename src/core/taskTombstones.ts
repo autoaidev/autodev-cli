@@ -65,6 +65,20 @@ export class TaskTombstones {
     if (this._byId.delete(id)) { this._save(); }
   }
 
+  /**
+   * Drop every tombstone whose id `keep` rejects (A6: ids no longer present in
+   * TODO.md — the cancelled line was archived / deleted — so a re-added task with
+   * the same id is not silently re-cancelled). One save. Returns how many went.
+   */
+  prune(keep: (id: string) => boolean): number {
+    let n = 0;
+    for (const id of [...this._byId.keys()]) {
+      if (!keep(id)) { this._byId.delete(id); n++; }
+    }
+    if (n) { this._save(); }
+    return n;
+  }
+
   private _trim(): void {
     while (this._byId.size > this._cap) {
       const oldest = this._byId.keys().next().value as string | undefined;

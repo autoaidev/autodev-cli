@@ -18,10 +18,18 @@
 //   loop _beginTurn/_endTurn ─► beginTurn/endTurn → bus.setCurrentTurn (turn.started / turn.ended
 //                               + the ONE writer of .autodev/current-turn.json)
 //   TODO.md watcher         ─► `todo.updated` (debounced 500 ms, diff only, bounded)
+//                               + A14: a `queued` task whose line stays gone for
+//                               MISSING_LINE_GRACE_MS is closed (cancelled)
+//
+// The engine never writes TODO.md: id-less lines are adopted in memory under the
+// workspace-salted stable id (todo.ts stableIdSalt / stableIdsForLines) and the
+// loop writes that same id into the line when it dispatches it (B1, A2).
 //
 // Nothing here sends anything to the office: with nobody attached, the loop
 // behaves exactly as before (plus `.autodev/harness/tasks.json`).
-// Kill switch: AUTODEV_HARNESS_ENGINE=0 (the loop then runs without an engine).
+// Kill switch: AUTODEV_HARNESS_ENGINE=0 (the loop then runs without an engine,
+// and with the pre-1.5 TODO.md behaviour: no id write-back, no `## Failed` move,
+// random A2A task ids — see taskLoop.ts `_harnessOn`, webhook.ts).
 // ---------------------------------------------------------------------------
 
 import * as fs from 'fs';
@@ -29,8 +37,7 @@ import * as path from 'path';
 import { HookBus, type HookBusOptions, type TurnContext } from '../core/hookBus';
 import { onShutdown } from '../core/shutdown';
 import type { CancelResult, LoopControl, TaskDeliveredEvent } from '../core/loopControl';
-import { parseTodo, stableIdsForLines, type Task as TodoTask } from '../todo';
-import { todoWriter } from '../todoWriteManager';
+import { parseTodo, stableIdSalt, stableIdsForLines, type Task as TodoTask } from '../todo';
 import { CLI_VERSION } from '../version';
 import {
   HarnessError, TaskRegistry,
@@ -50,6 +57,14 @@ export const TODO_EVENT_MAX_ITEMS = 200;
 export const TODO_EVENT_TEXT_MAX = 500;
 /** Lines tracked by the TODO diff (a huge TODO.md is diffed on its first N lines). */
 export const TODO_TRACK_MAX = 5_000;
+/**
+ * A14: a `queued` registry task whose TODO.md line stayed missing this long is
+ * closed (`cancelled{cancelled_by_client}`). Longer than the enqueue verifier's
+ * clobber-repair cycle (10 s) so a line a provider briefly clobbered is not lost.
+ */
+export const MISSING_LINE_GRACE_MS = 60_000;
+/** How often the poll timer re-checks missing lines while any are pending. */
+export const MISSING_LINE_CHECK_MS = 10_000;
 
 /** False when AUTODEV_HARNESS_ENGINE is `0`/`false`/`off`. */
 export function harnessEngineEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -201,6 +216,13 @@ export class HarnessEngine {
   private _todoPoll: ReturnType<typeof setInterval> | null = null;
   private _todoTimer: ReturnType<typeof setTimeout> | null = null;
   private _todoStat = '';
+  /** Workspace stable-id salt (todo.ts stableIdSalt) — shared with the loop's backfill. */
+  private readonly _salt: string;
+  /** A14: queued task id → first time its TODO.md line was seen missing. Bounded by the registry. */
+  private readonly _missingSince = new Map<string, number>();
+  private _lastMissingCheck = 0;
+  /** A14 grace (ms) before a queued task whose line is gone is closed (tunable for tests). */
+  missingLineGraceMs = MISSING_LINE_GRACE_MS;
 
   constructor(opts: HarnessEngineOptions) {
     this._o = opts;
@@ -214,10 +236,15 @@ export class HarnessEngine {
     // A previous engine of this root (a restart inside one process) is retired.
     HarnessEngine._byRoot.get(this.root)?.close();
 
+    let salt = '';
+    try { salt = stableIdSalt(this.root); } catch { salt = ''; }
+    this._salt = salt;
+
     this._ownsBus = !HookBus.get(this.root);
     this.bus = HookBus.forRoot(this.root, { provider: opts.provider?.() ?? null, ...(opts.bus ?? {}) });
     this.registry = new TaskRegistry({
       maxAttempts: opts.maxAttempts,
+      idSalt: this._salt,
       log: (m) => this._log(m),
       ...(opts.registry ?? {}),
       root: this.root,
@@ -270,26 +297,23 @@ export class HarnessEngine {
 
   /**
    * Adopt / reconcile TODO.md into the registry (`startup:true` at loop start:
-   * a `[~]` line is stranded → interrupted → queued). Id-less lines get the
-   * SAME stable id the loop's dispatch backfill would give them (todo.ts
-   * `stableIdForLine`); with `writeBack` it is written into the line now.
+   * a `[~]` line is stranded → interrupted → queued). Id-less lines are adopted
+   * IN MEMORY with the SAME stable id the loop's dispatch backfill will give them
+   * (todo.ts `stableIdsForLines`, same workspace salt). Nothing is written to
+   * TODO.md here (B1): the loop writes a line's id back when it dispatches it.
    */
-  async adoptTodo(opts: { startup?: boolean; writeBack?: boolean } = {}): Promise<AdoptResult | null> {
+  async adoptTodo(opts: { startup?: boolean } = {}): Promise<AdoptResult | null> {
     const p = this._o.todoPath();
     if (!p || this._closed) { return null; }
     let res: AdoptResult;
     try { res = this.registry.adoptFromTodo(parseTodo(p), { startup: !!opts.startup }); }
     catch (e) { this._log(`harness: TODO adoption failed: ${errMsg(e)}`); return null; }
-    if (opts.writeBack) {
-      for (const w of res.needsIdWriteBack) {
-        const ok = await todoWriter.assignId(p, { text: w.text, line: w.line }, w.id).catch(() => false);
-        if (!ok) { this._log(`⚠️ harness: could not write task id ${w.id} back to TODO.md`); }
-      }
-    }
     if (res.adopted.length || res.reconciled.length) {
       this._log(`harness: adopted ${res.adopted.length} task(s) from TODO.md${res.reconciled.length ? `, reconciled ${res.reconciled.length}` : ''}`);
     }
-    this._todoSnap = this._todoItems(p).items;
+    const snap = this._todoItems(p);
+    this._todoSnap = snap.items;
+    this._reconcileMissing(snap.present);
     return res;
   }
 
@@ -359,13 +383,20 @@ export class HarnessEngine {
   /** A provider turn starts (turn.started + current-turn.json). */
   beginTurn(ctx: TurnContext): void {
     if (this._closed) { return; }
-    this.bus.setCurrentTurn(ctx);
+    try { this.bus.setCurrentTurn(ctx); } catch (e) { this._log(`harness: turn.started failed: ${errMsg(e)}`); }
   }
 
   /** The open turn ended (turn.ended{outcome,duration_ms} + current-turn.json nulls). */
   endTurn(outcome?: TurnOutcome): void {
     if (this._closed) { return; }
-    this.bus.setCurrentTurn(null, { outcome });
+    try { this.bus.setCurrentTurn(null, { outcome }); } catch (e) { this._log(`harness: turn.ended failed: ${errMsg(e)}`); }
+  }
+
+  /** A14: re-check missing TODO.md lines now (tests / transports). */
+  reconcileMissingLines(): void {
+    const p = this._o.todoPath();
+    if (!p || this._closed) { return; }
+    try { this._reconcileMissing(this._todoItems(p).present); } catch { /* unreadable */ }
   }
 
   /** Re-derive `agent.state` from the loop (published only when it changed). */
@@ -504,11 +535,11 @@ export class HarnessEngine {
 
   // ── TODO watcher → todo.updated ──────────────────────────────────────────
 
-  private _todoItems(p: string): { items: Map<string, TodoItem>; total: number; parsed: TodoTask[] } {
+  private _todoItems(p: string): { items: Map<string, TodoItem>; total: number; parsed: TodoTask[]; present: Set<string> } {
     const items = new Map<string, TodoItem>();
     let parsed: TodoTask[] = [];
     try { parsed = parseTodo(p); } catch { parsed = []; }
-    const ids = stableIdsForLines(parsed);
+    const ids = stableIdsForLines(parsed, { salt: this._salt });
     for (let i = 0; i < parsed.length; i++) {
       if (items.size >= TODO_TRACK_MAX) { break; }
       const t = parsed[i];
@@ -516,7 +547,34 @@ export class HarnessEngine {
       const text = t.text.length > TODO_EVENT_TEXT_MAX ? t.text.slice(0, TODO_EVENT_TEXT_MAX) : t.text;
       items.set(id, { id, text, state: todoState(t) });
     }
-    return { items, total: parsed.length, parsed };
+    return { items, total: parsed.length, parsed, present: new Set(ids) };
+  }
+
+  /**
+   * A14: close `queued` registry tasks whose TODO.md line has been missing for
+   * MISSING_LINE_GRACE_MS (`present` = every line's id, stable ids for id-less
+   * lines). Never touches running / retrying tasks.
+   */
+  private _reconcileMissing(present: Set<string>): void {
+    if (this._closed) { return; }
+    const now = this._clock();
+    this._lastMissingCheck = now;
+    let queued: string[];
+    try { queued = this.registry.queuedIds(); } catch { return; }
+    const q = new Set(queued);
+    for (const id of [...this._missingSince.keys()]) {
+      if (!q.has(id) || present.has(id)) { this._missingSince.delete(id); }
+    }
+    for (const id of queued) {
+      if (present.has(id)) { continue; }
+      const since = this._missingSince.get(id);
+      if (since === undefined) { this._missingSince.set(id, now); continue; }
+      if (now - since < this.missingLineGraceMs) { continue; }
+      this._missingSince.delete(id);
+      try {
+        if (this.registry.closeMissing(id)) { this._log(`harness: task ${id} closed (cancelled) — its TODO.md line is gone`); }
+      } catch { /* evicted / raced */ }
+    }
   }
 
   private _statKey(p: string): string {
@@ -540,7 +598,12 @@ export class HarnessEngine {
     } catch { this._todoWatcher = null; /* poll only */ }
     this._todoPoll = setInterval(() => {
       const k = this._statKey(this._o.todoPath() || p);
-      if (k !== this._todoStat) { this._todoChanged(); }
+      if (k !== this._todoStat) { this._todoChanged(); return; }
+      // A14: lines seen missing are re-checked even when TODO.md does not change.
+      if (this._missingSince.size && this._clock() - this._lastMissingCheck >= MISSING_LINE_CHECK_MS) {
+        const cur = this._o.todoPath() || p;
+        try { this._reconcileMissing(this._todoItems(cur).present); } catch { /* unreadable */ }
+      }
     }, cfg.pollMs ?? TODO_WATCH_POLL_MS);
     this._todoPoll.unref?.();
   }
@@ -570,7 +633,7 @@ export class HarnessEngine {
     const p = this._o.todoPath();
     if (!p) { return null; }
     this._todoStat = this._statKey(p);
-    const { items, total, parsed } = this._todoItems(p);
+    const { items, total, parsed, present } = this._todoItems(p);
     const changed: TodoItem[] = [];
     for (const [id, it] of items) {
       const prev = this._todoSnap.get(id);
@@ -582,6 +645,7 @@ export class HarnessEngine {
     // Learn new queued lines that already carry an id (office / other enqueuers).
     const fresh = parsed.filter((t) => t.id && t.status === 'todo' && !this.registry.has(t.id));
     if (fresh.length) { try { this.registry.adoptFromTodo(fresh); } catch { /* cap */ } }
+    this._reconcileMissing(present);
     if (!changed.length && !removed.length) { return null; }
     const data: Record<string, unknown> = {
       items: changed.slice(0, TODO_EVENT_MAX_ITEMS),

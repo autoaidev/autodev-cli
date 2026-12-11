@@ -22,7 +22,9 @@
 // are coalesced: the first change arms a 500 ms timer that is NOT re-armed by
 // later changes, so a busy stream still persists at least every 500 ms.
 // `flush()` writes synchronously (shutdown path). A corrupt file is moved
-// aside to `tasks.json.bad` and the registry starts empty.
+// aside to `tasks.json.bad` and the registry starts empty. Usage-only events
+// mark the registry dirty without arming a write; persisted messages are capped
+// at 8 KB (B2).
 // ---------------------------------------------------------------------------
 
 import * as fs from 'fs';
@@ -56,6 +58,10 @@ export const MAX_TERMINAL = 500;
 export const IDEMPOTENCY_MAX = 2000;
 export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 export const FINAL_MESSAGE_MAX_BYTES = 32 * 1024;
+/** `final_message` / `lastMessage` as written to tasks.json (the full ≤32 KB stays in memory). */
+export const PERSISTED_MESSAGE_MAX_BYTES = 8 * 1024;
+/** Terminal tasks (most recent first) that keep their full ≤32 KB final_message in memory; older ones keep 8 KB. */
+export const FULL_MESSAGE_RECENT = 50;
 export const PERSIST_DEBOUNCE_MS = 500;
 export const LIST_DEFAULT_LIMIT = 50;
 export const LIST_MAX_LIMIT = 500;
@@ -173,6 +179,12 @@ export interface TaskRegistryOptions {
   maxAttempts?: number;
   /** Test/tuning overrides for the §6 caps. */
   limits?: Partial<{ maxNonTerminal: number; maxTerminal: number; idempotencyMax: number; idempotencyTtlMs: number }>;
+  /**
+   * Workspace stable-id salt (todo.ts `stableIdSalt(root)`) — the SAME salt the
+   * loop's dispatch backfill uses, so an id-less line gets one id on both sides.
+   * Default '' (unsalted; pure in-memory tests).
+   */
+  idSalt?: string;
 }
 
 interface Rec {
@@ -202,11 +214,12 @@ export function isValidTaskId(id: unknown): id is string {
 
 /**
  * Stable id for a TODO line without `[id]` (16 hex — accepted by todo.ts's
- * parser): todo.ts `stableTaskId(text, 0)`, the id the loop's own backfill gives
- * the first line with this text. Line-aware adoption uses `stableIdForLine`.
+ * parser): todo.ts `stableTaskId(text, 0, salt)`, the id the loop's own backfill
+ * gives the first line with this text (same workspace salt — todo.ts
+ * `stableIdSalt`). Line-aware adoption uses `stableIdsForLines`.
  */
-export function stableTaskIdForText(text: string): string {
-  return stableTaskId(text.trim(), 0);
+export function stableTaskIdForText(text: string, salt = ''): string {
+  return stableTaskId(text.trim(), 0, salt);
 }
 
 /** Keep the last `max` bytes of `s` (UTF-8 safe). */
@@ -269,6 +282,7 @@ export class TaskRegistry {
   private readonly _maxTerminal: number;
   private readonly _idemMax: number;
   private readonly _idemTtl: number;
+  private readonly _salt: string;
 
   constructor(opts: TaskRegistryOptions = {}) {
     const persist = opts.persist !== false;
@@ -287,6 +301,7 @@ export class TaskRegistry {
     this._maxTerminal = opts.limits?.maxTerminal ?? MAX_TERMINAL;
     this._idemMax = opts.limits?.idempotencyMax ?? IDEMPOTENCY_MAX;
     this._idemTtl = opts.limits?.idempotencyTtlMs ?? IDEMPOTENCY_TTL_MS;
+    this._salt = opts.idSalt ?? '';
     this._load();
   }
 
@@ -515,6 +530,28 @@ export class TaskRegistry {
     return true;
   }
 
+  /**
+   * A14: a `queued` task whose TODO.md line is gone (the user deleted it, a
+   * provider rewrote the file without it) can never be picked — close it as
+   * `cancelled{cancelled_by_client}` (the line's owner removed it) so it does not
+   * count against the non-terminal cap forever. The engine calls this only after
+   * the line stayed missing for a grace period. Only `queued` is closed (a
+   * running / retrying task is owned by the loop). Returns the task or null.
+   */
+  closeMissing(id: string): Task | null {
+    const r = this._recs.get(id);
+    if (!r || r.task.state !== 'queued') { return null; }
+    const steps = this._apply(r, 'cancelled', { reason: 'cancelled_by_client', cause: 'outcome' });
+    return steps ? cloneTask(r.task) : null;
+  }
+
+  /** Ids of every `queued` task (A14 reconciliation input). */
+  queuedIds(): string[] {
+    const out: string[] = [];
+    for (const r of this._recs.values()) { if (r.task.state === 'queued') { out.push(r.task.id); } }
+    return out;
+  }
+
   /** Engine finalizer (§3.5 step 3): move a cancel-requested task to `cancelled`. */
   finalizeCancel(id: string, reason?: TaskReason): Task {
     const r = this._recs.get(id);
@@ -578,7 +615,10 @@ export class TaskRegistry {
           context_pct: num(data['context_pct']) ?? r.task.usage?.context_pct ?? 0,
         };
         r.task.updated_at = this._iso();
-        break;
+        // Usage streams with every provider event: mark dirty only — persisted
+        // with the next state change or flush, never one tasks.json write each.
+        this._dirty = true;
+        return { task: cloneTask(r.task), steps };
       }
       case 'message': {
         const role = data['role'];
@@ -588,9 +628,10 @@ export class TaskRegistry {
         if (data['final'] === true) {
           this._msgBuf.delete(id);
           if (buf) {
-            r.internal.lastMessage = buf;
-            // A final message tailed after the terminal frame still lands.
-            if (isTerminal(r.task.state)) { r.task.final_message = buf; }
+            // A final message tailed after the terminal frame still lands (and
+            // a terminal task never keeps a second copy in lastMessage).
+            if (isTerminal(r.task.state)) { r.task.final_message = buf; r.internal.lastMessage = null; this._trimOldMessages(); }
+            else { r.internal.lastMessage = buf; }
             r.task.updated_at = this._iso();
           }
         } else {
@@ -646,7 +687,7 @@ export class TaskRegistry {
     const claimed = new Set<string>(parsed.map((x) => x?.id).filter((x): x is string => !!x));
     // The id the loop's dispatch backfill would write for each line (todo.ts —
     // same function family as the loop's stableIdForLine).
-    const lineIds = stableIdsForLines(parsed.filter((x) => !!x));
+    const lineIds = stableIdsForLines(parsed.filter((x) => !!x), { salt: this._salt });
     let li = -1;
     for (const t of parsed) {
       if (!t) { continue; }
@@ -709,7 +750,14 @@ export class TaskRegistry {
       v: 1,
       savedAt: this._iso(),
       nextOrd: this._nextOrd,
-      tasks: recs.map((r) => ({ task: r.task, internal: r.internal, ord: r.ord, endOrd: r.endOrd })),
+      // B2: persisted messages are capped at 8 KB (the in-memory copy keeps ≤32 KB).
+      tasks: recs.map((r) => ({
+        task: r.task.final_message && Buffer.byteLength(r.task.final_message, 'utf8') > PERSISTED_MESSAGE_MAX_BYTES
+          ? { ...r.task, final_message: tailBytes(r.task.final_message, PERSISTED_MESSAGE_MAX_BYTES) } : r.task,
+        internal: r.internal.lastMessage && Buffer.byteLength(r.internal.lastMessage, 'utf8') > PERSISTED_MESSAGE_MAX_BYTES
+          ? { ...r.internal, lastMessage: tailBytes(r.internal.lastMessage, PERSISTED_MESSAGE_MAX_BYTES) } : r.internal,
+        ord: r.ord, endOrd: r.endOrd,
+      })),
       idempotency: [...this._idem.entries()].map(([k, v]) => [k, v.id, v.at]),
     };
     try {
@@ -787,6 +835,7 @@ export class TaskRegistry {
     if (isTerminal(r.task.state) && !wasTerminal) {
       r.endOrd = this._nextEndOrd++;
       if (r.internal.lastMessage && !r.task.final_message) { r.task.final_message = r.internal.lastMessage; }
+      r.internal.lastMessage = null; // B2: one copy (final_message), not two
       r.internal.cancelRequested = null;
       if (this._currentTaskId === r.task.id) { this._currentTaskId = null; }
       this._msgBuf.delete(r.task.id);
@@ -798,7 +847,7 @@ export class TaskRegistry {
     }
     if (r.task.state === 'queued' && this._currentTaskId === r.task.id) { this._currentTaskId = null; }
     this._emit(r, res.steps);
-    if (isTerminal(r.task.state)) { this._evictTerminal(); }
+    if (isTerminal(r.task.state)) { this._evictTerminal(); this._trimOldMessages(); }
     this._schedule();
     return res.steps;
   }
@@ -864,6 +913,23 @@ export class TaskRegistry {
     }
   }
 
+  /**
+   * B2 memory bound: only the FULL_MESSAGE_RECENT most recently finished tasks
+   * keep their full ≤32 KB final_message in memory; older ones keep the 8 KB tail
+   * (what tasks.json holds anyway).
+   */
+  private _trimOldMessages(): void {
+    const term = [...this._recs.values()].filter((r) => isTerminal(r.task.state) && r.task.final_message);
+    if (term.length <= FULL_MESSAGE_RECENT) { return; }
+    term.sort((a, b) => b.endOrd - a.endOrd);
+    for (const r of term.slice(FULL_MESSAGE_RECENT)) {
+      const fm = r.task.final_message!;
+      if (fm.length > PERSISTED_MESSAGE_MAX_BYTES / 4 && Buffer.byteLength(fm, 'utf8') > PERSISTED_MESSAGE_MAX_BYTES) {
+        r.task.final_message = tailBytes(fm, PERSISTED_MESSAGE_MAX_BYTES);
+      }
+    }
+  }
+
   private _rememberKey(key: string, id: string, now: number): void {
     this._idem.delete(key);
     this._idem.set(key, { id, at: now });
@@ -901,7 +967,7 @@ export class TaskRegistry {
     const id = str(tObj?.['id']) ?? str(payload['task_id']) ?? str(payload['taskId']);
     if (id && this._recs.has(id)) { return { rec: this._recs.get(id)!, adopted: false }; }
     if (!id && text) {
-      const byText = this._findRecByText(text) ?? this._recs.get(stableTaskIdForText(text));
+      const byText = this._findRecByText(text) ?? this._recs.get(stableTaskIdForText(text, this._salt));
       if (byText) { return { rec: byText, adopted: false }; }
     }
     if (!id && !text) {
@@ -909,7 +975,7 @@ export class TaskRegistry {
       return { rec: cur ?? null, adopted: false };
     }
     if (!adopt || !text) { return { rec: null, adopted: false }; }
-    const newId = id ?? stableTaskIdForText(text);
+    const newId = id ?? stableTaskIdForText(text, this._salt);
     const srcRaw = payload['source'];
     const source: TaskSource = typeof srcRaw === 'string' && (SOURCES as readonly string[]).includes(srcRaw) ? srcRaw as TaskSource : 'todo';
     const rec = this._create({ id: newId, text: text.trim(), source, priority: 'normal', state: 'queued', cause: 'submitted' });
@@ -1101,7 +1167,9 @@ export class TaskRegistry {
       const ord = typeof e.ord === 'number' ? e.ord : ++maxOrd;
       const endOrd = typeof e.endOrd === 'number' ? e.endOrd : 0;
       maxOrd = Math.max(maxOrd, ord); maxEnd = Math.max(maxEnd, endOrd);
-      this._recs.set(t.id, { task: t, internal: { ...emptyInternal(), ...(e.internal ?? {}) }, ord, endOrd });
+      const internal = { ...emptyInternal(), ...(e.internal ?? {}) };
+      if (isTerminal(t.state)) { internal.lastMessage = null; } // B2: final_message is the one copy
+      this._recs.set(t.id, { task: t, internal, ord, endOrd });
     }
     this._nextOrd = Math.max(maxOrd + 1, typeof parsed.nextOrd === 'number' ? parsed.nextOrd : 1);
     this._nextEndOrd = maxEnd + 1;
@@ -1114,5 +1182,6 @@ export class TaskRegistry {
       while (this._idem.size > this._idemMax) { this._idem.delete(this._idem.keys().next().value as string); }
     }
     this._evictTerminal();
+    this._trimOldMessages();
   }
 }

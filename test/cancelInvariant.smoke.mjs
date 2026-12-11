@@ -205,7 +205,7 @@ await ok('lint: each await in the @cancel-invariant regions is followed by isCan
     'await this._cb!.sendToAi(prompt, task.text, includeProfile, messageFile);',
     'await this._waitForTaskCompletion(todoPath, task, claudeCursor);',
     'await sleep(3_000);',
-    'await this._backoffSleep(backoffMs);',
+    'await this._backoffSleep(backoffMs, gone);',
     'await todoWriter.markDone(todoPath, task).catch(() => {});',
     'await this._sleepAbortable(500);',
     'await this._sleepAbortable(2_000);',

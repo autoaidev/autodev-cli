@@ -7,7 +7,11 @@
 //     sent as hook_event; each line is forwarded once.
 //   • bus: the same line arrives without the 10 s wait, same data shape; a line
 //     recorded in-process (HookBus.record) is forwarded exactly once (record path,
-//     the tail skips our own `_hb`) with the additive bus keys; lock heartbeated.
+//     the tail skips our own `_hb`) with the additive bus keys; lock heartbeated;
+//     B12: the forwarding work is queued and done on the next tick, never inside
+//     the provider's record() call.
+//   • both: an `AgentThought` (reasoning, AUTODEV_ACP_THOUGHTS=1) line is NEVER
+//     forwarded to the office (B8).
 // Run: node test/hookForwarderBus.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import crypto from 'node:crypto';
@@ -77,8 +81,9 @@ async function runMode(mode) {
     await waitFor(() => !!L.runner.harness, 5000, 'engine');
     const hooksFile = path.join(L.root, '.autodev', 'hooks-events.jsonl');
     const line = { hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: '/tmp/x' }, session_id: 's-1', timestamp: new Date().toISOString() };
+    const thought = { hook_event_name: 'AgentThought', message: 'private reasoning', title: 'Grok', tool_name: 'Grok', timestamp: new Date().toISOString() };
     const t0 = Date.now();
-    fs.appendFileSync(hooksFile, JSON.stringify(line) + '\n');
+    fs.appendFileSync(hooksFile, JSON.stringify(thought) + '\n' + JSON.stringify(line) + '\n');
     await waitFor(() => office.hookEvents().some((f) => f.data?.tool_name === 'Read'), 15000, `${mode ?? 'default'}: hook_event`);
     const latency = Date.now() - t0;
     const got = office.hookEvents().find((f) => f.data.tool_name === 'Read');
@@ -87,7 +92,12 @@ async function runMode(mode) {
     assert.strictEqual(lock.pid, process.pid, 'hook-forwarder.lock heartbeated by the loop');
     let recorded = null;
     if (mode === 'bus') {
+      const sentBefore = office.frames.length;
+      HookBus.get(L.root).record({ hook_event_name: 'AgentThought', provider: 'dummy', message: 'more reasoning' });
       HookBus.get(L.root).record({ hook_event_name: 'PostToolUse', event_type: 'tool_end', provider: 'dummy', tool_name: 'Grep', tool_use_id: 'g-1', tool_response: 'ok' });
+      // B12: queued for the next tick — nothing was forwarded inside record().
+      assert.strictEqual(L.runner._busFwdQueue.length, 1, 'one line queued (the thought is dropped)');
+      assert.strictEqual(office.frames.length, sentBefore);
       await waitFor(() => office.hookEvents().some((f) => f.data?.tool_name === 'Grep'), 5000, 'recorded line forwarded');
       await sleep(2500); // > one tail poll: the tail must not forward it a second time
       const grep = office.hookEvents().filter((f) => f.data.tool_name === 'Grep');
@@ -95,8 +105,12 @@ async function runMode(mode) {
       recorded = grep[0].data;
       for (const k of ['seq', '_hb', '_task_id', '_turn_id']) { assert.ok(k in recorded, `additive bus key ${k} kept`); }
     }
-    const lines = fs.readFileSync(hooksFile, 'utf8').split('\n').filter((l) => l.trim()).length;
-    assert.strictEqual(office.hookEvents().length, lines, 'one hook_event per hooks-events.jsonl line, nothing else');
+    await sleep(200);
+    const all = fs.readFileSync(hooksFile, 'utf8').split('\n').filter((l) => l.trim());
+    const lines = all.filter((l) => JSON.parse(l).hook_event_name !== 'AgentThought').length;
+    assert.ok(all.length > lines, 'thought lines are in the local file');
+    assert.ok(!office.hookEvents().some((f) => f.data.hook_event_name === 'AgentThought'), 'B8: AgentThought never forwarded');
+    assert.strictEqual(office.hookEvents().length, lines, 'one hook_event per (non-thought) hooks-events.jsonl line, nothing else');
     assert.ok(office.hookEvents().every((f) => typeof f.data.hook_event_name === 'string'), 'no lifecycle frame sent as hook_event');
     return { latency };
   } finally {

@@ -231,6 +231,19 @@ function writeFileAtomic(file: string, body: string): void {
   }
 }
 
+/**
+ * Does `file` need (re)writing with `body`? Missing / not ours / an OLDER
+ * revision → yes; the SAME revision with different content (hand-edited,
+ * truncated, or a dev build that did not bump the revision) → yes, repair it;
+ * a NEWER revision (another CLI copy's) → never (no downgrade).
+ */
+function hookScriptNeedsWrite(file: string, body: string): boolean {
+  const rev = hookScriptRevisionOnDisk(file);
+  if (rev === null || rev < HOOK_SCRIPTS_VERSION) { return true; }
+  if (rev > HOOK_SCRIPTS_VERSION) { return false; }
+  try { return fs.readFileSync(file, 'utf8') !== body; } catch { return true; }
+}
+
 /** Write the two hook script files to .autodev/scripts/ — UPGRADE-only: a file
  *  is (atomically) written when it is missing, not ours, or carries an older
  *  revision; the same or a newer revision is left untouched (never downgrade).
@@ -242,8 +255,7 @@ function ensureHookScripts(workspaceRoot: string): boolean {
   let wrote = false;
   for (const [name, body] of [['hook-append.mjs', HOOK_APPEND_SCRIPT], ['hook-event.mjs', HOOK_EVENT_SCRIPT]] as const) {
     const file = path.join(dir, name);
-    const rev = hookScriptRevisionOnDisk(file);
-    if (rev !== null && rev >= HOOK_SCRIPTS_VERSION) { continue; }
+    if (!hookScriptNeedsWrite(file, body)) { continue; }
     writeFileAtomic(file, body);
     wrote = true;
   }
@@ -261,11 +273,8 @@ function ensureHookScripts(workspaceRoot: string): boolean {
 export function refreshHookScriptsIfStale(workspaceRoot: string): boolean {
   try {
     const dir = hookScriptsDir(workspaceRoot);
-    const current = (f: string): boolean => {
-      const rev = hookScriptRevisionOnDisk(path.join(dir, f));
-      return rev !== null && rev >= HOOK_SCRIPTS_VERSION;
-    };
-    if (current('hook-append.mjs') && current('hook-event.mjs')) { return false; }
+    if (!hookScriptNeedsWrite(path.join(dir, 'hook-append.mjs'), HOOK_APPEND_SCRIPT)
+      && !hookScriptNeedsWrite(path.join(dir, 'hook-event.mjs'), HOOK_EVENT_SCRIPT)) { return false; }
     return ensureHookScripts(workspaceRoot);
   } catch { return false; }
 }

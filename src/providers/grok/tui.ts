@@ -330,7 +330,10 @@ function killSession(name: string): void {
 
 /** Escape-stripped visible grid + scrollback of a pane (for detection). */
 function capturePane(name: string, scrollback = 200): string {
-  const out = tmux(['capture-pane', '-p', '-t', name, '-S', `-${scrollback}`]);
+  // scrollback 0 → the VISIBLE pane only (no -S: tmux's default).
+  const out = tmux(scrollback > 0
+    ? ['capture-pane', '-p', '-t', name, '-S', `-${scrollback}`]
+    : ['capture-pane', '-p', '-t', name]);
   return out === null ? '' : stripAnsi(out);
 }
 
@@ -411,6 +414,54 @@ const DONE_MARKER = /worked for\s+[\d.]+\s*s\b/i;
 // So the presence of Ctrl+c / "waiting for response" / "[stop]" / a braille spinner
 // = working. This is the primary running signal (backed by output-quiescence).
 const RUNNING_INDICATOR = /ctrl\+c\s*[: ]|waiting for response|\[stop\]|esc to (?:interrupt|cancel)|⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏/i;
+
+/** Upper bound (ms) of the tmux Escape-cancel path: one poll tick + 2 × (Escape +
+ *  4 s settle) + kill. cancelGrokTurn reserves at least this much. */
+const GROK_TMUX_CANCEL_MS = 12_000;
+/** A pane that has not repainted for this long is not running (a live grok turn
+ *  animates its spinner / streams text; a STALE footer does not). */
+export const GROK_CANCEL_QUIET_MS = 2_500;
+
+/**
+ * Has a grok-tui turn STOPPED after our Escape? Pure, so it is unit-testable.
+ * grok 4.7 can leave a stale "Ctrl+c" footer painted after a turn ends, and the
+ * scrollback holds older running frames — so the running indicator alone (let
+ * alone over 200 lines of scrollback) is NOT proof grok still runs. Settled when
+ * ANY of these says it stopped:
+ *   - the tmux session is gone;
+ *   - grok's events.jsonl recorded a `turn_ended` (any outcome) since the Escape;
+ *   - the VISIBLE pane shows no running indicator;
+ *   - the pane has not repainted for GROK_CANCEL_QUIET_MS.
+ * Only when every signal says "running" does the cancel kill the session.
+ */
+export function grokCancelSettled(s: {
+  sessionAlive: boolean; turnEndedSinceEscape: boolean; visiblePane: string; paneQuietMs: number;
+}): boolean {
+  if (!s.sessionAlive || s.turnEndedSinceEscape) { return true; }
+  if (!RUNNING_INDICATOR.test(s.visiblePane)) { return true; }
+  return s.paneQuietMs >= GROK_CANCEL_QUIET_MS;
+}
+
+/**
+ * Did grok's events.jsonl record a `turn_ended` (any outcome: completed,
+ * cancelled, error) in the bytes after `offset`? Returns the new offset (past the
+ * last complete line). Missing file → no. Never throws.
+ */
+export function readGrokTurnEndSince(eventsPath: string, offset: number): { ended: boolean; offset: number } {
+  try {
+    const size = fs.statSync(eventsPath).size;
+    if (size <= offset) { return { ended: false, offset: Math.min(offset, size) }; }
+    const len = Math.min(size - offset, 4 * 1024 * 1024);
+    const buf = Buffer.alloc(len);
+    const fd = fs.openSync(eventsPath, 'r');
+    try { fs.readSync(fd, buf, 0, len, offset); } finally { fs.closeSync(fd); }
+    const raw = buf.toString('utf8');
+    const lastNl = raw.lastIndexOf('\n');
+    if (lastNl < 0) { return { ended: false, offset }; }
+    const complete = raw.slice(0, lastNl);
+    return { ended: scanGrokTurnEnd(complete.split('\n')) !== null, offset: offset + Buffer.byteLength(complete, 'utf8') + 1 };
+  } catch { return { ended: false, offset }; }
+}
 
 // ---------------------------------------------------------------------------
 // grok-tui: persistent interactive session driven through tmux.
@@ -1177,12 +1228,27 @@ function runGrokTmuxTurn(
       if (_cancelRequested.has(root) && hasSession(sess.name)) {
         log('Grok TUI: cancel requested — interrupting the turn (Escape)');
         let settled = false;
+        let escOffset = (() => { try { return fs.statSync(eventsPath).size; } catch { return 0; } })();
+        let turnEnded = false;
+        const paneSize = (): number => { try { return fs.statSync(sess.rawLog).size; } catch { return -1; } };
+        let lastPaneSize = paneSize();
+        let lastPaintAt = Date.now();
         for (let attempt = 0; attempt < 2 && !settled; attempt++) {
           tmux(['send-keys', '-t', sess.name, 'Escape']);
           for (let i = 0; i < 8; i++) {
             await sleep(500);
-            if (!hasSession(sess.name)) { settled = true; break; } // grok is gone: nothing runs
-            if (!RUNNING_INDICATOR.test(capturePane(sess.name))) { settled = true; break; }
+            const te = readGrokTurnEndSince(eventsPath, escOffset);
+            escOffset = te.offset;
+            turnEnded = turnEnded || te.ended;
+            const sz = paneSize();
+            if (sz !== lastPaneSize) { lastPaneSize = sz; lastPaintAt = Date.now(); }
+            const alive = hasSession(sess.name);
+            if (grokCancelSettled({
+              sessionAlive: alive,
+              turnEndedSinceEscape: turnEnded,
+              visiblePane: alive ? capturePane(sess.name, 0) : '',
+              paneQuietMs: Date.now() - lastPaintAt,
+            })) { settled = true; break; }
           }
         }
         toolOffset = scanGrokToolEvents(root, chatPath, toolOffset, pendingTools);
@@ -2277,7 +2343,9 @@ export async function cancelGrokTurn(root: string, log: (msg: string) => void, o
     // Bounded by graceMs + CANCEL_ESCALATION_MS (< the loop's cancel timeout), and
     // the headless child is captured NOW so a late kill can never hit the next
     // turn's process (A13).
-    const budget = cancelBudget(graceMs);
+    // tmux needs up to ~10 s (one poll tick + 2× Escape/settle + kill) even with
+    // a tiny grace; everything stays under CANCEL_MAX_TOTAL_MS (round-2 #6).
+    const budget = cancelBudget(graceMs, Date.now(), { minTotalMs: _tmuxSessions.has(root) ? GROK_TMUX_CANCEL_MS : 0 });
     const child = _activeChildren.get(root);
     _cancelRequested.add(root);
     log('Grok: cancel requested for the in-flight turn');
@@ -2292,7 +2360,7 @@ export async function cancelGrokTurn(root: string, log: (msg: string) => void, o
     // Wait for the turn path to observe the cancel and finish (exit file written,
     // busy cleared). tmux: ≤ ~10 s (one poll tick + 2× Escape/settle, then the
     // session is killed), well inside the default budget.
-    const ended = await waitUntil(() => !_busyRoots.has(root), budget.left(_tmuxSessions.has(root) ? 11_000 : 1000));
+    const ended = await waitUntil(() => !_busyRoots.has(root), budget.left(1000));
     return ok && ended;
   } catch (err) {
     try { log(`Grok: cancel failed: ${(err as Error)?.message ?? err}`); } catch { /* ignore */ }

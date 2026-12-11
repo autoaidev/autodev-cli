@@ -111,7 +111,10 @@ try {
 
   await ok('B7: pid ≤ 1 is never a live owner; identity-less harness.json does not lock a linux root', async () => {
     assert.equal(rl.isLiveHarness({ pid: 1, pidStart: null }), false, 'pid 1 (init, EPERM-alive) is not an owner');
-    assert.equal(rl.isLiveHarness({ pid: 1, pidStart: rl.processIdentity(1) }), false, 'pid 1 even with its identity');
+    if (process.platform === 'linux' && rl.processIdentity(1)) {
+      assert.equal(rl.isLiveHarness({ pid: 1, pidStart: rl.processIdentity(1) }), true, 'pid 1 WITH a matching identity is live (Docker PID-1 harness)');
+      assert.equal(rl.isLiveHarness({ pid: 1, pidStart: '999999999999' }), false, 'pid 1 with another identity → not');
+    }
     assert.equal(rl.isLiveHarness({ pid: 0 }), false);
     const root = mkRoot('pid1');
     fs.mkdirSync(path.join(root, '.autodev'), { recursive: true });

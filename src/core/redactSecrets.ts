@@ -111,3 +111,130 @@ export function redactDeep<T>(value: T): T {
   }
   return value;
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Display masking for LOCAL CLI output (`autodev config`, `config get/set`,
+// `login`, `mcp-operate` banners, …).
+//
+// `redactSecrets` above only knows secret SHAPES (agt_/pat_/sk-…). Settings and
+// URLs carry secrets whose shape is arbitrary — the office token in
+// `wsUrl?token=…`, `vncPassword`, a Discord bot token — so display code masks by
+// KEY NAME and by URL STRUCTURE (query params, userinfo) as well. Everything a
+// command prints about configuration goes through `maskSettingValue` /
+// `maskSettings` / `redactUrl`, so a new secret-bearing setting is masked by
+// default as long as its name says what it is (…Token/…Key/…Secret/…Password).
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Placeholder printed in place of a masked secret value. */
+export const SECRET_MASK = '***';
+
+// A settings/env/header KEY whose value is a credential. Matched case-insensitively
+// anywhere in the name (serverApiKey, discordToken, copilotGithubToken,
+// vncPassword, GITHUB_PERSONAL_ACCESS_TOKEN, Authorization, …), plus any name
+// ending in "key" (serverApiKey, accessKey, licenseKey).
+const SECRET_KEY_RE = /token|secret|passw(?:or)?d|api[_-]?key|private[_-]?key|access[_-]?key|credential|authorization|cookie|signature|key$/i;
+
+// URL query-param names that carry a credential even though they are too short
+// or generic for SECRET_KEY_RE (`?key=`, `?sig=`, `?code=`, `?pat=`).
+const SECRET_PARAM_RE = /^(?:key|pass|pwd|pw|auth|code|sig|jwt|pat|session|sid|apikey|x-amz-signature|x-amz-credential|x-amz-security-token)$/i;
+
+/** True when a setting/env/header/param name denotes a credential value. */
+export function isSecretKey(key: string): boolean {
+  return !!key && SECRET_KEY_RE.test(key);
+}
+
+function isSecretParam(name: string): boolean {
+  let n = name;
+  try { n = decodeURIComponent(name); } catch { /* keep raw */ }
+  return isSecretKey(n) || SECRET_PARAM_RE.test(n);
+}
+
+// `scheme://user:password@host` — keep the user, mask the password.
+const URL_USERINFO_PASS_RE = /(\b[a-z][a-z0-9+.-]*:\/\/[^\s:/?#@]*:)[^\s/?#@]+@/gi;
+// `scheme://<long-token>@host` (git-over-https token-as-username) — mask it.
+const URL_USERINFO_TOKEN_RE = /(\b[a-z][a-z0-9+.-]*:\/\/)[^\s:/?#@]{16,}@/gi;
+// `?name=value` / `&name=value` / `#name=value` (also inside free text).
+const URL_PARAM_RE = /([?&;#])([^=&#\s?]+)=([^&#\s]*)/g;
+
+/**
+ * Mask credentials embedded in URLs inside `text`, keeping the URL readable:
+ * scheme, host, path and non-secret params (e.g. `endpoint=<slug>`) survive;
+ * secret query params (`token`, `api_key`, `signature`, …) and userinfo
+ * passwords become `***`. Works on a bare URL or free text containing URLs.
+ * `wss://host/ws?token=abc&endpoint=me` → `wss://host/ws?token=***&endpoint=me`.
+ */
+export function redactUrl(text: string): string {
+  if (!text || typeof text !== 'string') { return text; }
+  let out = text.replace(URL_USERINFO_PASS_RE, `$1${SECRET_MASK}@`);
+  out = out.replace(URL_USERINFO_TOKEN_RE, `$1${SECRET_MASK}@`);
+  out = out.replace(URL_PARAM_RE, (m, sep: string, name: string, val: string) =>
+    (val && isSecretParam(name)) ? `${sep}${name}=${SECRET_MASK}` : m);
+  return out;
+}
+
+/** Mask a CLI argv-style list: `--token X`, `--api-key=X`, `-k X` style flag values. */
+function maskArgs(args: unknown[]): unknown[] {
+  const out: unknown[] = [];
+  let maskNext = false;
+  for (const a of args) {
+    if (typeof a !== 'string') { out.push(a); maskNext = false; continue; }
+    if (maskNext) { out.push(a ? SECRET_MASK : a); maskNext = false; continue; }
+    const m = /^(--?[A-Za-z0-9_-]+)=([\s\S]*)$/.exec(a);
+    if (m && isSecretKey(m[1].replace(/^-+/, ''))) { out.push(`${m[1]}=${SECRET_MASK}`); continue; }
+    if (/^--?[A-Za-z0-9_-]+$/.test(a) && isSecretKey(a.replace(/^-+/, ''))) { maskNext = true; }
+    out.push(redactSecrets(redactUrl(a)));
+  }
+  return out;
+}
+
+function maskDeep(key: string, value: unknown, inheritSecret: boolean): unknown {
+  const secret = inheritSecret || isSecretKey(key);
+  if (typeof value === 'string') {
+    if (secret) { return value ? SECRET_MASK : value; }
+    return redactSecrets(redactUrl(value));
+  }
+  if (Array.isArray(value)) {
+    if (!secret && key === 'args') { return maskArgs(value); }
+    return value.map((v) => maskDeep(key, v, secret));
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = maskDeep(k, v, secret);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Masked copy of ONE setting value for display. Secret-named keys print `***`
+ * (or '' when unset); other strings keep their text with URL credentials and
+ * known secret shapes redacted; arrays/objects are walked recursively (so a
+ * `mcpServers.<x>.env.API_TOKEN` or an `Authorization` header is masked too).
+ * Numbers/booleans pass through. Returns the masked VALUE (not a string).
+ */
+export function maskSettingValueRaw(key: string, value: unknown): unknown {
+  return maskDeep(key, value, false);
+}
+
+/** `maskSettingValueRaw` rendered for terminal output (objects/arrays as JSON). */
+export function maskSettingValue(key: string, value: unknown): string {
+  return formatSettingValue(maskDeep(key, value, false));
+}
+
+/** Render a (possibly masked) setting value as a single display string. */
+export function formatSettingValue(value: unknown): string {
+  if (typeof value === 'string') { return value; }
+  if (value !== null && typeof value === 'object') { return JSON.stringify(value); }
+  return String(value);
+}
+
+/** Masked deep copy of a whole settings / user-config object for display. */
+export function maskSettings<T extends object>(settings: T): T {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(settings as Record<string, unknown>)) {
+    out[k] = maskDeep(k, v, false);
+  }
+  return out as T;
+}

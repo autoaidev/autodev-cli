@@ -4,6 +4,9 @@ import { Command } from 'commander';
 import { log } from '../logger';
 import { AutodevSettings, SETTINGS_DEFAULTS, loadSettingsForRoot } from '../core/settingsLoader';
 import { writeFileSecure } from '../core/secureFile';
+import { maskSettingValue, maskSettings, formatSettingValue } from '../core/redactSecrets';
+import { coerceSettingValue } from '../core/settingsCoerce';
+import { loadUserConfig, userConfigPath } from '../core/userConfig';
 
 function configPath(cwd: string): string {
   // Read path: prefer the canonical .autodev/settings.json, fall back to the
@@ -33,20 +36,31 @@ export function configCommand(program: Command): void {
     .description('Read or write workspace configuration (.autodev/settings.json)')
     .argument('[path]', 'Workspace directory (default: cwd)');
 
-  // autodev config [path]  — print all settings
-  cmd.action((workspacePath: string | undefined) => {
-    const cwd      = workspacePath ? path.resolve(workspacePath) : process.cwd();
-    const settings = loadSettingsForRoot(cwd);
-    log.section('⚙  AutoDev Config');
-    log.info(`File: ${configPath(cwd)}`);
-    log.plain('');
-    for (const [k, v] of Object.entries(settings)) {
-      const masked = typeof v === 'string' && (k.toLowerCase().includes('token') || k.toLowerCase().includes('password') || k.toLowerCase().includes('apikey'))
-        ? (v ? '***' : '')
-        : String(v);
-      log.plain(`  ${k.padEnd(28)} ${masked}`);
-    }
-  });
+  // autodev config [path]  — print all settings. Every token/key/secret-bearing
+  // value is masked (wsUrl keeps host + endpoint, its ?token= becomes ***).
+  cmd
+    .option('--user', 'Print the user config (~/.autodev/config.json) instead, secrets masked')
+    .action((workspacePath: string | undefined, opts: { user?: boolean }) => {
+      if (opts.user) {
+        log.section('⚙  AutoDev User Config');
+        log.info(`File: ${userConfigPath()}`);
+        log.plain('');
+        const masked = maskSettings(loadUserConfig() as Record<string, unknown>);
+        for (const [k, v] of Object.entries(masked)) {
+          if (v === undefined) { continue; }
+          log.plain(`  ${k.padEnd(28)} ${formatSettingValue(v)}`);
+        }
+        return;
+      }
+      const cwd      = workspacePath ? path.resolve(workspacePath) : process.cwd();
+      const settings = loadSettingsForRoot(cwd);
+      log.section('⚙  AutoDev Config');
+      log.info(`File: ${configPath(cwd)}`);
+      log.plain('');
+      for (const [k, v] of Object.entries(settings)) {
+        log.plain(`  ${k.padEnd(28)} ${maskSettingValue(k, v)}`);
+      }
+    });
 
   // autodev config set <key> <value> [path]
   cmd
@@ -61,28 +75,35 @@ export function configCommand(program: Command): void {
         process.exit(1);
       }
 
+      // Coerce by the schema default's type: numbers (NaN rejected), booleans
+      // (true/false/1/0/yes/no/on/off), arrays (JSON or comma list), objects (JSON).
       const defaultVal = (SETTINGS_DEFAULTS as unknown as Record<string, unknown>)[key];
-      let parsed: unknown;
-      if (typeof defaultVal === 'number')  { parsed = Number(value); }
-      else if (typeof defaultVal === 'boolean') { parsed = value === 'true' || value === '1'; }
-      else { parsed = value; }
+      const res = coerceSettingValue(value, defaultVal);
+      if (!res.ok) {
+        log.error(`Invalid value for "${key}": ${res.error}`);
+        process.exit(1);
+        return;
+      }
 
-      (settings as unknown as Record<string, unknown>)[key] = parsed;
+      (settings as unknown as Record<string, unknown>)[key] = res.value;
       saveSettings(cwd, settings);
-      log.success(`Set ${key} = ${value}`);
+      // Never echo a secret back (serverApiKey, wsUrl ?token=, passwords, …).
+      log.success(`Set ${key} = ${maskSettingValue(key, res.value)}`);
     });
 
   // autodev config get <key> [path]
   cmd
     .command('get <key> [path]')
-    .description('Get a config value')
-    .action((key: string, workspacePath: string | undefined) => {
+    .description('Get a config value (secrets masked unless --reveal)')
+    .option('--reveal', 'Print secret values (tokens, keys, passwords, wsUrl token) unmasked')
+    .action((key: string, workspacePath: string | undefined, opts: { reveal?: boolean }) => {
       const cwd      = workspacePath ? path.resolve(workspacePath) : process.cwd();
       const settings = loadSettingsForRoot(cwd);
       if (!(key in settings)) {
         log.error(`Unknown key "${key}"`);
         process.exit(1);
       }
-      console.log(String((settings as unknown as Record<string, unknown>)[key]));
+      const v = (settings as unknown as Record<string, unknown>)[key];
+      console.log(opts.reveal ? formatSettingValue(v) : maskSettingValue(key, v));
     });
 }

@@ -6,6 +6,7 @@ import { Command } from 'commander';
 import { log } from '../logger';
 import { DEFAULT_BASE_URL, loadUserConfig, saveUserConfig } from '../core/userConfig';
 import { preflight } from '../core/officeAuth';
+import { redactSecrets, redactUrl } from '../core/redactSecrets';
 
 // ---------------------------------------------------------------------------
 // `autodev login` — authenticate to a pixel-office server ONCE and store a
@@ -160,7 +161,7 @@ export function loginCommand(program: Command): void {
       }
 
       log.section('🔐 AutoAIDev — Login');
-      log.info(`Server: ${base}`);
+      log.info(`Server: ${redactUrl(base)}`);
 
       let token: string;
       try {
@@ -182,7 +183,8 @@ export function loginCommand(program: Command): void {
           token = await mintToken(base, email, password, opts.name);
         }
       } catch (err) {
-        log.error(`✗ ${(err as Error).message}`);
+        // Error text can quote the URL or a server response — mask credentials.
+        log.error(`✗ ${redactSecrets(redactUrl((err as Error).message))}`);
         process.exit(1);
         return;
       }

@@ -22,7 +22,7 @@ import { ConfigManager } from '../configManager';
 import { CLI_VERSION } from '../version';
 import { buildNotificationEvent } from '../core/liveNarration';
 import { extractClaudeUsage, type ClaudeUsagePayload } from '../core/claudeUsage';
-import { redactSecrets, redactDeep } from '../core/redactSecrets';
+import { redactSecrets, redactDeep, redactUrl } from '../core/redactSecrets';
 import { GraphStore, GraphInvariantError, NODE_TYPES, EDGE_TYPES } from '../graphStore';
 import { fmtNode, renderNeighbors, renderMap, renderSearch, renderToc } from '../graphRender';
 import { createOperateStatusController, classifyHook } from '../core/operateStatus';
@@ -176,7 +176,7 @@ export function mcpOperateCommand(program: Command): void {
         return;
       }
       // Everything below goes to stdout as MCP frames — keep it clean; log to stderr.
-      process.stderr.write(`autodev mcp-operate → ${endpoint}\n`);
+      process.stderr.write(`autodev mcp-operate → ${redactUrl(endpoint)}\n`);
 
       const send = (msg: unknown): void => { process.stdout.write(JSON.stringify(msg) + '\n'); };
       const rl = readline.createInterface({ input: process.stdin, terminal: false });

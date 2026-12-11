@@ -75,4 +75,14 @@ export interface IProvider {
 
   /** Tear down any persistent server/session for this root (sdk/tui only). */
   close(root: string, log: Logger): void;
+
+  /**
+   * Cancel the in-flight turn for this root WITHOUT tearing the session down
+   * (harness cancel / interrupt steer, docs/HARNESS-API-PLAN.md §5.1).
+   * Resolves true once the turn has ended (or there was none), false when the
+   * provider could not confirm it. Never throws. Implementations own their own
+   * escalation (e.g. ACP: session/cancel, then SIGKILL + session restart after 30 s).
+   * Optional: providers without it fall back to the launcher's process-tree kill.
+   */
+  cancel?(root: string, log: Logger): Promise<boolean>;
 }

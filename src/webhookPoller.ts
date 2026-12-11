@@ -159,6 +159,14 @@ export class WebhookPoller {
     }
   }
 
+  /** Inject the loop's TaskEnqueuer (LoopControl.enqueue body + TodoTaskVerifier)
+   *  so office-pushed tasks use the same enqueue path as the harness. WS only. */
+  setEnqueuer(enqueuer: import('./core/loopControl').TaskEnqueuer): void {
+    if (this._impl instanceof WebSocketPoller) {
+      this._impl.setEnqueuer(enqueuer);
+    }
+  }
+
   /** Register a callback for instant/steer messages (delivered live, not queued). */
   setOnSteer(cb: (text: string, onDelivered: () => void, id?: string) => void): void {
     if (this._impl instanceof WebSocketPoller) {

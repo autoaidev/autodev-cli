@@ -184,6 +184,16 @@ export function startCommand(program: Command): void {
           provider: resolvedProvider.provider as LoopStartOptions['provider'],
           ...(opts.once ? { once: true } : {}),
           log: log.auto,
+          // The office deleted this character (agent_removed frame). The loop has
+          // already written .autodev/stopped (so no supervisor/app resurrects it)
+          // and stopped reconnecting — now shut down EXACTLY like Ctrl+C / the
+          // parent-death watchdog: SIGINT ourselves (loop.stop + persistent
+          // provider reap + grok-tui reap), hard-exit as a fallback.
+          onRemovedFromOffice: (reason: string) => {
+            log.warn(`\n⏹  This character was removed from the office (${reason}) — shutting the loop down (workspace kept).`);
+            try { process.kill(process.pid, 'SIGINT'); } catch { /* ignore */ }
+            setTimeout(() => process.exit(0), 8000).unref?.();
+          },
         };
         await AutoDev.loop.start(options);
         log.success('\n✅ Task loop finished.');

@@ -9,6 +9,7 @@ import { fetchJsonAuth, preflight } from '../core/officeAuth';
 import { applyLeaderFlag } from '../core/officeLeader';
 import { DEFAULT_BASE_URL, loadUserConfig } from '../core/userConfig';
 import { isUserStopped } from '../core/stopMarker';
+import { parseRosterResponse, planRosterChanges, type RosterAgent } from '../core/officeRoster';
 import { prepareOfficeDir, resolveOfficeLocation, safeSeg } from '../core/officeRoot';
 import { mergeSettingsForRoot } from '../core/settingsLoader';
 import { redactSecrets, redactUrl } from '../core/redactSecrets';
@@ -28,7 +29,9 @@ import { modelKeyForProvider, resolveRunnerProvider, runnerDefaultsFromConfig } 
 //
 // A lightweight watcher re-lists the office every N seconds and auto-starts any
 // NEW character that appears later in the web — so agents created after launch
-// just come online with no extra command. Ctrl-C stops every spawned loop.
+// just come online with no extra command — and stops the loop of any character
+// that was REMOVED from the office (e.g. by the team leader's remove_agent tool).
+// Ctrl-C stops every spawned loop.
 //
 // No new binding/loop logic is invented here; this is pure orchestration over
 // existing pieces.
@@ -59,43 +62,10 @@ export function toAutodevProvider(provider?: string): string {
   return 'claude-cli';
 }
 
-interface RosterAgent {
-  id: string;
-  slug: string;
-  name: string;
-  isConnected: boolean;
-  provider?: string;
-  model?: string;
-  /** Server-flagged team leader (GET /agents rows carry `isLeader`). */
-  isLeader?: boolean;
-}
-
 interface CredentialsData {
   wsUrl?: string;
   slug?: string;
   apiKey?: string;
-}
-
-/** Normalise the /agents roster response (data[] | data.agents[] | agents[] | bare array). */
-function normalizeRoster(json: unknown): RosterAgent[] {
-  const raw = json as { data?: unknown; agents?: unknown };
-  let list: unknown = [];
-  if (Array.isArray(raw?.data)) { list = raw.data; }
-  else if (Array.isArray((raw?.data as { agents?: unknown })?.agents)) { list = (raw.data as { agents: unknown[] }).agents; }
-  else if (Array.isArray(raw?.agents)) { list = raw.agents; }
-  else if (Array.isArray(json)) { list = json; }
-  return (list as Record<string, unknown>[]).map((a) => ({
-    id: String(a.id),
-    slug: String(a.slug ?? a.id),
-    name: String(a.name ?? a.slug ?? a.id),
-    isConnected: Boolean(a.isConnected ?? (a as { online?: unknown }).online),
-    provider: a.provider != null ? String(a.provider) : undefined,
-    model: typeof a.model === 'string' && a.model.trim() ? a.model.trim() : undefined,
-    // undefined when the server doesn't send the flag at all (older pixel-office),
-    // so the ★ can fall back to the leader id the leader step reported.
-    isLeader: typeof a.isLeader === 'boolean' ? a.isLeader
-      : typeof a.is_leader === 'boolean' ? a.is_leader : undefined,
-  }));
 }
 
 /** Prefix every line of a child's output with the character name. */
@@ -209,7 +179,16 @@ export function officeCommand(program: Command): void {
       // slow creds fetch could let the next poll see children.has()===false and
       // spawn a SECOND loop in the same workspace. `starting` is the synchronous
       // reservation that closes that TOCTOU window.
-      const starting = new Set<string>();
+      // id → name, so a removal that lands mid-bind can be logged by name.
+      const starting = new Map<string, string>();
+      // In-flight starts whose character vanished from the roster: startAgent
+      // checks this after its async bind and bails before spawning.
+      const cancelledStarts = new Set<string>();
+      // Children we stopped because their character was removed (quiet exit log,
+      // SIGKILL escalation timer cleared on exit).
+      const removedChildren = new WeakSet<ChildProcess>();
+      const REMOVE_KILL_GRACE_MS = 10_000;
+      let notedEmptyRoster = false;
       const notedOnline = new Set<string>();
       // Characters the user explicitly STOPPED (a `.autodev/stopped` marker in
       // their workspace). We must not respawn these — logged once each to avoid
@@ -233,7 +212,8 @@ export function officeCommand(program: Command): void {
 
       const startAgent = async (a: RosterAgent): Promise<void> => {
         if (children.has(a.id) || starting.has(a.id)) return; // already running / in flight
-        starting.add(a.id);
+        starting.set(a.id, a.name);
+        cancelledStarts.delete(a.id);
         try {
           const dir = path.join(root, safeSeg(a.slug));
           // Sandbox-escape guard: the workspace must stay under root.
@@ -283,6 +263,12 @@ export function officeCommand(program: Command): void {
             return;
           }
 
+          // Removed from the office while we were binding → don't spawn it.
+          if (cancelledStarts.has(a.id) || stopping) {
+            if (!stopping) { log.warn(`  ⏹ ${a.name} was removed from the office — cancelled its start.`); }
+            return;
+          }
+
           // Spawn the EXISTING start loop as its own process (blocking singleton).
           // AUTODEV_EXIT_WITH_PARENT=1 ⇒ the child reaps itself if we die.
           const startArgs = [cliJs, 'start', dir, '-p', provider];
@@ -296,28 +282,59 @@ export function officeCommand(program: Command): void {
           pipePrefixed(child.stdout, a.name, (line) => log.plain(line));
           pipePrefixed(child.stderr, a.name, (line) => log.gray(line));
           child.on('exit', (code, sig) => {
-            children.delete(a.id);
-            if (!stopping) {
+            // Only drop OUR entry (a stale exit must never evict a newer child).
+            if (children.get(a.id)?.child === child) { children.delete(a.id); }
+            if (stopping || removedChildren.has(child)) { return; }
+            if (isUserStopped(dir)) {
+              // e.g. the loop got `agent_removed` and marked itself stopped.
+              log.warn(`  ⏹ ${a.name} loop exited (${sig ?? code}) and its workspace is marked stopped — not restarting.`);
+            } else {
               log.warn(`  ⏹ ${a.name} loop exited (${sig ?? code}). It will be re-started on the next poll if still offline.`);
             }
           });
           child.on('error', (e) => {
-            children.delete(a.id);
+            if (children.get(a.id)?.child === child) { children.delete(a.id); }
             log.error(`  ${a.name}: failed to spawn loop — ${e.message}`);
           });
         } finally {
           // Release the reservation: from here `children` (or its absence on failure)
           // is the source of truth again.
           starting.delete(a.id);
+          cancelledStarts.delete(a.id);
         }
+      };
+
+      // A character disappeared from a TRUSTED roster → stop its loop. SIGINT via
+      // the ChildProcess handle (by PID — never a name/pattern kill) so the loop
+      // shuts down gracefully and reaps its provider; SIGKILL if it is still alive
+      // after the grace period. The workspace folder is left untouched.
+      const stopRemoved = (id: string): void => {
+        const entry = children.get(id);
+        if (entry) {
+          const { child, name } = entry;
+          children.delete(id);
+          removedChildren.add(child);
+          log.warn(`  ⏹ ${name} was removed from the office — stopped its loop`);
+          try { child.kill('SIGINT'); } catch { /* already gone */ }
+          const t = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null) {
+              log.warn(`  ⏹ ${name} did not exit within ${REMOVE_KILL_GRACE_MS / 1000}s — killing it.`);
+              try { child.kill('SIGKILL'); } catch { /* ignore */ }
+            }
+          }, REMOVE_KILL_GRACE_MS);
+          t.unref?.();
+          child.once('exit', () => clearTimeout(t));
+          return;
+        }
+        if (starting.has(id)) { cancelledStarts.add(id); } // startAgent logs + bails
       };
 
       const poll = async (initial = false): Promise<void> => {
         if (stopping) { return; }
-        let roster: RosterAgent[];
+        let roster: RosterAgent[] | null;
         try {
           const json = await fetchJsonAuth<unknown>(`${base}/api/offices/${encodeURIComponent(slug)}/agents`, token);
-          roster = normalizeRoster(json);
+          roster = parseRosterResponse(json);
         } catch (err) {
           const msg = (err as Error).message;
           // A bad/expired token is permanent — fail loudly on the FIRST fetch rather
@@ -329,29 +346,53 @@ export function officeCommand(program: Command): void {
           log.warn(`Roster fetch failed (will retry): ${redactSecrets(redactUrl(msg))}`);
           return;
         }
-        for (const a of roster) {
-          if (children.has(a.id) || starting.has(a.id)) { continue; } // running / in flight
-          if (a.isConnected) {                           // online elsewhere — don't flap its WS
-            if (!notedOnline.has(a.id)) {
-              log.gray(`  • ${star(a)}${a.name} already online elsewhere — skipping.`);
-              notedOnline.add(a.id);
-            }
-            continue;
+        // Never act (start OR stop) on a response we can't trust.
+        if (!roster) {
+          log.warn('Roster response was malformed — skipping this poll (will retry).');
+          return;
+        }
+        if (stopping) { return; }
+
+        const plan = planRosterChanges(roster, [...children.keys(), ...starting.keys()], {
+          isStopped: (a) => isUserStopped(path.join(root, safeSeg(a.slug))),
+        });
+
+        // ── Removals ──
+        if (plan.suspiciousEmpty) {
+          if (!notedEmptyRoster) {
+            log.warn('  ⚠ The office roster came back EMPTY while loops are running — not stopping anything on it (will re-check).');
+            notedEmptyRoster = true;
           }
-          notedOnline.delete(a.id);
-          // Honor a user Stop: while the workspace carries a `.autodev/stopped`
-          // marker (written by the desktop app's Stop), do NOT respawn it —
-          // otherwise the watcher resurrects a deliberately-stopped agent ~15s
-          // later. Cleared only by an explicit start.
-          const dir = path.join(root, safeSeg(a.slug));
-          if (isUserStopped(dir)) {
-            if (!notedStopped.has(a.id)) {
-              log.gray(`  • ${star(a)}${a.name} was stopped by the user — not restarting (start it to resume).`);
-              notedStopped.add(a.id);
-            }
-            continue;
+        } else {
+          notedEmptyRoster = false;
+        }
+        for (const id of plan.stop) { stopRemoved(id); }
+
+        // ── Skips (logged once each) ──
+        const online = new Set(plan.onlineElsewhere.map((a) => a.id));
+        for (const a of plan.onlineElsewhere) {   // online elsewhere — don't flap its WS
+          if (!notedOnline.has(a.id)) {
+            log.gray(`  • ${star(a)}${a.name} already online elsewhere — skipping.`);
+            notedOnline.add(a.id);
           }
-          notedStopped.delete(a.id);
+        }
+        for (const id of [...notedOnline]) { if (!online.has(id)) { notedOnline.delete(id); } }
+        // Honor a user Stop: while the workspace carries a `.autodev/stopped`
+        // marker (written by the desktop app's Stop, or by a loop the office
+        // removed), do NOT respawn it — otherwise the watcher resurrects a
+        // deliberately-stopped agent ~15s later. Cleared only by an explicit start.
+        const stoppedIds = new Set(plan.userStopped.map((a) => a.id));
+        for (const a of plan.userStopped) {
+          if (!notedStopped.has(a.id)) {
+            log.gray(`  • ${star(a)}${a.name} was stopped by the user — not restarting (start it to resume).`);
+            notedStopped.add(a.id);
+          }
+        }
+        for (const id of [...notedStopped]) { if (!stoppedIds.has(id)) { notedStopped.delete(id); } }
+
+        // ── Additions ──
+        for (const a of plan.start) {
+          if (stopping) { return; }
           await startAgent(a);
         }
       };

@@ -5,6 +5,7 @@ import { saveAttachment } from './messageBuilder';
 import { shortId } from './todo';
 import { todoWriter } from './todoWriteManager';
 import { WebSocketPoller } from './webSocketPoller';
+import type { AgentRemovedInfo } from './core/agentRemoved';
 import { isKnownSlashCommand } from './core/commands';
 
 // ---------------------------------------------------------------------------
@@ -209,6 +210,13 @@ export class WebhookPoller {
   setOnExportConfig(cb: (exportEnabled: boolean, exportDailyBackup: boolean, agentId: string) => void): void {
     if (this._impl instanceof WebSocketPoller) {
       this._impl.setOnExportConfig(cb);
+    }
+  }
+
+  /** agent_removed frame for this agent (WebSocket transport only). */
+  setOnAgentRemoved(cb: (info: AgentRemovedInfo) => void, selfAgentId?: string): void {
+    if (this._impl instanceof WebSocketPoller) {
+      this._impl.setOnAgentRemoved(cb, selfAgentId);
     }
   }
 

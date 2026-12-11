@@ -14,6 +14,7 @@ import { handleFbRequest } from './fileBrowser';
 import { handleGitRequest } from './git/gitRequest';
 import { buildWsUpgradeRequest } from './wsHandshake';
 import { applyPersonaToSoul, type AgentPersona } from './connect';
+import { matchAgentRemovedFrame, type AgentRemovedInfo } from './core/agentRemoved';
 
 // ---------------------------------------------------------------------------
 // WebSocketPoller — persistent WS connection for ws:// / wss:// endpoints
@@ -56,6 +57,10 @@ export class WebSocketPoller {
   private _onExportRequest: ((agentId: string) => void) | null = null;
   private _onRestoreRequest: ((agentId: string, downloadUrl: string) => void) | null = null;
   private _onExportConfig: ((exportEnabled: boolean, exportDailyBackup: boolean, agentId: string) => void) | null = null;
+  private _onAgentRemoved: ((info: AgentRemovedInfo) => void) | null = null;
+  /** This agent's office id when known (settings.agentId) — agent_removed frames for another id are ignored. */
+  private _selfAgentId = '';
+  private _removed = false;
   private _pendingFrames: unknown[] = [];
   // Delivery dedup. In-memory set for O(1) lookup + a FIFO order list that is
   // mirrored to .autodev/seen-deliveries.json so a restart / @latest respawn
@@ -121,6 +126,20 @@ export class WebSocketPoller {
 
   /** Called when an export_config frame arrives — sync exportEnabled/exportDailyBackup settings. */
   setOnExportConfig(cb: (exportEnabled: boolean, exportDailyBackup: boolean, agentId: string) => void): void { this._onExportConfig = cb; }
+
+  /**
+   * Called ONCE when the office sends `agent_removed` for this agent (the
+   * character was deleted). The poller has already stopped reconnecting; the
+   * callback should shut the loop down. `selfAgentId` (optional) lets a frame
+   * addressed to a different agent id be ignored.
+   */
+  setOnAgentRemoved(cb: (info: AgentRemovedInfo) => void, selfAgentId?: string): void {
+    this._onAgentRemoved = cb;
+    this._selfAgentId = String(selfAgentId ?? '').trim();
+  }
+
+  /** True once an agent_removed frame for this agent has been received. */
+  get removed(): boolean { return this._removed; }
 
   /** Start the WebSocket connection (call once). */
   start(todoPath: string, log?: (msg: string) => void, workspaceRoot?: string): void {
@@ -504,6 +523,27 @@ export class WebSocketPoller {
     // throw) must never propagate out of the socket 'data' handler and crash the
     // whole agent process. Log and drop the frame instead of going offline.
     try {
+
+    // ── Character removed from the office ────────────────────────────────────
+    // The server deletes this agent right after sending this. Stop reconnecting
+    // for good (a reconnect would only fail auth forever) and let the loop shut
+    // itself down. Frames for a different agentId are ignored.
+    if (msgType === 'agent_removed') {
+      const info = matchAgentRemovedFrame(msg, { agentId: this._selfAgentId });
+      if (!info) {
+        this._log('WS agent_removed frame for a different agent — ignored');
+        return;
+      }
+      if (this._removed) { return; }
+      this._removed = true;
+      this._log(`WS agent_removed — this character was removed from the office (${info.reason}); not reconnecting.`);
+      try { this._onAgentRemoved?.(info); }
+      finally {
+        this.destroy();
+        this._buffer = Buffer.alloc(0); // drop any frames queued behind it
+      }
+      return;
+    }
 
     // ── VNC frames from pixel-office ─────────────────────────────────────────
 

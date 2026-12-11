@@ -123,11 +123,12 @@ the same events again.
 
 - `src/webSocketPoller.ts`, `src/wsHandshake.ts`: a dependency-free WebSocket client.
   Handles deliveries, steers, `mcp_update` / `skill_update` / `settings_update`,
+  `agent_removed` (`src/core/agentRemoved.ts`),
   export/restore, file-browser, git and VNC/RDP frames; dedups deliveries, sends
   `task_ack`, and refreshes `.autodev/ws-presence.lock`.
 - `src/webhook.ts`, `src/webhookPoller.ts`: outbound `task_start` / `task_done` / … events.
 - `src/connect.ts`, `src/commands/connect.ts`: `applyWsUrl` / `applySetupUrl` binding.
-- `src/commands/office.ts`, `src/core/officeRoot.ts`, `src/core/officeAuth.ts`,
+- `src/commands/office.ts`, `src/core/officeRoster.ts` (roster parse + start/stop plan), `src/core/officeRoot.ts`, `src/core/officeAuth.ts`,
   `src/core/userConfig.ts`: `autodev office` / `login`, the office root and the preflight.
 - `src/pendingSteers.ts`, `src/presenceGuard.ts`, `src/core/stopMarker.ts`: durable steers,
   the duplicate-loop guard, the "stay stopped" marker.

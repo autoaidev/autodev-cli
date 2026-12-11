@@ -22,6 +22,14 @@ export interface LoopStartOptions {
   log?: (msg: string) => void;
   /** Run until the TODO drains, then stop and resolve (default: false = poll forever). */
   once?: boolean;
+  /**
+   * The office removed (deleted) this character — an `agent_removed` frame. The
+   * loop has already written `.autodev/stopped` and stopped reconnecting. When
+   * provided, the host owns the shutdown (`autodev start` self-SIGINTs, exactly
+   * like Ctrl+C); when omitted, the loop stops itself and closes persistent
+   * provider sessions.
+   */
+  onRemovedFromOffice?: (reason: string) => void;
 }
 
 class LoopApi {
@@ -47,6 +55,10 @@ class LoopApi {
       log,
       getActiveProvider: () => provider,
       onStatusChange: () => {},
+      onRemovedFromOffice: (reason: string) => {
+        if (options.onRemovedFromOffice) { options.onRemovedFromOffice(reason); }
+        else { this.stop(); }
+      },
     };
 
     if (options.once) {
@@ -57,7 +69,11 @@ class LoopApi {
       await new Promise<void>((resolve) => {
         let done = false;
         const finish = () => { if (done) { return; } done = true; this.stop(); resolve(); };
-        void this._runner.start({ ...callbacks, onAllTasksDone: finish }).catch(finish);
+        void this._runner.start({
+          ...callbacks,
+          onAllTasksDone: finish,
+          onRemovedFromOffice: (reason: string) => { callbacks.onRemovedFromOffice(reason); finish(); },
+        }).catch(finish);
       });
       return;
     }

@@ -56,6 +56,13 @@ What happens:
 5. **Watch.** Every `--interval` seconds (default 15) the roster is fetched again. New
    characters start, and loops that exited are restarted if their character is still
    offline. `--no-watch` or `--interval 0` turns this off.
+6. **Removed characters stop.** When a character disappears from the roster (deleted in
+   the web, or by the team leader's `remove_agent` tool), its loop gets SIGINT, then
+   SIGKILL if it's still alive after 10 seconds, and the log says
+   `⏹ <name> was removed from the office — stopped its loop`. A start still in flight is
+   cancelled. Its folder is kept. Removals only happen on a successful roster response:
+   a failed or malformed fetch is skipped, and a completely empty roster while loops are
+   running is treated as a glitch (warned once, nothing stopped).
 
 Runner per character: `-p` > the character's provider > your `defaultProvider` >
 `claude-cli`. Model: `-m` > the character's model > your default model > the runner's own.
@@ -215,6 +222,12 @@ claude mcp add pixel-office-<agent-slug> -- autodev mcp-operate --key <api_key> 
 - Ctrl+C stops a loop or an office.
 - The desktop app's Stop writes `.autodev/stopped`, so `autodev office` won't restart that
   character. Running `autodev start` there clears it.
+- **Removed from the office.** Just before deleting a character, the server sends its
+  connection `{"type":"agent_removed","agentId":…,"officeSlug":…,"reason":…}`. A loop that
+  gets it logs the reason, writes `.autodev/stopped`, stops reconnecting, and shuts down
+  like Ctrl+C. An MCP-only bridge drops its presence socket for good and keeps running,
+  but every tool call then returns an error saying the character was removed. A frame for
+  a different `agentId` is ignored. The workspace folder is never deleted.
 - `autodev deprovision` removes the `pixel-office` MCP entries from global and workspace
   configs and, on a bound workspace, keeps them off with `disabledBuiltinMcp:
   ["pixel-office"]` while leaving the binding in place (see

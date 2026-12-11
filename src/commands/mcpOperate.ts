@@ -8,6 +8,8 @@ import { spawn } from 'child_process';
 import { URL } from 'url';
 import { Command } from 'commander';
 import { loadSettingsForRoot, mergeSettingsForRoot, whitelistRemoteSettingsUpdate } from '../core/settingsLoader';
+import { matchAgentRemovedFrame, REMOVED_TOOL_ERROR, type AgentRemovedInfo } from '../core/agentRemoved';
+import { markUserStopped } from '../core/stopMarker';
 import { resolveConfiguredModel } from '../core/modelInfo';
 import { OfficeSocket } from '../officeSocket';
 import { foreignLoopOwner, readPresenceLock } from '../presenceGuard';
@@ -517,6 +519,10 @@ export function mcpOperateCommand(program: Command): void {
       // connect, the stdio bridge keeps working and presence falls back to the
       // server's poll heuristic.
       let socket: OfficeSocket | null = null;
+      // Set once the office sent `agent_removed` for this character: presence is
+      // dropped for good and every later tool call returns REMOVED_TOOL_ERROR.
+      // The stdio server stays up (an abrupt exit looks like a crash to the client).
+      let removed = false;
 
       // ── Route office tool calls over the SAME presence socket ────────────────
       // Instead of a second HTTP connection, forward each JSON-RPC request as an
@@ -574,6 +580,29 @@ export function mcpOperateCommand(program: Command): void {
       // to the office over the presence socket. Gated by --vnc/--rdp (or the
       // bound workspace's vncEnabled/rdpEnabled), mirroring --file-browser.
       const logErr = (m: string): void => { process.stderr.write(m + '\n'); };
+
+      // The office deleted this character (agent_removed frame). Drop the presence
+      // socket and never reopen it, settle in-flight socket requests with a clear
+      // error, mark the workspace stopped (so the app / an office supervisor won't
+      // resurrect it), and tell the client. The bridge keeps serving stdio/HTTP so
+      // the client sees a clean error per tool call instead of a dead server.
+      const removedToolResult = (id: unknown): Record<string, unknown> =>
+        ({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: REMOVED_TOOL_ERROR }], isError: true } });
+      const handleAgentRemoved = (info: AgentRemovedInfo): void => {
+        if (removed) { return; }
+        removed = true;
+        logErr(`mcp-operate: ⏹ this character was removed from the office (${info.reason}) — dropping presence (no reconnect); office tool calls now return an error.`);
+        markUserStopped(cwd, `removed from office: ${info.reason}`);
+        try { socket?.destroy(); } catch { /* ignore */ }
+        socket = null;
+        for (const [k, settle] of [...wsPending]) {
+          wsPending.delete(k);
+          try { settle(removedToolResult(k)); } catch { /* ignore */ }
+        }
+        const notice = `⏹ ${REMOVED_TOOL_ERROR}${info.reason ? ` Reason: ${info.reason}` : ''}`;
+        pushEvent(`- ${new Date().toISOString()} ${notice}`);
+        send({ jsonrpc: '2.0', method: 'notifications/message', params: { level: 'warning', logger: 'pixel-office', data: notice } });
+      };
       const vncManager = new VncSessionManager((f) => socket?.sendFrame(f), logErr);
       const rdpManager = new RdpSessionManager((f) => socket?.sendFrame(f), logErr);
       const applyRemoteDesktopSettings = (): void => {
@@ -767,6 +796,14 @@ export function mcpOperateCommand(program: Command): void {
           onMessage: (msg) => {
             const msgType = msg['type'] as string | undefined;
 
+            // The office removed this character — frames for another agentId are ignored.
+            if (msgType === 'agent_removed') {
+              const info = matchAgentRemovedFrame(msg, { agentId: settings.agentId });
+              if (info) { handleAgentRemoved(info); }
+              else { logErr('mcp-operate: agent_removed frame for a different agent — ignored'); }
+              return;
+            }
+
             // Reply to a tool call we sent over the socket (operator_request).
             if (msgType === 'operator_response') {
               const rid = String(msg['id'] ?? '');
@@ -867,7 +904,7 @@ export function mcpOperateCommand(program: Command): void {
       // presence. Guards are re-checked AFTER the async slug resolve (a loop may
       // appear, or we may be superseded, while whoami is in flight).
       const ensurePresenceSocket = async (): Promise<void> => {
-        if (opts.socket === false || superseded || closed) { return; }
+        if (opts.socket === false || superseded || closed || removed) { return; }
         if (socket || openingSocket) { return; }
         if (!wsUrl || loopOwnsPresence()) { return; }
         openingSocket = true;
@@ -875,7 +912,7 @@ export function mcpOperateCommand(program: Command): void {
           const slug = await resolveSlug();
           if (!slug) { process.stderr.write('autodev mcp-operate: could not resolve slug — presence socket disabled.\n'); return; }
           // opts.socket can't change across the await; re-check the mutable guards.
-          if (superseded || closed || socket || loopOwnsPresence()) { return; }
+          if (superseded || closed || removed || socket || loopOwnsPresence()) { return; }
           socket = buildSocket(slug);
           socket.start();
           process.stderr.write(`autodev mcp-operate: no live loop owns slug '${slug}' — opening presence socket (this bridge is presence).\n`);
@@ -1263,7 +1300,7 @@ export function mcpOperateCommand(program: Command): void {
       const presenceReconcileTimer = setInterval(() => {
         if (closed || opts.socket === false) { return; }
         // `superseded` bridges already dropped their socket and must never re-open.
-        if (superseded) { return; }
+        if (superseded || removed) { return; }
         if (loopOwnsPresence()) { yieldPresenceToLoop(); }
         else { void ensurePresenceSocket(); }
       }, 4000);
@@ -1369,7 +1406,7 @@ export function mcpOperateCommand(program: Command): void {
             await new Promise<void>((res) => { wake = res; const timer = setTimeout(() => { if (wake === res) { wake = null; res(); } }, 30_000); timer.unref?.(); });
             if (closed) { break; }
             // A dormant (superseded) bridge must not do office work — the winner does.
-            if (working || superseded || !wsReady()) { continue; }
+            if (working || superseded || removed || !wsReady()) { continue; }
             if (!dirty) {
               // Periodic safety net (covers a missed push): only act on real work.
               const has = parsePendingTasks(await officeTool('get_tasks', { status: 'pending' })).length > 0;
@@ -1460,6 +1497,7 @@ export function mcpOperateCommand(program: Command): void {
         // Notifications (no id) are one-way — nothing to reply. Forward the
         // handshake ones opportunistically but never return a response for them.
         if (req.id === undefined || req.id === null) {
+          if (removed) { return null; } // nothing to forward to — the agent is gone
           if (typeof req.method === 'string' && req.method.startsWith('notifications/')) {
             // Fire-and-forget over the socket when ready, else HTTP.
             if (wsReady()) { socket!.sendFrame({ type: 'operator_request', method: req.method, params: req.params ?? {} }); }
@@ -1471,6 +1509,9 @@ export function mcpOperateCommand(program: Command): void {
         // Local tool: wait_for_events — stream office activity from the socket
         // instead of proxying to the server. Blocks until an event (or timeout).
         const params = req.params as { name?: string; arguments?: { timeout_seconds?: unknown } } | undefined;
+        // Removed from the office → every tool call gets one clear error (as an MCP
+        // tool result with isError, so the model reads it) instead of a proxy 401.
+        if (removed && req.method === 'tools/call') { return removedToolResult(req.id); }
         if (req.method === 'tools/call' && params?.name === 'wait_for_events') {
           inflight++;
           try {

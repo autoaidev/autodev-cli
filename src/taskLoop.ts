@@ -260,6 +260,8 @@ import { CliExitHandler } from './cliExit';
 import { LiveNarrationStreamer, appendHookEventLine, stripAnsi } from './core/liveNarration';
 import { redactDeep } from './core/redactSecrets';
 import { providerRetryBackoffMs, shouldRetryHardFail } from './core/retryBackoff';
+import type { AgentRemovedInfo } from './core/agentRemoved';
+import { markUserStopped } from './core/stopMarker';
 
 class ContextLengthError extends Error {
   constructor(readonly rawMessage: string) {
@@ -308,6 +310,14 @@ export interface LoopCallbacks {
   getActiveProvider: () => ProviderId;
   /** Transiently override the active provider (e.g. fallback on rate limit). */
   setActiveProvider?: (id: ProviderId) => void;
+  /**
+   * Called once when the office removed (deleted) this character — an
+   * `agent_removed` frame arrived. The loop has already logged it, written the
+   * `.autodev/stopped` marker and stopped the WebSocket reconnecting; the host
+   * should now shut down the way a normal stop does. When omitted the runner
+   * calls its own stop().
+   */
+  onRemovedFromOffice?: (reason: string) => void;
   /** Absolute path to the workspace root directory */
   workspaceRoot: string;
   /** File watcher used to monitor TODO.md and output files */
@@ -368,6 +378,8 @@ export class TaskLoopRunner {
   private _discordPoller: DiscordPoller | null = null;
   private _discordGateway: DiscordGateway | null = null;
   private _webhookPoller: WebhookPoller | null = null;
+  /** Set when an agent_removed frame arrived for this character (reset per start()). */
+  private _removedFromOffice = false;
   private _emailPoller: EmailTaskPoller | null = null;
   /** True after we last told the server "all_tasks_done" — cleared on task_start.
    *  Used to re-assert idle state on WS reconnect, otherwise agent_online flips
@@ -630,6 +642,7 @@ export class TaskLoopRunner {
 
     this._cb = callbacks;
     this._iterations = 0;
+    this._removedFromOffice = false;
     this._compactedTaskLines.clear();
     this._taskAttempts.clear();
     this._blockedTasks.clear();
@@ -879,6 +892,7 @@ export class TaskLoopRunner {
       this._webhookPoller.setOnExportRequest((agentId) => void this._handleExportRequest(agentId));
       this._webhookPoller.setOnRestoreRequest((agentId, downloadUrl) => void this._handleRestoreRequest(agentId, downloadUrl));
       this._webhookPoller.setOnExportConfig((exportEnabled, exportDailyBackup, agentId) => this._handleExportConfig(exportEnabled, exportDailyBackup, agentId));
+      this._webhookPoller.setOnAgentRemoved((info) => this._handleAgentRemoved(info), settings.agentId);
     }
     if (this._discordPoller) {
       this._discordPoller.setOnCommand((cmd) => this._handleCommand(cmd));
@@ -1011,6 +1025,31 @@ export class TaskLoopRunner {
     this._setState('idle');
     callbacks.log('Task loop stopped');
   }
+
+  /**
+   * The office deleted this character (`agent_removed` frame). The WS poller has
+   * already stopped reconnecting. Mark the workspace user-stopped so neither the
+   * desktop app nor an `autodev office` supervisor resurrects it, then shut down
+   * through the host's normal stop path (start.ts → SIGINT, same as Ctrl+C) or,
+   * with no host hook, our own stop(). The workspace itself is left untouched.
+   */
+  private _handleAgentRemoved(info: AgentRemovedInfo): void {
+    if (this._removedFromOffice) { return; }
+    this._removedFromOffice = true;
+    const where = info.officeSlug ? ` '${info.officeSlug}'` : '';
+    this._cb?.log(`⏹ This character was removed from the office${where} (${info.reason}) — stopping the loop. The workspace is kept.`);
+    const root = this._workspaceRoot;
+    if (root) { markUserStopped(root, `removed from office: ${info.reason}`); }
+    const hook = this._cb?.onRemovedFromOffice;
+    if (hook) {
+      try { hook(info.reason); return; }
+      catch (e) { this._cb?.log(`onRemovedFromOffice hook failed: ${e instanceof Error ? e.message : String(e)} — stopping directly`); }
+    }
+    this.stop();
+  }
+
+  /** True once the office removed this character (agent_removed) during this run. */
+  get removedFromOffice(): boolean { return this._removedFromOffice; }
 
   stop(): void {
     if (this._state !== 'running' && this._state !== 'paused') { return; }

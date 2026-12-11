@@ -1,6 +1,6 @@
 # AutoDev Harness API: plan
 
-Status: design proposal (2026-12-10). No code has been changed yet.
+Status: approved 2026-12-11 ("make all"); implementation in progress. Open questions decided in §10.
 
 **Goal.** Other programs should be able to drive an AutoDev agent and watch it in real time. Driving means submit, cancel, steer and answer. Watching means a typed, resumable event stream.
 
@@ -491,3 +491,18 @@ Per the release rules, ship as a CLI minor (for example 1.5.0). Then bump the ap
 6. **Q6. Office forwarder.** Can the office forwarder move to the push bus in P1 (lower pixel-office latency), or should it stay on the 10 s poll until the harness ships?
 7. **Q7. Token lifetime.** Should the token rotate on every `serve` start (proposed), or should a stable token be persisted for long-lived integrations (`--token-file`)?
 8. **Q8. `hooks-events.jsonl` rotation.** Rotating it means updating the desktop app's tailer at the same time. Should rotation land in P4 alongside that app release?
+
+### Decisions (2026-12-11)
+
+The user approved the plan with the proposed answers:
+
+| Q | Decision |
+|---|---|
+| Q1 | One harness per agent workspace. No hub in v1. |
+| Q2 | Cancelled tasks are rewritten as `- [x] … (cancelled)`; the parser is unchanged. Failed (blocked) lines move to a `## Failed` section, so the startup reset does not re-claim them (G17). |
+| Q3 | `TODO.md` stays the durable queue. |
+| Q4 | `thinking` events are opt-in (`include=thinking`). |
+| Q5 | The ACP facade is deferred and not built in v1. |
+| Q6 | The office forwarder moves to the push bus in P1 behind a flag that defaults OFF. The 10 s poll stays the default until the bus path is validated. |
+| Q7 | The token rotates on every `serve` start. `--token-file` gives a stable token. |
+| Q8 | `hooks-events.jsonl` rotation lands in P4, together with the app tailer fix. |

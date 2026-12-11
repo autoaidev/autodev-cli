@@ -3,6 +3,8 @@ import * as os from 'os';
 import * as path from 'path';
 import { Command } from 'commander';
 import { log } from '../logger';
+import { loadSettingsForRoot, settingsReadPath, settingsWritePath } from '../core/settingsLoader';
+import { writeFileSecure } from '../core/secureFile';
 
 // ---------------------------------------------------------------------------
 // `autodev deprovision [path]` — remove the pixel-office MCP server (and its
@@ -21,7 +23,52 @@ import { log } from '../logger';
 // It is conservative: it only ever REMOVES entries whose name is `pixel-office`
 // or `pixel-office-<agent>` (and the matching `mcp__pixel-office*` permission
 // allowlist entries). Every other key in every file is preserved verbatim.
+//
+// Making it stick: a workspace that is still bound to an office (serverBaseUrl +
+// serverApiKey, normally from wsUrl) gets the `pixel-office` entry re-created by
+// the very next MCP sync (loop start, `autodev mcp …`, an office mcp_update). So
+// for a bound workspace we also record the existing built-in opt-out —
+// `disabledBuiltinMcp: ["pixel-office"]` in .autodev/settings.json, the same
+// switch `autodev mcp disable pixel-office` sets — which the sync honours. We do
+// NOT unbind (wsUrl stays) so the loop, hooks and presence keep working. The
+// opt-out is cleared by `autodev mcp enable pixel-office` or by re-binding with
+// `autodev connect` / `--connect` / `--setup-url`.
 // ---------------------------------------------------------------------------
+
+/** The built-in opt-out name the sync checks (see ConfigManager.syncProjectMcpServers). */
+const OFFICE_BUILTIN = 'pixel-office';
+
+/**
+ * For a workspace still bound to an office, add `pixel-office` to
+ * `disabledBuiltinMcp` so the next sync doesn't re-create it. Edits the raw
+ * settings file (every other key preserved, written 0600 — it holds the office
+ * key). Returns the settings file path when an opt-out was (or would be) added,
+ * else null (unbound workspace, or already opted out).
+ */
+function persistOfficeOptOut(root: string, dry: boolean): string | null {
+  const s = loadSettingsForRoot(root);
+  if (!s.serverBaseUrl || !s.serverApiKey) { return null; }      // unbound: sync won't recreate it
+  if ((s.disabledBuiltinMcp ?? []).includes(OFFICE_BUILTIN)) { return null; } // already opted out
+  const readPath = settingsReadPath(root);
+  const writePath = settingsWritePath(root);
+  if (dry) { return writePath; }
+  let raw: Record<string, unknown> = {};
+  try { raw = JSON.parse(fs.readFileSync(readPath, 'utf8')) as Record<string, unknown>; }
+  catch (e) {
+    log.warn(`  could not read ${readPath}: ${(e as Error).message} — run \`autodev mcp disable pixel-office\` to stop the next sync re-adding it.`);
+    return null;
+  }
+  const prev = Array.isArray(raw['disabledBuiltinMcp']) ? (raw['disabledBuiltinMcp'] as unknown[]).map(String) : [];
+  raw['disabledBuiltinMcp'] = [...new Set([...prev, OFFICE_BUILTIN])];
+  try {
+    if (!fs.existsSync(path.dirname(writePath))) { fs.mkdirSync(path.dirname(writePath), { recursive: true }); }
+    writeFileSecure(writePath, JSON.stringify(raw, null, 2) + '\n');
+  } catch (e) {
+    log.warn(`  could not write ${writePath}: ${(e as Error).message} — run \`autodev mcp disable pixel-office\` to stop the next sync re-adding it.`);
+    return null;
+  }
+  return writePath;
+}
 
 /** True for the office server name and any per-agent `pixel-office-<slug>` variant. */
 function isOfficeServerName(name: string): boolean {
@@ -103,7 +150,7 @@ function stripGrokToml(text: string): { out: string; removed: string[] } {
 export function deprovisionCommand(program: Command): void {
   program
     .command('deprovision [path]')
-    .description('Remove the pixel-office MCP server + stale mcp__pixel-office permissions from every config layer (global + this workspace) so it stops respawning / being inherited everywhere')
+    .description('Remove the pixel-office MCP server + stale mcp__pixel-office permissions from every config layer (global + this workspace) so it stops respawning / being inherited everywhere. On a still-bound workspace it also sets disabledBuiltinMcp: ["pixel-office"] so the next sync does not re-add it (undo: autodev mcp enable pixel-office, or autodev connect)')
     .option('--dry-run', 'Report what would change without writing any file')
     .option('--no-workspace', 'Only clean the GLOBAL layers; leave this workspace\'s folder-scoped configs untouched')
     .action((workspacePath: string | undefined, opts: { dryRun?: boolean; workspace: boolean }) => {
@@ -176,6 +223,11 @@ export function deprovisionCommand(program: Command): void {
             }
           } catch (e) { log.warn(`  could not process ${grok}: ${(e as Error).message}`); }
         }
+
+        // Keep it removed: a still-bound workspace would get pixel-office back on
+        // the next sync, so record the built-in opt-out the sync honours.
+        const optOutFile = persistOfficeOptOut(root, dry);
+        if (optOutFile) { changes.push({ file: optOutFile, detail: 'disabledBuiltinMcp += pixel-office (opt-out, so the next sync does not re-add it)' }); }
       }
 
       // ── Report ──────────────────────────────────────────────────────────────
@@ -190,5 +242,10 @@ export function deprovisionCommand(program: Command): void {
       }
       if (dry) { log.warn('Dry run — no files were modified. Re-run without --dry-run to apply.'); }
       else { log.success('Done. Restart any open client (grok / VS Code / Claude) so it drops the removed server.'); }
+      const bound = loadSettingsForRoot(root);
+      if (opts.workspace !== false && bound.serverBaseUrl && bound.serverApiKey) {
+        log.gray(`  This workspace is still bound to an office; pixel-office ${dry ? 'would stay' : 'stays'} off until you run`);
+        log.gray('  `autodev mcp enable pixel-office` or re-bind with `autodev connect`.');
+      }
     });
 }

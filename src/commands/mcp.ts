@@ -59,6 +59,26 @@ function parseKvPairs(pairs: string[] | undefined): Record<string, string> | und
   return Object.keys(out).length ? out : undefined;
 }
 
+/**
+ * Why `mcp add <name>` must refuse a built-in name, or `undefined` if the name is free.
+ *
+ * Built-ins are owned by the sync, so a same-named user entry can't stick:
+ *  - core built-ins (memory, playwright, …): the sync's mis-tag heal deletes any
+ *    user-tagged entry with a core name from .mcp.json (it can't tell an
+ *    intentional override from a bad migration), and they are always on;
+ *  - pixel-office: regenerated from the office binding — replaceProjectBuiltinMcp
+ *    overwrites a user entry of that name whenever the workspace is bound.
+ * Saying "Added" and then losing the entry on the next sync was the bug, so we
+ * refuse up front and point at the toggle that does work.
+ */
+export function builtinAddRefusal(root: string, name: string): string | undefined {
+  if (!isBuiltinName(root, name)) { return undefined; }
+  if (CORE_BUILTIN_NAMES.has(name)) {
+    return `"${name}" is a built-in MCP server: autodev manages it and it is always on, so it can't be added or overridden. Add your server under a different name.`;
+  }
+  return `"${name}" is a built-in MCP server managed by autodev (pixel-office is added automatically when the workspace is bound to an office). Use \`autodev mcp enable ${name}\` / \`autodev mcp disable ${name}\` to turn it on or off, or add your server under a different name.`;
+}
+
 function isBuiltinName(root: string, name: string): boolean {
   if (BUILTIN_NAMES.has(name)) { return true; }
   const all = loadProjectAllMcp(root);
@@ -434,8 +454,9 @@ function printGimpInstall(res: GimpInstallResult): void {
     log.success(`Installed the GIMP MCP plugin + client (GIMP ${res.version}).`);
     for (const p of res.paths) { log.plain(`    plug-in: ${p}`); }
     for (const p of res.clientPaths) { log.plain(`    client:  ${p}`); }
-    log.plain("  In GIMP: Tools → MCP → Start MCP Server (or Filters → Development), and KEEP the");
-    log.plain("  'GIMP MCP Server' window open — it holds the plug-in alive on localhost:9877.");
+    log.plain("  It does not start on its own. In GIMP: Tools → MCP → Start MCP Server (or");
+    log.plain("  Filters → Development → Start MCP Server), and KEEP the 'GIMP MCP Server' window");
+    log.plain("  open — it holds the plug-in alive on 127.0.0.1:9877. Repeat once per GIMP session.");
   } else {
     log.warn('⚠  The GIMP MCP plugin was NOT installed.');
   }
@@ -494,6 +515,14 @@ export function mcpCommand(program: Command): void {
       key?: string; demoKey?: boolean;
     }) => {
       const root = resolveRoot(p);
+
+      // Built-in names are owned by the sync — a user entry with one would be
+      // dropped or overwritten on the next sync, so refuse instead of lying.
+      const refusal = builtinAddRefusal(root, name);
+      if (refusal) {
+        log.error(refusal);
+        process.exit(1);
+      }
 
       // Catalog shortcut: `mcp add <knownRemote>` (no --command/--url) writes the
       // remote server from the catalog, injecting the user's bearer key. This is
@@ -612,7 +641,7 @@ export function mcpCommand(program: Command): void {
         log.plain(`  ${s.id.padEnd(20)} ${s.kind.padEnd(9)} ${s.transport.padEnd(6)} ${s.description}${exp}`);
       }
       log.plain('');
-      log.gray('  Built-ins are the always-applied baseline (toggle via mcp enable/disable).');
+      log.gray('  Built-ins are always on and managed by autodev (their names can\'t be reused by mcp add).');
       log.gray('  Add a common/creative one with:  autodev mcp add <name> --command <c> --arg <a>');
     });
 
@@ -661,7 +690,7 @@ export function mcpCommand(program: Command): void {
   // autodev mcp gimp-install-plugin [dir]
   cmd
     .command('gimp-install-plugin [dir]')
-    .description('Install the AUTO-START GIMP 3.x MCP plugin (localhost:9877 opens on GIMP launch — no menu click)')
+    .description('Install the GIMP 3.x MCP plugin + client. It does not start on its own: in GIMP run Tools → MCP → Start MCP Server (listens on 127.0.0.1:9877) and keep that window open')
     .action((dir: string | undefined) => {
       const res = installGimpPlugin(dir ? { targetDir: path.resolve(dir) } : undefined);
       printGimpInstall(res);

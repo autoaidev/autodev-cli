@@ -17,11 +17,14 @@ import { serverSpecFor, gimpClientArgOf, isConcreteGimpClientArg } from './core/
 // Covers:
 //   Claude CLI  : ~/.claude/settings.json  (permissions)
 //                 <root>/.claude/settings.json  (project-level defaultMode:bypassPermissions)
-//   Copilot CLI : ~/.copilot/mcp-config.json  (MCP only — no extra perms)
+//                 ~/.claude.json  projects[<root>] (trust flag; enabledMcpjsonServers via the MCP sync)
+//   Copilot CLI : <root>/.autodev/copilot-mcp.json  (per-workspace MCP; the global
+//                 ~/.copilot/mcp-config.json is only PRUNED of managed names)
 //   OpenCode CLI: %APPDATA%/opencode/config.json  (permission: {"*":"allow"})
 //                 <root>/opencode.json  (project-level)
 //
-// MCP entries are merged in via McpServerManager.addDefaults().
+// MCP servers come from <root>/.mcp.json (see core/projectMcp.ts) and are fanned
+// out by syncProjectMcpServers.
 // This class is vscode-free so it can be tested or called independently.
 // ---------------------------------------------------------------------------
 
@@ -263,19 +266,37 @@ export class ConfigManager {
   }
 
   // -------------------------------------------------------------------------
-  // MCP sync — project-local only (no global config modifications)
+  // MCP sync — project files, plus two narrow global touches (see below)
   // -------------------------------------------------------------------------
 
   /**
-   * Write MCP server definitions to project-local config files only.
-   * Covers: .claude/settings.local.json, .vscode/mcp.json, opencode.json, .mcp.json
+   * Fan the workspace's MCP servers out to every provider config.
+   *
+   * Project files written: .mcp.json (built-ins re-tagged), .vscode/mcp.json,
+   * opencode.json, .autodev/copilot-mcp.json, .grok/config.toml,
+   * .claude/settings.json (permissions.allow; stale mcpServers stripped from it
+   * and from .claude/settings.local.json).
+   *
+   * Global files touched (deliberately — NOT project-only):
+   *   - ~/.claude.json → projects[root].enabledMcpjsonServers (only that key for
+   *     this root, merged): Claude Code's LOADING gate for project .mcp.json
+   *     servers — a non-interactive `claude -p` silently omits unlisted ones
+   *     (see reconcileClaudeMcpAccess; commit f84bdfb). It is not a project file
+   *     Claude reads for this, so there is no project-only alternative.
+   *   - ~/.copilot/mcp-config.json → only PRUNES managed names, and only if the
+   *     file already exists (stale entries from older CLIs).
+   * The trust flag (hasTrustDialogAccepted) is NOT written here; that is
+   * applyClaudePermissions (connect / applyAll).
+   *
    * The memory server uses its own default store (memory.jsonl beside the
    * installed @modelcontextprotocol/server-memory package).
    *
-   * The full server set is `DEFAULT_MCP_SERVERS` ∪ user-defined entries from
-   * `.autodev/settings.json:mcpServers`. User entries with the same name as
-   * a default override the default — that lets users tune env vars / args of
-   * the built-in servers (e.g. point `memory` at a different file).
+   * The server set is the core built-ins (`DEFAULT_MCP_SERVERS`, always on) ∪
+   * `pixel-office` (when office-bound and not opted out via disabledBuiltinMcp)
+   * ∪ the enabled user entries from `.mcp.json`. Built-in names can't be
+   * overridden by a user entry: a user-tagged entry with a core name is dropped
+   * (the mis-tag heal below) and `pixel-office` is regenerated from the binding,
+   * which is why `autodev mcp add` refuses built-in names.
    */
   static syncProjectMcpServers(root: string, log?: (m: string) => void): void {
     const baseServers: McpServerEntry[] = [
@@ -309,8 +330,9 @@ export class ConfigManager {
 
     // Heal mis-tagged migrations: any entry whose name matches a default
     // server is a built-in, not a user entry — even if a previous migration
-    // tagged it _meta.kind="user". Re-tagging here lets the built-in toggle
-    // (disabledBuiltinMcp) actually take effect for these entries.
+    // tagged it _meta.kind="user". The user-tagged copy is DELETED here and the
+    // built-in re-seeded below; this can't tell an intentional override from a
+    // bad migration, so core names are not user-overridable (mcp add refuses them).
     const defaultNames = new Set(baseServers.map(s => s.name));
     const misTagged = Object.keys(userMcp).filter(n => defaultNames.has(n));
     if (misTagged.length > 0) {
@@ -336,8 +358,10 @@ export class ConfigManager {
       if (disabledBuiltins.includes(s.name) && !CORE_BUILTIN_NAMES.has(s.name)) continue;
       builtinByName.set(s.name, s);
     }
-    // User entries override built-ins (so a user can re-tune a default).
-    // Disabled entries (enabled:false) don't override — the builtin still syncs.
+    // Safety net: never emit a built-in AND an enabled user entry under one name.
+    // After the heal above no user entry carries a core name (unless that save
+    // failed); pixel-office is added after this and overwrites a same-named user
+    // entry via replaceProjectBuiltinMcp. Disabled user entries don't count.
     for (const [userName, userEntry] of Object.entries(userMcp)) {
       if (userEntry.enabled === false) continue;
       builtinByName.delete(userName);
@@ -350,16 +374,18 @@ export class ConfigManager {
       builtinsForJson[name] = { command: s.command, args: s.args, ...(s.env ? { env: s.env } : {}) };
     }
 
-    // Auto-attach the pixel-office A2A MCP server (remote/HTTP) when this agent
-    // is bound to an office. Gives it agent-to-agent tools (list_agents,
-    // send_message, check_messages) authenticated by its own api key. Users can
-    // opt out via disabledBuiltinMcp: ["pixel-office"].
+    // Auto-attach the pixel-office MCP server when this agent is bound to an
+    // office. It is a STDIO entry (`autodev mcp-operate .`) — the CLI bridge to the
+    // office's operator MCP — not a remote http/url entry, and it carries no key:
+    // the bridge reads the api key from .autodev/settings.json at runtime. Users
+    // opt out via disabledBuiltinMcp: ["pixel-office"] (`autodev mcp disable
+    // pixel-office`, also set by `autodev deprovision` on a bound workspace).
     try {
       const s = loadSettingsForRoot(root);
       const key = s.serverApiKey || '';
-      // serverBaseUrl is derived from wsUrl (e.g. wss://host/ws), so take just the
-      // origin and normalize ws/wss → http/https. The A2A MCP endpoint lives at
-      // <origin>/api/mcp/a2a, not under the /ws path.
+      // serverBaseUrl is derived from wsUrl (e.g. wss://host/ws). Only used here
+      // as the "is this workspace office-bound?" check — the URL is not written
+      // into the entry (mcp-operate derives its endpoint from settings).
       let origin = '';
       try {
         const u = new URL(s.serverBaseUrl || '');
@@ -410,9 +436,10 @@ export class ConfigManager {
     catch (e) { log?.(`ConfigManager: failed updating .mcp.json built-ins: ${e}`); }
 
     // Combined effective set fed to the other provider configs. Built-ins here
-    // already include the remote 'pixel-office' entry; user entries can be stdio
-    // OR remote. Disabled user entries (enabled:false) are kept in .mcp.json for
-    // credential preservation but must NOT be propagated to other provider configs.
+    // already include the stdio 'pixel-office' entry (when bound); user entries
+    // can be stdio OR remote. Disabled user entries (enabled:false) live in the
+    // .autodev/mcp-disabled.json side store for credential preservation and must
+    // NOT be propagated to other provider configs.
     const effective: McpJsonEntries = { ...builtinsForJson };
     for (const [name, raw] of Object.entries(userMcp)) {
       if (raw.enabled === false) continue;
@@ -552,7 +579,8 @@ export class ConfigManager {
     // Copilot's own config file is global, so on a box running several agents each
     // sync clobbered the last one: every copilot agent ended up pointing at
     // whichever workspace synced most recently — i.e. operating the WRONG office
-    // character (its `pixel-office` entry carries that agent's bearer token). The
+    // character (back when its `pixel-office` entry was a remote entry carrying
+    // that agent's bearer token; user remote entries can still carry tokens). The
     // deployer runs many agents per box, so this was the normal case, not an edge.
     //
     // Copilot takes `--additional-mcp-config @<file>` (per session, augments the
@@ -576,7 +604,8 @@ export class ConfigManager {
 
     // Belt and braces: strip the servers we used to write into the GLOBAL file, so
     // an agent upgrading from an older CLI doesn't keep a stale pixel-office entry
-    // (with another agent's token) that `--additional-mcp-config` would augment.
+    // (older CLIs wrote it as a remote entry with another agent's token) that
+    // `--additional-mcp-config` would augment.
     const globalCopilot = path.join(os.homedir(), '.copilot', 'mcp-config.json');
     if (fs.existsSync(globalCopilot)) {
       _mergeJson(globalCopilot, (cfg) => {
@@ -602,8 +631,8 @@ export class ConfigManager {
     } catch (e) { log?.(`ConfigManager: .mcp.json parity reconcile failed: ${e}`); }
 
     // Grok project config: ./.grok/config.toml — [mcp_servers.<name>] blocks.
-    // Remote servers carry a nested [mcp_servers.<name>.headers] table for the
-    // A2A bearer token. TOML (not JSON), so we regenerate only the managed
+    // Remote servers carry a nested [mcp_servers.<name>.headers] table (e.g. a
+    // bearer token). TOML (not JSON), so we regenerate only the managed
     // mcp_servers blocks and preserve any other grok settings in the file.
     _writeGrokToml(path.join(root, '.grok', 'config.toml'), managedNames, effective, Math.round(mcpTimeoutMs / 1000), log);
   }
@@ -611,7 +640,7 @@ export class ConfigManager {
   /**
    * Report the agent's effective MCP servers to pixel-office so the profile's
    * MCP tab can show what the agent actually has (built-ins + the pixel-office
-   * A2A server + user entries). Sends names/kind/detail ONLY — never headers,
+   * operator bridge + user entries). Sends names/kind/detail ONLY — never headers,
    * tokens, or env values. Best-effort and fire-and-forget.
    */
   static async reportProjectMcp(root: string, log?: (m: string) => void): Promise<void> {
@@ -701,7 +730,8 @@ export class ConfigManager {
     try { ConfigManager.applyOpenCodePermissions(root, log); }
     catch (err) { log?.(`ConfigManager: OpenCode permissions error: ${err}`); }
 
-    // Project-local MCP sync — no global config files are modified
+    // MCP sync — project files plus ~/.claude.json enabledMcpjsonServers (see
+    // syncProjectMcpServers for the exact global touches).
     if (root) {
       try { ConfigManager.syncProjectMcpServers(root, log); }
       catch (err) { log?.(`ConfigManager: Project MCP sync error: ${err}`); }
@@ -780,8 +810,8 @@ function _mergeJson(
       try { cfg = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>; } catch { }
     }
     mutate(cfg);
-    // These configs (.vscode/mcp.json, opencode.json, copilot global) embed the
-    // pixel-office A2A bearer token in remote-MCP headers — write owner-only.
+    // These configs (.vscode/mcp.json, opencode.json, ~/.claude.json, …) can embed
+    // credentials of remote MCP entries (headers) or stdio env — write owner-only.
     writeFileSecure(filePath, JSON.stringify(cfg, null, 2) + '\n');
     log?.(`ConfigManager: applied ${label}`);
   } catch (err) {
@@ -804,8 +834,8 @@ function _writeJson(
   try {
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
-    // The per-workspace copilot MCP config embeds the pixel-office A2A bearer
-    // token in remote-MCP headers — write owner-only.
+    // The per-workspace copilot MCP config can embed remote-MCP header tokens and
+    // stdio env credentials of user entries — write owner-only.
     writeFileSecure(filePath, JSON.stringify(build(), null, 2) + '\n');
     log?.(`ConfigManager: applied ${label}`);
   } catch (err) {
@@ -825,8 +855,8 @@ function _tomlKey(name: string): string {
 
 /**
  * Write ./.grok/config.toml MCP servers. grok uses `[mcp_servers.<name>]`
- * tables (remote servers carry a nested `[mcp_servers.<name>.headers]` table
- * for the A2A bearer token). Since this is TOML — not JSON — we regenerate only
+ * tables (remote servers carry a nested `[mcp_servers.<name>.headers]` table,
+ * e.g. for a bearer token). Since this is TOML — not JSON — we regenerate only
  * the autodev-managed `[mcp_servers.*]` tables and preserve any other grok
  * settings in the file verbatim.
  */
@@ -886,8 +916,8 @@ function _writeGrokToml(
     }
 
     const out = [preserved, blocks.join('\n\n')].filter(Boolean).join('\n\n').trim() + '\n';
-    // .grok/config.toml embeds the pixel-office A2A bearer token in the
-    // [mcp_servers.<name>.headers] table — write owner-only.
+    // .grok/config.toml can embed remote-MCP bearer tokens in the
+    // [mcp_servers.<name>.headers] tables (and stdio env credentials) — write owner-only.
     writeFileSecure(filePath, out);
     log?.('ConfigManager: applied Grok project MCP (.grok/config.toml)');
   } catch (err) {

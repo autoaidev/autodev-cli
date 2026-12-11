@@ -6,7 +6,9 @@ import * as fs from 'fs';
 // Several config files the CLI writes carry live secrets: `.autodev/settings.json`
 // (serverApiKey + wsUrl token), `.mcp.json` and the per-provider MCP configs
 // (.vscode/mcp.json, opencode.json, the copilot per-workspace config, the grok
-// config.toml) which embed the pixel-office A2A bearer token. On a shared /
+// config.toml) which can embed bearer/API keys of user-added remote MCP servers
+// (the built-in pixel-office entry is a stdio `autodev mcp-operate .` bridge that
+// reads its key from settings.json at runtime). On a shared /
 // multi-user box the default umask leaves these world-readable (0644), so any
 // other local user can lift the token and impersonate the agent.
 //

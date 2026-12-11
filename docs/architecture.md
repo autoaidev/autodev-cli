@@ -72,7 +72,9 @@ See [providers.md](providers.md) for behaviour.
 - `src/providers/{claude,grok,opencode,copilot,dummy}/`: one folder per family.
 - `src/providers/acp/AcpSession.ts`: the shared ACP client used by grok and opencode.
 - `src/core/runnerDefaults.ts`: runner/model precedence and the per-turn model overlay.
-- `src/core/providerStatus.ts`: install / sign-in detection for `autodev providers`.
+- `src/core/providerStatus.ts`: install / sign-in detection for `autodev providers`. Grok's
+  binary and data dir come from `resolveGrokBin` / `grokHomeDir` in `src/core/binDetect.ts`,
+  the same resolver the grok runner uses.
 
 ### Persistent provider sessions
 
@@ -136,7 +138,10 @@ the same events again.
 ## Config and MCP
 
 - `src/core/settingsLoader.ts`: settings schema and `SETTINGS_DEFAULTS`
-  (`.autodev/settings.json`, legacy `.vscode/autodev.json`).
+  (`.autodev/settings.json`, legacy `.vscode/autodev.json`), `DEPRECATED_SETTINGS`, and the
+  `_explicit` marker helpers (`hasExplicitUserSetting`, `isDefaultsDump`,
+  `omitDefaultedKeys`) behind the loop's `resumeSession` default.
+- `src/core/settingsCoerce.ts`: typed parsing of `autodev config set` values.
 - `src/core/userConfig.ts`: `~/.autodev/config.json`.
 - `src/core/projectMcp.ts`, `src/configManager.ts`, `src/mcpManager.ts`: `.mcp.json`, the
   disabled side store and the fan-out to every provider ([mcp.md](mcp.md)).
@@ -152,7 +157,7 @@ the same events again.
 | Interactive panels | `src/git/`, `src/vnc/`, `src/rdp/`, `src/fileBrowser.ts` |
 | Backup / move | `src/agentBackup/`, `src/commands/export.ts`, `src/commands/import.ts` |
 | Project graph | `src/graphStore.ts`, `src/graphRender.ts`: append-only typed nodes/edges in `.autodev/graph/graph.jsonl`, exposed as `graph_*` tools |
-| Secret redaction | `src/core/redactSecrets.ts` (applied to everything sent to the office) |
+| Secret redaction | `src/core/redactSecrets.ts`: `redactSecrets` for everything sent to the office; `maskSettingValue` / `maskSettings` / `redactUrl` for local output (`config`, `mcp list`, `login`, `office`, `connect`, the `mcp-operate` banner) |
 | Notifications / inbound | `src/discordGateway.ts`, `src/discordPoller.ts`, `src/emailPoller.ts` |
 | Usage | `src/core/claudeUsage.ts`, `src/providers/base/ProviderUsage.ts` |
 | Sessions | `src/sessions.ts`, `src/sessionsGlobal.ts` |

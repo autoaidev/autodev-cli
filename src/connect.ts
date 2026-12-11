@@ -8,6 +8,7 @@ import { AutodevSettings, SETTINGS_DEFAULTS, parseWsUrl, loadSettingsForRoot, om
 import { writeFileSecure } from './core/secureFile';
 import { installHooks, areHooksInstalled } from './hooksManager';
 import { ConfigManager } from './configManager';
+import { redactSecrets, redactUrl } from './core/redactSecrets';
 
 // ---------------------------------------------------------------------------
 // CLI ⇄ pixel-office wire protocol
@@ -318,7 +319,7 @@ function fetchJson<T>(url: string, timeoutMs = 15_000): Promise<T> {
   return new Promise((resolve, reject) => {
     let parsed: URL;
     try { parsed = new URL(url); }
-    catch { reject(new Error(`Invalid URL: ${url}`)); return; }
+    catch { reject(new Error(`Invalid URL: ${redactUrl(url)}`)); return; }
 
     const lib = parsed.protocol === 'http:' ? http : https;
     const req = lib.request(
@@ -334,26 +335,51 @@ function fetchJson<T>(url: string, timeoutMs = 15_000): Promise<T> {
           const body = Buffer.concat(chunks).toString('utf8');
           if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
             try { resolve(JSON.parse(body) as T); }
-            catch (e) { reject(new Error(`Invalid JSON from ${url}: ${(e as Error).message}`)); }
+            catch (e) { reject(new Error(`Invalid JSON from ${redactUrl(url)}: ${(e as Error).message}`)); }
           } else {
-            reject(new Error(`HTTP ${res.statusCode} from ${url}: ${body.slice(0, 300)}`));
+            reject(new Error(`HTTP ${res.statusCode} from ${redactUrl(url)}: ${redactSecrets(body.slice(0, 300))}`));
           }
         });
       },
     );
-    req.setTimeout(timeoutMs, () => { req.destroy(new Error(`Timed out after ${timeoutMs}ms fetching ${url}`)); });
+    req.setTimeout(timeoutMs, () => { req.destroy(new Error(`Timed out after ${timeoutMs}ms fetching ${redactUrl(url)}`)); });
     req.on('error', reject);
     req.end();
   });
 }
 
+export interface BindOpts {
+  /**
+   * Clear a `disabledBuiltinMcp: ["pixel-office"]` opt-out (set by `autodev
+   * deprovision` or `mcp disable pixel-office`) before the sync — but only when
+   * the bind actually changes the wsUrl. Only an explicit bind (`autodev
+   * connect`, `--connect`, `--setup-url`) passes it; `autodev office` re-binds on
+   * every launch and must NOT undo a deprovision.
+   */
+  reenableOfficeMcp?: boolean;
+}
+
+function reenableOfficeMcp(settings: AutodevSettings, previousWsUrl: string): void {
+  // Only a REAL re-bind (a different wsUrl) undoes the opt-out. Re-running
+  // `connect` with the same URL — e.g. a container entrypoint that connects on
+  // every start — must not silently bring back a deprovisioned server; use
+  // `autodev mcp enable pixel-office` for that.
+  if ((previousWsUrl || '') === (settings.wsUrl || '')) { return; }
+  const cur = Array.isArray(settings.disabledBuiltinMcp) ? settings.disabledBuiltinMcp : [];
+  if (cur.includes('pixel-office')) {
+    settings.disabledBuiltinMcp = cur.filter((n) => n !== 'pixel-office');
+    log.gray('  re-enabled the pixel-office MCP server (was disabled/deprovisioned)');
+  }
+}
+
 /** Save a full WS URL (with token+endpoint query params) into the workspace settings. */
-export function applyWsUrl(cwd: string, wsUrl: string): void {
+export function applyWsUrl(cwd: string, wsUrl: string, opts: BindOpts = {}): void {
   const parsed = parseWsUrl(wsUrl);
   if (!parsed) {
-    throw new Error(`--connect URL must be a ws:// or wss:// URL with token & endpoint params, got: ${wsUrl}`);
+    throw new Error(`--connect URL must be a ws:// or wss:// URL with token & endpoint params, got: ${redactUrl(wsUrl)}`);
   }
   const settings = loadOrDefault(cwd);
+  const previousWsUrl    = settings.wsUrl;
   settings.wsUrl         = wsUrl;
   settings.serverBaseUrl = parsed.serverBaseUrl;
   settings.serverApiKey  = parsed.serverApiKey;
@@ -362,6 +388,7 @@ export function applyWsUrl(cwd: string, wsUrl: string): void {
   // the agent to auto-start when the IDE opens this workspace.
   settings.hooksEnabled  = true;
   settings.autoStartLoop = true;
+  if (opts.reenableOfficeMcp) { reenableOfficeMcp(settings, previousWsUrl); }
   saveSettings(cwd, settings);
   ensureHooksInstalled(cwd);
   // Same as applySetupUrl: write the office MCP server as part of binding.
@@ -392,8 +419,8 @@ function ensureHooksInstalled(cwd: string): void {
 }
 
 /** Fetch credentials from a signed setup URL and apply them to the workspace. */
-export async function applySetupUrl(cwd: string, setupUrl: string): Promise<void> {
-  log.info(`Fetching credentials from ${setupUrl}…`);
+export async function applySetupUrl(cwd: string, setupUrl: string, opts: BindOpts = {}): Promise<void> {
+  log.info(`Fetching credentials from ${redactUrl(setupUrl)}…`);
   const json = await fetchJson<SetupResponse>(setupUrl);
   if (!json.success || !json.data) {
     throw new Error(json.error ?? 'Setup endpoint returned an error');
@@ -403,6 +430,7 @@ export async function applySetupUrl(cwd: string, setupUrl: string): Promise<void
     throw new Error('Setup response did not include a wsUrl');
   }
   const settings = loadOrDefault(cwd);
+  const previousWsUrl = settings.wsUrl;
   settings.wsUrl = d.wsUrl;
   if (d.apiKey)        { settings.serverApiKey  = d.apiKey; }
   if (d.slug)          { settings.webhookSlug   = d.slug; }
@@ -415,6 +443,7 @@ export async function applySetupUrl(cwd: string, setupUrl: string): Promise<void
   // the agent to auto-start when the IDE opens this workspace.
   settings.hooksEnabled = true;
   settings.autoStartLoop = true;
+  if (opts.reenableOfficeMcp) { reenableOfficeMcp(settings, previousWsUrl); }
 
   saveSettings(cwd, settings);
   ensureHooksInstalled(cwd);

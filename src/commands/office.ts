@@ -10,6 +10,7 @@ import { DEFAULT_BASE_URL, loadUserConfig } from '../core/userConfig';
 import { isUserStopped } from '../core/stopMarker';
 import { prepareOfficeDir, resolveOfficeLocation, safeSeg } from '../core/officeRoot';
 import { mergeSettingsForRoot } from '../core/settingsLoader';
+import { redactSecrets, redactUrl } from '../core/redactSecrets';
 import { modelKeyForProvider, resolveRunnerProvider, runnerDefaultsFromConfig } from '../core/runnerDefaults';
 
 // ---------------------------------------------------------------------------
@@ -158,7 +159,7 @@ export function officeCommand(program: Command): void {
 
       log.section('🏢 AutoAIDev — Run the whole office');
       log.info(`Office    : ${slug}`);
-      log.info(`Server    : ${base}`);
+      log.info(`Server    : ${redactUrl(base)}`);
       log.info(`Workspaces: ${root}`);
       log.info(watch ? `Watcher   : every ${intervalSec}s (auto-starts new characters)` : 'Watcher   : off');
       log.plain('');
@@ -297,10 +298,10 @@ export function officeCommand(program: Command): void {
           // A bad/expired token is permanent — fail loudly on the FIRST fetch rather
           // than reporting a clean exit (no-watch) or retrying a dead credential forever.
           if (initial && /HTTP 40[13]|Auth failed|Unauthor|Forbidden/i.test(msg)) {
-            log.error(`${msg}\nCheck --token (or AUTODEV_OFFICE_TOKEN) and --url.`);
+            log.error(`${redactSecrets(redactUrl(msg))}\nCheck --token (or AUTODEV_OFFICE_TOKEN) and --url.`);
             process.exit(1);
           }
-          log.warn(`Roster fetch failed (will retry): ${msg}`);
+          log.warn(`Roster fetch failed (will retry): ${redactSecrets(redactUrl(msg))}`);
           return;
         }
         for (const a of roster) {

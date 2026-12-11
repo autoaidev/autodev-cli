@@ -127,14 +127,20 @@ export interface AutodevSettings {
   // `command` is optional: remote (http/sse) MCP entries omit it and set `url`.
   mcpServers: Record<string, { command?: string; args?: string[]; env?: Record<string, string>; enabled?: boolean; type?: 'stdio' | 'http' | 'sse'; url?: string; headers?: Record<string, string> }>;
   /**
-   * Names of built-in MCP servers (from DEFAULT_MCP_SERVERS) that the user
-   * has explicitly disabled. Built-ins default to enabled when not listed.
+   * Names of built-in MCP servers the user has explicitly disabled. Built-ins
+   * default to enabled when not listed. In practice only `pixel-office` (and the
+   * optional catalog built-ins) can be disabled — the core servers (memory,
+   * playwright, sequential-thinking, computer-use-mcp) are always on.
+   * `autodev deprovision` adds `pixel-office` here on a still-bound workspace.
    */
   disabledBuiltinMcp: string[];
   /**
-   * MCP-only agent (no autodev loop). When true, the auto-attached office
-   * built-in is wired to the OPERATOR MCP (`autodev mcp-operate` →
-   * `…/api/office-mcp`) instead of the A2A-only remote (`…/api/mcp/a2a`).
+   * MCP-only agent (no autodev loop). Historically this switched the office
+   * built-in from the A2A-only remote (`…/api/mcp/a2a`) to the OPERATOR MCP.
+   * Today BOTH kinds get the same stdio `autodev mcp-operate .` bridge to the
+   * operator MCP (`…/api/office-mcp`); the bridge decides at runtime whether to
+   * open its own presence socket (see configManager). The flag remains a hint
+   * for MCP-only setups (`autodev connect --mcp-only`).
    *
    * Why it matters: the A2A endpoint carries messaging only — no presence
    * write, no task/report tools — which is fine for a loop agent (it has its
@@ -144,7 +150,7 @@ export interface AutodevSettings {
    * report, status, whoami) plus A2A, so an MCP-only client — opencode/Kimi,
    * Claude Code, any MCP client — becomes a first-class office agent.
    *
-   * Loop agents leave this false (the default) and keep the A2A remote.
+   * Loop agents leave this false (the default); their loop owns presence.
    */
   mcpOnly: boolean;
   /** Fallback provider to use when the main provider hits a rate limit. Empty string = disabled. */
@@ -252,7 +258,7 @@ export interface AutodevSettings {
   /**
    * Re-send the full agent profile/pillars (includeProfile=true) at most every N
    * turns on a PERSISTENT/RESUMED session, where the profile stays in context from
-   * its last injection so re-sending every turn is pure waste. Default 50. The
+   * its last injection so re-sending every turn is pure waste. Default 200. The
    * cadence counter is persisted to `.autodev/.profile-turns`, so the every-N
    * schedule survives a loop restart / per-turn spawn (it is NOT re-dumped on every
    * restart). 0 disables the periodic refresh (profile goes out only on the first
@@ -529,6 +535,32 @@ export function markExplicitSetting(root: string, key: string): void {
   } catch { /* best effort */ }
 }
 
+/**
+ * The loop-start resumeSession decision (TaskLoop.init). Loop agents default to
+ * resumeSession=true — one evolving provider session instead of a new one per
+ * turn (opencode minted 55k+ sessions that way) — unless the user chose a value
+ * (hasExplicitUserSetting). A `false` that a full-defaults dump merely copied
+ * from SETTINGS_DEFAULTS is migrated to true, once. The result is persisted via
+ * mergeSettingsForRoot (so a legacy `.vscode/autodev.json` is carried over to the
+ * canonical file whole, never shadowed by a one-key file) and the key is marked
+ * explicit, so a later flip back to false sticks. Never throws.
+ */
+export function applyLoopResumeDefault(root: string): { resumeSession: boolean; migrated: boolean; wrote: boolean } {
+  if (hasExplicitUserSetting(root, 'resumeSession')) {
+    return { resumeSession: loadSettingsForRoot(root).resumeSession, migrated: false, wrote: false };
+  }
+  const migrated = hasExplicitSetting(root, 'resumeSession');
+  let wrote = false;
+  try {
+    if (loadSettingsForRoot(root).resumeSession !== true) {
+      mergeSettingsForRoot(root, { resumeSession: true });
+      wrote = true;
+    }
+    markExplicitSetting(root, 'resumeSession');
+  } catch { /* non-fatal: the in-memory default still applies for this run */ }
+  return { resumeSession: true, migrated, wrote };
+}
+
 /** Path that should be used for reads — canonical if present, else legacy. */
 export function settingsReadPath(root: string): string {
   const canonical = path.join(root, '.autodev', 'settings.json');
@@ -616,7 +648,8 @@ export function mergeSettingsForRoot(root: string, partial: Record<string, unkno
   const merged = { ...raw, ...partial };
   try {
     fs.mkdirSync(path.dirname(writePath), { recursive: true });
-    fs.writeFileSync(writePath, JSON.stringify(merged, null, 2) + '\n', 'utf8');
+    // settings.json holds serverApiKey + the wsUrl token — owner-only.
+    writeFileSecure(writePath, JSON.stringify(merged, null, 2) + '\n');
   } catch {
     // Never throw out of a frame handler — a failed persist just means the
     // live-applied change won't survive a restart; the caller still logs.

@@ -27,9 +27,9 @@ export function connectCommand(program: Command): void {
       const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
       try {
         if (opts.setupUrl) {
-          await applySetupUrl(cwd, opts.setupUrl);
+          await applySetupUrl(cwd, opts.setupUrl, { reenableOfficeMcp: true });
         } else if (opts.url) {
-          applyWsUrl(cwd, opts.url);
+          applyWsUrl(cwd, opts.url, { reenableOfficeMcp: true });
         } else {
           log.error('Pass either --setup-url=<url> or --url=<wsurl>.');
           process.exit(1);

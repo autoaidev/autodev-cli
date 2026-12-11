@@ -44,9 +44,10 @@ What happens:
    desktop app's Stop writes that marker).
 4. **Per character:**
    - creates `<office folder>/<character-slug>/` (mode 0700);
-   - fetches the character's credentials and binds the folder exactly like
+   - fetches the character's credentials and binds the folder like
      `autodev connect --url` (the WebSocket host is pinned to the office host, and `wss` is
-     required off localhost);
+     required off localhost). Unlike `connect`, it doesn't clear a `pixel-office` opt-out
+     left by `autodev deprovision`;
    - saves the character's model under the runner's model key;
    - spawns `autodev start <folder> -p <provider> [--model M]` as a child process with
      `AUTODEV_EXIT_WITH_PARENT=1`. Its output is prefixed with `[character name]`.
@@ -78,7 +79,10 @@ autodev start ~/agents/alice
 
 Both write `wsUrl`, `serverBaseUrl`, `serverApiKey`, `webhookSlug`, `hooksEnabled: true`
 and `autoStartLoop: true` to `.autodev/settings.json`. They also install hooks, sync MCP
-configs (adding the `pixel-office` server), and apply Claude permissions.
+configs (adding the `pixel-office` server, and, when the bind changes `wsUrl`, clearing a
+`pixel-office` opt-out in `disabledBuiltinMcp`), and apply Claude permissions. They don't add `resumeSession`, so
+`autodev start` resumes one evolving session by default (see
+[providers.md](providers.md#sessions)).
 
 The top-level form does the same and can also open an IDE:
 `autodev --setup-url='…' --ide=vscode .`
@@ -187,4 +191,6 @@ claude mcp add pixel-office-<agent-slug> -- autodev mcp-operate --key <api_key> 
 - The desktop app's Stop writes `.autodev/stopped`, so `autodev office` won't restart that
   character. Running `autodev start` there clears it.
 - `autodev deprovision` removes the `pixel-office` MCP entries from global and workspace
-  configs (see [mcp.md](mcp.md#removing-the-office-server-everywhere)).
+  configs and, on a bound workspace, keeps them off with `disabledBuiltinMcp:
+  ["pixel-office"]` while leaving the binding in place (see
+  [mcp.md](mcp.md#removing-the-office-server-everywhere)).

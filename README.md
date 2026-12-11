@@ -76,12 +76,12 @@ autodev models                                   # model ids per family
 
 | Doc | Covers |
 |---|---|
-| [docs/commands.md](docs/commands.md) | Every command and flag, with defaults and examples |
-| [docs/providers.md](docs/providers.md) | Each runner: install, login, sessions, gotchas |
-| [docs/configuration.md](docs/configuration.md) | `.autodev/settings.json`, `~/.autodev/config.json`, env vars, workspace files, `.gitignore` |
-| [docs/mcp.md](docs/mcp.md) | MCP servers: `.mcp.json`, enable/disable, sync to every provider, `autodev mcp` |
-| [docs/office.md](docs/office.md) | Pixel Office: login, `autodev office`, tasks, steering, leader, MCP-only agents |
-| [docs/architecture.md](docs/architecture.md) | Source map: task loop, providers, hook events, how the extension and app use the CLI |
+| [docs/commands.md](https://github.com/autoaidev/autodev-cli/blob/main/docs/commands.md) | Every command and flag, with defaults and examples |
+| [docs/providers.md](https://github.com/autoaidev/autodev-cli/blob/main/docs/providers.md) | Each runner: install, login, sessions, gotchas |
+| [docs/configuration.md](https://github.com/autoaidev/autodev-cli/blob/main/docs/configuration.md) | `.autodev/settings.json`, `~/.autodev/config.json`, env vars, workspace files, `.gitignore` |
+| [docs/mcp.md](https://github.com/autoaidev/autodev-cli/blob/main/docs/mcp.md) | MCP servers: `.mcp.json`, enable/disable, sync to every provider, `autodev mcp` |
+| [docs/office.md](https://github.com/autoaidev/autodev-cli/blob/main/docs/office.md) | Pixel Office: login, `autodev office`, tasks, steering, leader, MCP-only agents |
+| [docs/architecture.md](https://github.com/autoaidev/autodev-cli/blob/main/docs/architecture.md) | Source map: task loop, providers, hook events, how the extension and app use the CLI |
 
 ## Develop
 
@@ -115,4 +115,4 @@ Peter Ivanov <peter@microweber.com>
 
 ## License
 
-MIT. See [LICENSE.md](LICENSE.md).
+MIT. See [LICENSE.md](https://github.com/autoaidev/autodev-cli/blob/main/LICENSE.md).

@@ -59,13 +59,21 @@ The capability flags come from settings: `enableFileBrowser` → `--file-browser
 `gitEnabled` → `--git`, `vncEnabled` → `--vnc`, `rdpEnabled` → `--rdp`,
 `mcpUpdateEnabled` → `--mcp-update`, `skillUpdateEnabled` → `--skill-update`.
 
-The entry contains no key and no URL. The bridge reads both from `.autodev/settings.json`
-at runtime, so the office key is never copied into a provider config. Loop agents and
-MCP-only agents get the same entry. At runtime the bridge opens its own presence socket
-only when no live `autodev start` loop owns the slug; see [office.md](office.md#mcp-only-agents).
+It is a stdio entry, not a remote (`http`/`url`) server. The entry contains no key and no
+URL. The bridge reads both from `.autodev/settings.json` at runtime, so the office key is
+never copied into a provider config. Loop agents and MCP-only agents get the same entry.
+At runtime the bridge opens its own presence socket only when no live `autodev start` loop
+owns the slug; see [office.md](office.md#mcp-only-agents).
 
 To turn it off: `autodev mcp disable pixel-office` (sets `disabledBuiltinMcp:
-["pixel-office"]`).
+["pixel-office"]`). `autodev deprovision` sets the same opt-out on a bound workspace. It is
+cleared by `autodev mcp enable pixel-office`, or by an explicit bind (`autodev connect`,
+or the top-level `--connect`/`--setup-url`) to a different `wsUrl`. Re-connecting with the
+same URL and `autodev office` leave it in place.
+
+You can't `mcp add` a server under a built-in name (the four core names, `pixel-office`, or
+any entry tagged `builtin`): the command exits 1, because the sync would drop or overwrite
+such an entry.
 
 ## Enabling and disabling
 
@@ -73,9 +81,10 @@ To turn it off: `autodev mcp disable pixel-office` (sets `disabledBuiltinMcp:
   `.autodev/mcp-disabled.json` (mode 0600, deleted when empty). `enable` moves it back.
   Disabled entries aren't left in `.mcp.json` because Claude and Grok read that file
   directly and ignore an `enabled: false` flag.
-- **Built-ins:** toggled through the `disabledBuiltinMcp` setting. Only `pixel-office` can
-  be disabled; the four core servers are always on. A disabled built-in is absent from
-  `.mcp.json`, so `mcp list` doesn't show it.
+- **Built-ins:** toggled through the `disabledBuiltinMcp` setting. Only `pixel-office`
+  (and optional catalog built-ins) can be disabled; the four core servers are always on,
+  and listing one there has no effect. A disabled built-in is absent from `.mcp.json`, so
+  `mcp list` doesn't show it.
 
 ## The sync (fan-out)
 
@@ -100,9 +109,9 @@ In each file only AutoDev-managed names are added, updated or removed; servers y
 there yourself are left alone. All targets are written 0600. Timeouts come from
 `mcpStartupTimeoutSec` (default 90 seconds).
 
-The global `~/.copilot/mcp-config.json` is never written. Managed names are pruned from it
-when it exists, because several agents on one machine would overwrite each other's
-bearer tokens there.
+Servers are never added to the global `~/.copilot/mcp-config.json`. Managed names are pruned
+from it when it exists, because several agents on one machine would overwrite each other's
+entries there (remote entries can carry bearer tokens).
 
 ### Claude gates
 
@@ -121,14 +130,17 @@ that are allowed. On every sync AutoDev:
 permissions mode, allow rules for the core servers and `pixel-office`) and marks the
 workspace trusted in `~/.claude.json`.
 
-Note that the sync therefore touches two global files: `~/.claude.json` and (prune only)
-`~/.copilot/mcp-config.json`.
+Note that the sync therefore touches two global files: `~/.claude.json` (only
+`projects["<workspace>"].enabledMcpjsonServers`, which `claude -p` needs to load project
+`.mcp.json` servers non-interactively) and, prune only, `~/.copilot/mcp-config.json`. The
+trust flag (`hasTrustDialogAccepted`) is written by `connect`, not by the sync.
 
 ## Commands
 
 ```bash
 autodev mcp list                     # name, kind, enabled, transport, detail
-autodev mcp list --json              # raw entries: prints headers/env in plain text
+autodev mcp list --json              # entries as JSON, secrets masked
+autodev mcp list --json --reveal     # entries as JSON, raw values (headers, env, tokens)
 
 # stdio
 autodev mcp add fs --command npx --arg=-y --arg @modelcontextprotocol/server-filesystem --arg /srv/data
@@ -174,9 +186,10 @@ autodev mcp gimp-install-plugin       # just install the GIMP 3.x plugin files
 - GIMP needs GIMP 3.x and `uv`. The plugin goes into the newest `3.*` GIMP config dir
   (`~/.config/GIMP/3.x` on Linux, `%APPDATA%\GIMP\3.x` on Windows,
   `~/Library/Application Support/GIMP/3.x` on macOS), or into `[dir]` if given. Pass
-  `--gimp-client <path>` to point the entry at your own client. In GIMP, start it from
-  **Tools → MCP → Start MCP Server** and keep that window open; it listens on
-  `127.0.0.1:9877`. (The command's help text says the plugin auto-starts; it doesn't.)
+  `--gimp-client <path>` to point the entry at your own client. The plugin doesn't start
+  on its own: in GIMP, run **Tools → MCP → Start MCP Server** (or **Filters → Development →
+  Start MCP Server**) and keep the "GIMP MCP Server" window open; it listens on
+  `127.0.0.1:9877`. Do this once per GIMP session.
 - `mcp resync` re-points any entry named `blender` or `gimp` at the current catalog
   command, so don't reuse those names for other servers.
 
@@ -191,5 +204,9 @@ It writes no config; use `mcp add syntheticmem --demo-key` to fetch and store in
 `autodev deprovision [path]` removes `pixel-office*` servers and `mcp__pixel-office…`
 allow rules from the global Claude/Copilot configs and from the workspace's provider
 files. `--dry-run` shows what would change; `--no-workspace` limits it to global files.
-On a still-bound workspace the next sync recreates the entry unless you also run
-`autodev mcp disable pixel-office`.
+On a workspace that is still bound to an office it also sets `disabledBuiltinMcp:
+["pixel-office"]`, so the next sync doesn't recreate the entry; the binding itself is kept.
+Undo with `autodev mcp enable pixel-office`, or an explicit bind (`autodev connect
+--url`/`--setup-url`, or the top-level `--connect`/`--setup-url`) to a different `wsUrl`.
+Re-connecting with the same URL, and `autodev office` (which re-binds on every launch),
+don't clear the opt-out.

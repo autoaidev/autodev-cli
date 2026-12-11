@@ -42,7 +42,7 @@ Credentials are bound first so the VS Code extension sees them when it activates
 | `--setup-url <url>` | | Bind using a signed pixel-office setup URL (same as `connect --setup-url`) |
 | `--git` | | Set `gitEnabled=true` |
 | `--file-browser` | | Set `enableFileBrowser=true` |
-| `--profile <path>` | | Set `profilePath` |
+| `--profile <path>` | | Add the path to `customProfileRefs` (same as `init --profile`) |
 | `-V, --version` | | Print the version |
 
 ```bash
@@ -50,7 +50,8 @@ autodev --setup-url='https://app.pixeloffice.org/api/cli/setup/<id>?expires=…&
 ```
 
 Init only runs when `--ide`, `--git`, `--file-browser` or `--profile` is present; `--connect`
-alone just binds.
+alone just binds. Binding with `--connect` or `--setup-url` also clears a `pixel-office`
+opt-out left by `autodev deprovision` or `mcp disable pixel-office`, like `autodev connect`.
 
 ---
 
@@ -73,11 +74,12 @@ Claude and Copilot hooks, and appends AutoDev's entries to `.gitignore`. See
 | `--session-name <name>` | | `sessionName` (opencode `--title`, copilot `--name`, shown in the office) |
 | `--git` | | `gitEnabled=true` |
 | `--file-browser` | | `enableFileBrowser=true` |
-| `--profile <path>` | | `profilePath` |
+| `--profile <path>` | | Reference this file from `PROGRAM.md`: adds it to `customProfileRefs`, resolved against the current directory (also writes the deprecated `profilePath`) |
 | `--force` | | Overwrite an existing `TODO.md` and `settings.json` |
 
 Without `--force`, an existing `settings.json` is kept and only the `--git`,
-`--file-browser` and `--profile` toggles are patched in.
+`--file-browser` and `--profile` toggles are patched in. `init` doesn't add
+`resumeSession`, so a loop started later resumes its session by default.
 
 ```bash
 autodev init                           # current directory, claude-tui
@@ -125,24 +127,50 @@ counts, in-progress tasks and the next 10 tasks. Exits 1 if the file doesn't exi
 
 ### `autodev config [path]`
 
-Print every setting in `.autodev/settings.json`, merged with defaults. Values whose key
-contains `token`, `password` or `apikey` are masked (note: `wsUrl` embeds the office token
-and is **not** masked).
+Print every setting in `.autodev/settings.json`, merged with defaults, with secrets
+masked as `***`:
+
+- any value whose key names a credential (contains `token`, `secret`, `password`,
+  `apikey`, `credential`, `authorization`, …, or ends in `key`), e.g. `serverApiKey`,
+  `discordToken`, `vncPassword`, `copilotGithubToken`;
+- credentials inside URLs: secret query parameters (`?token=`, `api_key`, `signature`, …)
+  and `user:pass@` userinfo. `wsUrl` stays readable:
+  `wss://host/ws?token=***&endpoint=<slug>`;
+- the same, nested, inside objects and arrays such as `mcpServers` (`env`, `headers`,
+  `--token`-style `args`).
+
+| Flag | Effect |
+|---|---|
+| `--user` | Print the user config (`~/.autodev/config.json`) instead, masked the same way |
 
 ```bash
-autodev config                              # print all
+autodev config                              # print all (masked)
+autodev config --user                       # ~/.autodev/config.json (masked)
 autodev config get provider                 # one key
+autodev config get wsUrl --reveal           # print the raw value
 autodev config set provider grok-acp        # write one key
 autodev config set taskTimeoutMinutes 60
-autodev config set gitEnabled true          # booleans: "true" or "1"
+autodev config set gitEnabled yes           # true/false, 1/0, yes/no, on/off
+autodev config set customProfileRefs docs/style.md,docs/api.md   # ["docs/style.md","docs/api.md"]
 ```
 
-- `config set <key> <value> [path]`: the key must exist in the settings schema. The value is
-  coerced by the type of the default: numbers via `Number()` (no validation; a non-number
-  is stored as `null`), booleans are `true` only for `true`/`1`, everything else is stored
-  as a string. **Arrays and objects are not parsed** (e.g. `disabledBuiltinMcp`); edit the
-  JSON file or use `autodev mcp enable/disable` instead. The success message echoes the value.
-- `config get <key> [path]`: print one value.
+- `config set <key> <value> [path]`: the key must exist in the settings schema; an unknown
+  key exits 1. The value is parsed by the type of the key's default:
+  - number: rejected if empty, `NaN` or infinite;
+  - boolean: `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`, any case; anything else is
+    rejected;
+  - array: a JSON array (`'["a","b"]'`) or a comma-separated list (items trimmed, empty
+    items dropped); `[]` or an empty value clears it;
+  - object: a JSON object; `{}` or an empty value clears it;
+  - string: stored as typed, except `provider` and `fallbackProvider`, which must be a
+    known provider id (`fallbackProvider` may be empty to disable it).
+
+  A rejected value prints an error, exits 1 and leaves the file untouched. On success the
+  key is added to the file's `_explicit` list (it marks the value as your choice; see
+  [configuration.md](configuration.md#workspace-settings-autodevsettingsjson)), a
+  deprecated key prints a warning, and the confirmation masks secret values.
+- `config get <key> [path] [--reveal]`: print one value, masked like the listing.
+  `--reveal` prints it unmasked. Objects and arrays print as JSON.
 
 ### `autodev tail-output [path]`
 
@@ -220,6 +248,9 @@ required.
 
 Writes `wsUrl`, `serverBaseUrl`, `serverApiKey`, `webhookSlug`, `hooksEnabled=true` and
 `autoStartLoop=true`, installs hooks, syncs MCP configs, and applies Claude permissions.
+It doesn't add `resumeSession`, so a loop started later resumes by default. If
+`disabledBuiltinMcp` contains `pixel-office` (from `autodev deprovision` or
+`mcp disable pixel-office`), `connect` removes it, so the office MCP server comes back.
 
 ```bash
 autodev connect --setup-url='https://app.pixeloffice.org/api/cli/setup/<id>?expires=…&signature=…' .
@@ -269,8 +300,14 @@ permission rules from global configs (`~/.claude.json`, `~/.claude/settings.json
 | `--dry-run` | Report what would change, write nothing |
 | `--no-workspace` | Only clean the global layers |
 
-A still-bound workspace re-creates the entry on its next MCP sync. To keep it off, also
-run `autodev mcp disable pixel-office` (or unbind the workspace).
+On a workspace that is still bound to an office (and without `--no-workspace`), it also
+adds `pixel-office` to `disabledBuiltinMcp`, so the next MCP sync doesn't re-create the
+entry. The binding (`wsUrl`) is kept, so the loop, hooks and presence keep working. To undo,
+run `autodev mcp enable pixel-office`. An explicit bind with `autodev connect`
+(`--url`/`--setup-url`) or the top-level `--connect`/`--setup-url` also clears it, but only
+when it binds a *different* `wsUrl`; re-running `connect` with the same URL (for example a
+container that connects on every start) keeps the opt-out. `autodev office` re-binds on
+every launch and never clears it.
 
 ---
 
@@ -279,11 +316,14 @@ run `autodev mcp disable pixel-office` (or unbind the workspace).
 ### `autodev providers`
 
 List every runner with install and sign-in status on this machine, plus your defaults.
-"Signed in" is a presence check (credential file or env var), not a live login.
+"Signed in" is a presence check (credential file or env var), not a live login. The
+resolved binary path is printed under each installed runner. Grok is found the same way
+the runner finds it: `GROK_BIN`, then `$GROK_HOME/bin/grok`, then `~/.grok/bin/grok`, then
+`grok` on `PATH`; it counts as signed in with `$GROK_HOME/auth.json` (default `~/.grok`).
 
 | Flag | Effect |
 |---|---|
-| `--json` | Machine-readable output (used by the desktop app; always includes `dummy`) |
+| `--json` | Machine-readable output (used by the desktop app; always includes `dummy`). Each row has a `binPath` field (`""` when not found) |
 | `--all` | Include internal test runners (`dummy`) |
 
 ### `autodev defaults`
@@ -324,15 +364,15 @@ synced to all provider configs. Details in [mcp.md](mcp.md).
 
 | Subcommand | Effect |
 |---|---|
-| `list [path] [--json]` | Name, kind (`builtin`/`user`), enabled, transport, detail. `--json` prints raw entries **including headers and env** |
-| `add <name> [path]` | Add a user server (flags below) |
+| `list [path] [--json] [--reveal]` | Name, kind (`builtin`/`user`), enabled, transport, detail. Secret URL parameters and `--token`-style args are masked. `--json` prints the entries with secret `env`/`headers` values, URL credentials and args masked; add `--reveal` (with `--json`) for raw values |
+| `add <name> [path]` | Add a user server (flags below). Built-in names are refused |
 | `remove <name> [path]` (alias `rm`) | Remove a user server. Built-ins can only be enabled/disabled |
 | `resync [path]` | Re-run the sync; also migrates `blender`/`gimp` entries to the current catalog |
 | `enable <name> [path]` | Enable a user server or the `pixel-office` built-in |
 | `disable <name> [path]` | Disable; user entries move to `.autodev/mcp-disabled.json` with their config. The four core built-ins can't be disabled |
 | `catalog [--json]` | Known servers for the app/extension picker |
 | `demo-key [--json] [--server <id>]` | Fetch a free 24-hour demo key (default server `syntheticmem`). Writes nothing |
-| `gimp-install-plugin [dir]` | Install the GIMP 3.x MCP plugin + client into a GIMP config dir (default: newest `3.*`) |
+| `gimp-install-plugin [dir]` | Install the GIMP 3.x MCP plugin + client into a GIMP config dir (default: newest `3.*`). It doesn't start the plugin; see [mcp.md](mcp.md#creative-apps-blender-gimp) |
 | `detect [path] [--json] [--enable blender\|gimp] [--gimp-client <path>]` | Detect Blender/GIMP; `--enable` writes and syncs their MCP server |
 
 `mcp add` flags:
@@ -350,6 +390,11 @@ synced to all provider configs. Details in [mcp.md](mcp.md).
 
 `--command` and `--url` are mutually exclusive. With neither, `<name>` must be a remote
 catalog id (currently `syntheticmem`) and `--key` or `--demo-key` is required.
+
+`mcp add` refuses a built-in name (`memory`, `playwright`, `sequential-thinking`,
+`computer-use-mcp`, `pixel-office`, or any entry tagged `builtin` in `.mcp.json`) and exits 1.
+The core servers are always on, so add yours under a different name. For `pixel-office`, use
+`autodev mcp enable pixel-office` / `disable pixel-office`.
 
 ```bash
 autodev mcp add fs --command npx --arg=-y --arg @modelcontextprotocol/server-filesystem --arg /srv/data

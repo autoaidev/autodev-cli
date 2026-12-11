@@ -423,7 +423,7 @@ function readOrEmpty(filePath: string): string {
  * + the PRODUCED-DELIVERABLE / loop-runs-continuously hardening + the trailing
  * PROGRAM.md pointer. It carries NO per-task values, so it can be delivered ONCE
  * through a provider's native system prompt (Claude `appendSystemPrompt`) and then
- * re-inlined only on the profile cadence (init + every ~50 turns) instead of on
+ * re-inlined only on the profile cadence (init + every ~200 turns) instead of on
  * every single turn. The per-turn specifics (which line, the exact marker, the
  * done line, attachments) live in {@link buildTaskCurrentBlock} and still ship
  * every turn.
@@ -691,7 +691,7 @@ export function buildMessage(
   // Build the task trigger message in two parts:
   //   - protocolBlock: STANDING prose (NEXT-TASK framing + Steps-required + the
   //     deliverable/loop hardening + PROGRAM.md pointer). Task-independent, so it
-  //     rides the profile cadence (init + every ~50 turns) exactly like the heavy
+  //     rides the profile cadence (init + every ~200 turns) exactly like the heavy
   //     PROGRAM.md body already does. Also delivered once via Claude's native
   //     system prompt (claude-tui) from this SAME function.
   //   - currentBlock: PER-TURN specifics (## Current task + exact markers +

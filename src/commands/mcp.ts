@@ -15,9 +15,10 @@ import {
   type CreativeAppId, type RemoteCatalogEntry,
 } from '../core/mcpCatalog';
 import {
-  loadSettingsForRoot, settingsWritePath, type AutodevSettings,
+  loadSettingsForRoot, settingsWritePath, omitDefaultedKeys, readRawSettings, type AutodevSettings,
 } from '../core/settingsLoader';
 import { writeFileSecure } from '../core/secureFile';
+import { maskSettings, maskSettingValueRaw, redactUrl } from '../core/redactSecrets';
 import { installGimpPlugin, type GimpInstallResult } from '../core/gimpPluginInstall';
 
 // Names autodev treats as built-in MCP servers (toggled via disabledBuiltinMcp,
@@ -44,6 +45,8 @@ function saveSettings(root: string, settings: AutodevSettings): void {
   const file = settingsWritePath(root);
   const dir = path.dirname(file);
   if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
+  // Full defaults dump — don't plant a defaulted resumeSession:false (see connect.ts).
+  omitDefaultedKeys(settings, readRawSettings(root));
   writeFileSecure(file, JSON.stringify(settings, null, 2) + '\n');
 }
 
@@ -476,12 +479,16 @@ export function mcpCommand(program: Command): void {
   cmd
     .command('list [path]')
     .description('List MCP servers configured for this workspace')
-    .option('--json', 'Output the raw entries array as JSON')
-    .action((p: string | undefined, opts: { json?: boolean }) => {
+    .option('--json', 'Output the entries array as JSON (env/headers/args/url secrets masked)')
+    .option('--reveal', 'With --json: print secret values (env, headers, tokens) unmasked')
+    .action((p: string | undefined, opts: { json?: boolean; reveal?: boolean }) => {
       const root = resolveRoot(p);
       const all = loadProjectAllMcp(root);
       if (opts.json) {
-        const arr = Object.entries(all).map(([name, e]) => ({ name, ...e }));
+        const arr = Object.entries(all).map(([name, e]) => {
+          const entry = { name, ...e };
+          return opts.reveal ? entry : maskSettings(entry);
+        });
         process.stdout.write(JSON.stringify(arr, null, 2) + '\n');
         return;
       }
@@ -492,7 +499,10 @@ export function mcpCommand(program: Command): void {
         const e = all[name]!;
         const kind = e._meta?.kind === 'builtin' ? 'builtin' : 'user';
         const enabled = e.enabled === false ? 'disabled' : 'enabled';
-        const detail = isRemoteMcp(e) ? e.url : [e.command, ...(e.args ?? [])].join(' ');
+        // Never print a bearer/API key that rides in a URL param or a --token arg.
+        const detail = isRemoteMcp(e)
+          ? redactUrl(e.url ?? '')
+          : (maskSettingValueRaw('args', [e.command, ...(e.args ?? [])]) as unknown[]).map((a) => redactUrl(String(a))).join(' ');
         log.plain(`  ${name.padEnd(20)} ${kind.padEnd(8)} ${enabled.padEnd(9)} ${transportOf(e).padEnd(6)} ${detail}`);
       }
     });

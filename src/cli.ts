@@ -61,7 +61,7 @@ const program = new Command()
   .option('--setup-url <url>', 'Bind the workspace using a signed pixel-office setup URL')
   .option('--git', 'Enable git auto-commit')
   .option('--file-browser', 'Enable file browser tab')
-  .option('--profile <path>', 'Use this AUTODEV.md profile')
+  .option('--profile <path>', 'Reference this profile file from PROGRAM.md (adds it to customProfileRefs)')
   .argument('[path]', 'Workspace path (default: cwd)')
   .action(async (maybePath: string | undefined, opts: RootOpts) => {
     const cwd = maybePath ? path.resolve(maybePath) : process.cwd();
@@ -73,8 +73,8 @@ const program = new Command()
     // can auto-connect immediately. Otherwise the extension activates with
     // stale settings and the user has to reload the window.
     try {
-      if (opts.setupUrl) { await applySetupUrl(cwd, opts.setupUrl); }
-      else if (opts.connect) { applyWsUrl(cwd, opts.connect); }
+      if (opts.setupUrl) { await applySetupUrl(cwd, opts.setupUrl, { reenableOfficeMcp: true }); }
+      else if (opts.connect) { applyWsUrl(cwd, opts.connect, { reenableOfficeMcp: true }); }
     } catch (err) {
       log.error((err as Error).message);
       process.exit(1);

@@ -14,7 +14,7 @@ what this machine has.
 | `opencode-cli` | opencode | Persistent (via the SDK/ACP path), else `opencode run` per turn | `opencodeModel` |
 | `opencode-sdk` | opencode | Persistent `opencode acp`, else in-process opencode server | `opencodeModel` |
 | `copilot-cli` | copilot | Persistent Copilot SDK session, else `copilot -p` per turn | `copilotModel` |
-| `copilot-sdk` | copilot | In-process Copilot SDK `LocalSession` | not passed |
+| `copilot-sdk` | copilot | In-process Copilot SDK `LocalSession` | `copilotModel` |
 | `dummy` | dummy | In-process fake agent for tests and demos | `dummyModel` |
 
 ## Choosing a runner and model
@@ -49,10 +49,20 @@ picks its own default.
 Session ids are stored per provider in `.autodev/session-state.json`.
 
 - **`resumeSession`** controls whether the next turn continues the previous session.
-  The schema default is `false`, and the loop turns it on only when the key is missing
-  from `settings.json`. In practice `init`, `connect` and `office` write the full defaults
-  (including `resumeSession: false`), so set it explicitly if you want one evolving
-  session: `autodev config set resumeSession true`, or `autodev resume <id>`.
+  One-shot runs default to `false`. Loop agents (`autodev start`, `autodev office`) default
+  to `true` unless you set the key yourself: at loop start the loop writes
+  `resumeSession: true` once. `init`, `connect` (and the top-level `--connect`/`--setup-url`)
+  and `office` don't add the key.
+- **To run a loop stateless**, use `autodev config set resumeSession false`. That value, a
+  value you write by hand in a short `settings.json` such as `{"resumeSession": false}`,
+  and a `false` you set after the loop's first start are all honored.
+- **Migration of older workspaces:** older versions of `init`/`connect`/`office` wrote every
+  default into `settings.json`, including `resumeSession: false`. When the file looks like
+  such a dump (at least 30 known keys, at least 60% of them at their default),
+  `resumeSession` is `false`, and the key isn't listed in the file's `_explicit` marker,
+  the loop treats the `false` as a default: it switches to `true` once and logs
+  `Migrating resumeSession=false → true`. `config set` adds keys to `_explicit`, and so does
+  the loop after it resolves the default; don't delete that key.
 - **Grok always resumes**, whatever `resumeSession` says.
 - **`resetSessionEveryNTurns`** (default `0`, off): with resume on, every N tasks the agent
   writes `SUMMARY.md`, the session id is cleared, and the profile is re-sent.
@@ -106,9 +116,11 @@ which the loop forwards to the office:
 
 ## Grok: `grok-acp`, `grok-cli`, `grok-tui`
 
-- **Install:** the `grok` CLI on `PATH` (or `~/.grok/bin/grok`, or `GROK_BIN`). Log in
-  with `grok login`.
-- **Signed in when:** `XAI_API_KEY` or `GROK_API_KEY` is set, or `~/.grok/auth.json` exists.
+- **Install:** the `grok` CLI. The binary is resolved in this order: `GROK_BIN`, then
+  `$GROK_HOME/bin/grok`, then `~/.grok/bin/grok`, then `grok` on `PATH`. The runner and
+  `autodev providers` use the same order. Log in with `grok login`.
+- **Signed in when:** `XAI_API_KEY` or `GROK_API_KEY` is set, or `$GROK_HOME/auth.json`
+  (default `~/.grok/auth.json`) exists.
 - **Persistent ACP** (default for all three ids when `grok agent --help` mentions `stdio`):
   one `grok agent --always-approve [-m M] --no-leader stdio` per workspace. AutoDev
   authenticates with the API key when one is in the environment, otherwise with grok's
@@ -139,8 +151,6 @@ Gotchas:
 - **MCP timeout:** grok ignores `startup_timeout_sec` in its `config.toml`; only the
   `GROK_MCP_STARTUP_TIMEOUT_SECS` env var works. AutoDev sets it from
   `mcpStartupTimeoutSec` (default 90) unless you already set it.
-- **False "not installed":** `autodev providers` doesn't look in `~/.grok/bin` and ignores
-  `GROK_HOME`, so grok can show as missing or signed out while the loop runs it fine.
 
 ## OpenCode: `opencode-cli`, `opencode-sdk`
 
@@ -165,7 +175,11 @@ Gotchas:
 - Free `opencode/*` models return empty output over raw ACP.
 - An `[ERROR]` line on stdout with exit code 0 is treated as a failed turn.
 - On the per-turn path with `resumeSession` off, every turn creates a new opencode session,
-  which bloats `opencode.db`. Turn resume on for long-running agents.
+  which bloats `opencode.db`. Loops resume by default; only an explicit
+  `resumeSession: false` brings this back.
+- `opencodeTimeout`, `opencodeChunkTimeout` and `opencodeCacheEnabled` are written into the
+  workspace `opencode.json` at loop start when set to a non-default value (see
+  [configuration.md](configuration.md#provider-and-model)).
 
 ## Copilot: `copilot-cli`, `copilot-sdk`
 
@@ -175,16 +189,24 @@ Gotchas:
   `copilotGithubToken` in workspace settings; it is exported as `COPILOT_GITHUB_TOKEN`.
 - **copilot-cli** uses a persistent SDK session by default. With
   `AUTODEV_COPILOT_CLI_PERSISTENT=0` it runs `copilot --autopilot --yolo --allow-all … -p …`
-  per turn, passing the per-workspace MCP config with
+  per turn, passing `--model`, `--name` and the per-workspace MCP config with
   `--additional-mcp-config @.autodev/copilot-mcp.json`.
 - **copilot-sdk** loads `@github/copilot/sdk` from the global npm root and runs a
   `LocalSession` in process.
+- **Model, name and MCP on every path:** the persistent `copilot-cli` session and
+  `copilot-sdk` get the same three things as the per-turn command: `copilotModel` as the
+  model, `sessionName` as the session name, and the servers in `.autodev/copilot-mcp.json`
+  as the session's MCP servers.
 
 Gotchas:
 
-- `copilotModel` is not passed on the SDK path, and persistent `copilot-cli` also skips
-  `sessionName` and the per-workspace MCP config. Set `AUTODEV_COPILOT_CLI_PERSISTENT=0`
-  if you need those with `copilot-cli`.
+- A persistent session (`copilot-cli` persistent, `copilot-sdk`) reads
+  `.autodev/copilot-mcp.json` once, when the session is created; MCP changes apply to the
+  next new session. Only the per-workspace servers are passed, not the global
+  `~/.copilot/mcp-config.json`.
+- `sessionName` applies only when a new session is created. A changed `copilotModel` is
+  applied to the running session (`setSelectedModel`) on the next turn; clearing it keeps
+  the current model.
 - `copilot-sdk` keeps history in memory only; a restart starts a fresh conversation.
 - A free Copilot plan answers "No model available", which is treated as a hard failure.
 

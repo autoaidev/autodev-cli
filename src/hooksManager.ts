@@ -6,7 +6,8 @@ import * as path from 'path';
 //   - Claude Code        → <root>/.claude/settings.json   (PascalCase events)
 //   - Copilot CLI        → <root>/.github/copilot/settings.json (camelCase events)
 // Each hook appends its stdin JSON payload (one event) as a JSONL line to
-// ~/.autodev/hooks-events.jsonl. The task-loop polls that file every 10 s and
+// <workspaceRoot>/.autodev/hooks-events.jsonl (per workspace — the old shared
+// ~/.autodev location was retired in v1.0.72). The task-loop polls that file every 10 s and
 // forwards events via WebSocket.
 //
 // Hooks bodies are Node.js (not Python) — autodev already requires Node.js,

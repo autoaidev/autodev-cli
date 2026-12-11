@@ -9,7 +9,7 @@ import { buildPrompt } from './prompt';
 import { rebuildProfile } from './messageBuilder';
 import { writeMessageFile } from './messageBuilder';
 import { WebhookClient, WebhookEvent, sendDiscordBotMessage } from './webhook';
-import { loadSettingsForRoot, AutodevSettings, hasExplicitSetting, hasExplicitUserSetting, markExplicitSetting, settingsWritePath, mergeSettingsForRoot, whitelistRemoteSettingsUpdate } from './core/settingsLoader';
+import { loadSettingsForRoot, AutodevSettings, applyLoopResumeDefault, settingsWritePath, mergeSettingsForRoot, whitelistRemoteSettingsUpdate } from './core/settingsLoader';
 import { loadControlSpec, isGateActive, runVerify, isMechanicalFailure, matchesAnyGlob, ControlSpec } from './core/controlSpec';
 import { appendJournalRow } from './journal';
 import { IFileWatcher, IDisposable } from './core/adapters';
@@ -692,33 +692,25 @@ export class TaskLoopRunner {
     // hasExplicitUserSetting also discounts a `false` that init/connect/`config set`
     // merely copied from SETTINGS_DEFAULTS into a full-defaults dump (see
     // settingsLoader.isDefaultsDump) — that is migrated to true here, once.
-    if (!hasExplicitUserSetting(root, 'resumeSession')) {
-      if (hasExplicitSetting(root, 'resumeSession')) {
+    {
+      const r = applyLoopResumeDefault(root);
+      settings.resumeSession = r.resumeSession;
+      if (r.migrated) {
         callbacks.log('🔁 Migrating resumeSession=false → true: it was written by a settings dump (init/connect), not set by you. To keep a stateless loop run `autodev config set resumeSession false`.');
       }
-      settings.resumeSession = true;
-      try {
-        const file = settingsWritePath(root);
-        const onDisk = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
-        if (onDisk.resumeSession !== true) {
-          onDisk.resumeSession = true;
-          fs.writeFileSync(file, JSON.stringify(onDisk, null, 2) + '\n', 'utf8');
-          callbacks.log('🔁 Loop mode: defaulting resumeSession=true (one evolving session; set it false in settings to run stateless).');
-        }
-        // Resolved once: from now on the on-disk value is authoritative, so a later
-        // flip back to false (sidebar toggle, `config set`, even via a dump writer)
-        // is honored instead of being migrated again.
-        markExplicitSetting(root, 'resumeSession');
-      } catch { /* non-fatal: in-memory default still applies for this run */ }
+      if (r.wrote) {
+        callbacks.log('🔁 Loop mode: defaulting resumeSession=true (one evolving session; set it false in settings to run stateless).');
+      }
     }
 
     // opencode tuning keys (opencodeTimeout/opencodeChunkTimeout/opencodeCacheEnabled)
     // were only applied by the VS Code sidebar on change; apply them for CLI loops
-    // too. Non-default values only, so a hand-tuned opencode.json is never stripped.
+    // too. Non-default values only, and `onlyPositive` so a 0 here never strips a
+    // hand-tuned timeout/chunkTimeout already in opencode.json.
     if (String(settings.provider).startsWith('opencode')) {
       try {
         if ((settings.opencodeTimeout ?? 0) > 0 || (settings.opencodeChunkTimeout ?? 0) > 0) {
-          ConfigManager.applyOpenCodeTimeoutSettings(root, settings.opencodeTimeout ?? 0, settings.opencodeChunkTimeout ?? 0, callbacks.log);
+          ConfigManager.applyOpenCodeTimeoutSettings(root, settings.opencodeTimeout ?? 0, settings.opencodeChunkTimeout ?? 0, callbacks.log, { onlyPositive: true });
         }
         if (settings.opencodeCacheEnabled) { ConfigManager.applyOpenCodeCacheSettings(root, true, callbacks.log); }
       } catch { /* non-fatal */ }
@@ -2283,7 +2275,7 @@ export class TaskLoopRunner {
       // Decide whether to inline the full profile/pillars in this dispatch.
       // The profile is heavy; on a PERSISTENT/RESUMED session (wantResume) it stays
       // in context from its last injection, so re-sending it every turn is pure
-      // waste — throttle it to every `profileEveryNTasks` turns (default 50). On a
+      // waste — throttle it to every `profileEveryNTasks` turns (default 200). On a
       // STATELESS turn (fresh context each turn, no resume) the agent genuinely
       // needs the protocol every turn, so there it is sent every turn.
       //

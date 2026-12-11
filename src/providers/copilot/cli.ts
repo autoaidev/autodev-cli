@@ -62,8 +62,8 @@ export function buildCopilotCliCommand(
   // Per-workspace MCP config. Copilot's own config file is GLOBAL, so on a box
   // running several agents each sync clobbered the last and every copilot agent
   // wound up driving whichever workspace synced most recently — i.e. operating
-  // the WRONG office character, since the pixel-office entry carries that agent's
-  // bearer token. `--additional-mcp-config @<file>` is per session, so pointing it
+  // the WRONG office character (the pixel-office stdio bridge is per-workspace —
+  // `autodev mcp-operate .` reads that workspace's settings). `--additional-mcp-config @<file>` is per session, so pointing it
   // at a file inside the workspace keeps agents from fighting over one config.
   // (See copilotMcpConfigPath(); the `@` prefix means "read this path".)
   const mcpFlag = mcpConfigFile ? ` --additional-mcp-config ${JSON.stringify(`@${mcpConfigFile}`)}` : '';

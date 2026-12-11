@@ -26,7 +26,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   SETTINGS_DEFAULTS, hasExplicitSetting, hasExplicitUserSetting, isDefaultsDump,
-  loadSettingsForRoot, markExplicitSetting, settingsWritePath,
+  loadSettingsForRoot, markExplicitSetting, settingsWritePath, applyLoopResumeDefault,
   DEPRECATED_SETTINGS, deprecatedSettingWarning,
 } from '../out/core/settingsLoader.js';
 
@@ -47,21 +47,10 @@ function writeRaw(root, raw) {
   fs.writeFileSync(settingsWritePath(root), JSON.stringify(raw, null, 2), 'utf8');
 }
 
-/** The exact decision TaskLoop.init makes at loop start. */
+/** The exact decision TaskLoop.init makes at loop start (the real exported helper). */
 function applyLoopDefault(root) {
-  const settings = loadSettingsForRoot(root);
-  let wrote = false;
-  if (!hasExplicitUserSetting(root, 'resumeSession')) {
-    settings.resumeSession = true;
-    const onDisk = readRaw(root);
-    if (onDisk.resumeSession !== true) {
-      onDisk.resumeSession = true;
-      fs.writeFileSync(settingsWritePath(root), JSON.stringify(onDisk, null, 2) + '\n', 'utf8');
-      wrote = true;
-    }
-    markExplicitSetting(root, 'resumeSession');
-  }
-  return { effective: settings.resumeSession, wrote };
+  const r = applyLoopResumeDefault(root);
+  return { effective: r.resumeSession, wrote: r.wrote, migrated: r.migrated };
 }
 
 // Child CLI env: no inherited TTY/app quirks; never leak anything.
@@ -120,6 +109,24 @@ delete childEnv.ELECTRON_RUN_AS_NODE;
   fs.rmSync(root, { recursive: true, force: true });
 }
 
+// c2. LEGACY .vscode/autodev.json (no canonical file) full dump → migrated, and
+// the canonical file written by the migration carries EVERY key (a one-key
+// canonical file would shadow the legacy one and lose wsUrl/provider).
+{
+  const root = tmp('legacy-vscode');
+  fs.mkdirSync(path.join(root, '.vscode'), { recursive: true });
+  fs.writeFileSync(path.join(root, '.vscode', 'autodev.json'), JSON.stringify({
+    ...SETTINGS_DEFAULTS, provider: 'opencode-cli',
+    wsUrl: 'ws://127.0.0.1:9/ws?token=FAKE_TOKEN_PLACEHOLDER&endpoint=fake-agent',
+  }, null, 2));
+  const r = applyLoopDefault(root);
+  ok(r.effective === true && r.wrote === true && r.migrated === true, 'legacy .vscode file: migrated to true');
+  const after = loadSettingsForRoot(root);
+  ok(after.resumeSession === true && after.provider === 'opencode-cli' && after.wsUrl.includes('endpoint=fake-agent'),
+    'legacy .vscode file: canonical file keeps provider + wsUrl (not shadowed)');
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
 // d. Sparse explicit false → honored.
 {
   const root = tmp('sparse-false');
@@ -161,9 +168,13 @@ delete childEnv.ELECTRON_RUN_AS_NODE;
     ok(!(live in DEPRECATED_SETTINGS), `deprecated: ${live} is wired, not deprecated`);
   }
   const root = tmp('init-profile');
-  execFileSync(process.execPath, [cliJs, 'init', root, '--no-hooks', '--profile', 'docs/MY_PROFILE.md'], { env: childEnv, stdio: 'pipe' });
+  // A relative --profile is resolved against the caller's cwd (not the workspace).
+  const callerCwd = tmp('init-caller');
+  execFileSync(process.execPath, [cliJs, 'init', root, '--no-hooks', '--profile', 'docs/MY_PROFILE.md'], { env: childEnv, stdio: 'pipe', cwd: callerCwd });
   const raw = readRaw(root);
-  ok(Array.isArray(raw.customProfileRefs) && raw.customProfileRefs.includes('docs/MY_PROFILE.md'), 'init --profile: path added to customProfileRefs');
+  ok(Array.isArray(raw.customProfileRefs) && raw.customProfileRefs.includes(path.join(callerCwd, 'docs', 'MY_PROFILE.md')),
+    'init --profile: path (resolved against the caller cwd) added to customProfileRefs');
+  fs.rmSync(callerCwd, { recursive: true, force: true });
   fs.rmSync(root, { recursive: true, force: true });
 }
 

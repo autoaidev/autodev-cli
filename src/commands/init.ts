@@ -97,7 +97,7 @@ export function runInit(workspacePath: string | undefined, opts: InitOpts): void
         const cur = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
         if (opts.git === true)         { cur.gitEnabled = true; }
         if (opts.fileBrowser === true) { cur.enableFileBrowser = true; }
-        if (opts.profile)              { cur.profilePath = opts.profile; addProfileRef(cur, opts.profile); }
+        if (opts.profile)              { cur.profilePath = opts.profile; addProfileRef(cur, path.resolve(process.cwd(), opts.profile)); }
         writeFileSecure(configPath, JSON.stringify(cur, null, 2));
         log.gray(`Patched ${configPath} with customization toggles`);
       } catch { /* ignore */ }
@@ -124,7 +124,7 @@ export function runInit(workspacePath: string | undefined, opts: InitOpts): void
     // Apply customization toggles last so they win over legacy values.
     if (opts.git === true)         { settings.gitEnabled = true; }
     if (opts.fileBrowser === true) { settings.enableFileBrowser = true; }
-    if (opts.profile)              { settings.profilePath = opts.profile; addProfileRef(settings, opts.profile); }
+    if (opts.profile)              { settings.profilePath = opts.profile; addProfileRef(settings, path.resolve(process.cwd(), opts.profile)); }
     if (opts.sessionName)          { settings.sessionName = opts.sessionName; }
     // Never persist a defaulted resumeSession:false — on disk it looks explicit
     // and blocks the loop's resumeSession=true default (opencode.db explosion).

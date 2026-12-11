@@ -2,10 +2,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Command } from 'commander';
 import { log } from '../logger';
-import { AutodevSettings, SETTINGS_DEFAULTS, loadSettingsForRoot } from '../core/settingsLoader';
+import { AutodevSettings, SETTINGS_DEFAULTS, loadSettingsForRoot, markExplicitSetting, deprecatedSettingWarning, omitDefaultedKeys, readRawSettings } from '../core/settingsLoader';
 import { writeFileSecure } from '../core/secureFile';
 import { maskSettingValue, maskSettings, formatSettingValue } from '../core/redactSecrets';
 import { coerceSettingValue } from '../core/settingsCoerce';
+import { PROVIDERS } from '../providers';
 import { loadUserConfig, userConfigPath } from '../core/userConfig';
 
 function configPath(cwd: string): string {
@@ -22,10 +23,16 @@ function configWritePath(cwd: string): string {
   return path.join(cwd, '.autodev', 'settings.json');
 }
 
-function saveSettings(cwd: string, settings: AutodevSettings): void {
+function saveSettings(cwd: string, settings: AutodevSettings, setKey?: string): void {
   const file = configWritePath(cwd);
   const dir  = path.dirname(file);
   if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
+  // `settings` is a full {...SETTINGS_DEFAULTS, ...raw} dump: don't plant a
+  // defaulted resumeSession:false the loop would mistake for explicit — but the
+  // key the user is setting right now always counts as present.
+  const raw = readRawSettings(cwd);
+  if (setKey) { raw[setKey] = (settings as unknown as Record<string, unknown>)[setKey]; }
+  omitDefaultedKeys(settings, raw);
   // settings.json holds serverApiKey + the wsUrl token — write owner-only.
   writeFileSecure(file, JSON.stringify(settings, null, 2) + '\n');
 }
@@ -85,8 +92,25 @@ export function configCommand(program: Command): void {
         return;
       }
 
+      // Provider ids are an enum: reject typos up front (start/resume validate too,
+      // but only at run time). fallbackProvider may be '' (disabled).
+      if (key === 'provider' || key === 'fallbackProvider') {
+        const v = String(res.value).trim();
+        res.value = v;
+        if (!(v === '' && key === 'fallbackProvider') && !(v in PROVIDERS)) {
+          log.error(`Invalid value for "${key}": unknown provider "${v}". Valid: ${Object.keys(PROVIDERS).join(', ')}`);
+          process.exit(1);
+          return;
+        }
+      }
+
       (settings as unknown as Record<string, unknown>)[key] = res.value;
-      saveSettings(cwd, settings);
+      saveSettings(cwd, settings, key);
+      // Record that the USER chose this value, so the loop-start resumeSession
+      // migration (and any future defaulted-key heuristics) never overrides it.
+      markExplicitSetting(cwd, key);
+      const dep = deprecatedSettingWarning(key);
+      if (dep) { log.warn(dep); }
       // Never echo a secret back (serverApiKey, wsUrl ?token=, passwords, …).
       log.success(`Set ${key} = ${maskSettingValue(key, res.value)}`);
     });

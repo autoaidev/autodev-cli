@@ -20,8 +20,13 @@ defaults". The legacy location `.vscode/autodev.json` is still read when
 When `wsUrl` is set, `serverBaseUrl`, `serverApiKey` and `webhookSlug` are always derived
 from it (`?token=` → `serverApiKey`, `?endpoint=` → `webhookSlug`).
 
-Edit with `autodev config set <key> <value>` (scalars only; see
-[commands.md](commands.md#autodev-config-path)) or by hand.
+Edit with `autodev config set <key> <value>` (the value is parsed by the key's type,
+including arrays and objects; see [commands.md](commands.md#autodev-config-path)) or by
+hand. `autodev config` prints the merged settings with secrets masked.
+
+`config set` also adds the key to an `_explicit` list in the file. That list marks values
+you chose, as opposed to defaults a tool copied into the file; the loop's `resumeSession`
+default (below) reads it. Don't delete `_explicit`.
 
 ### Loop
 
@@ -36,12 +41,12 @@ Edit with `autodev config set <key> <value>` (scalars only; see
 | `maxTaskAttempts` | `3` | Turns without the task being checked off before it is force-marked done; `0` = never |
 | `maxProviderRetries` | `10` | Retries (with backoff) after a provider hard failure |
 | `maxStrandRetries` | `3` | Resets of a stranded `[~]` task before it is marked blocked |
-| `resumeSession` | `false` | Continue the previous provider session each turn (see [providers.md](providers.md#sessions)) |
+| `resumeSession` | `false` (one-shot), `true` (loop) | Continue the previous provider session each turn. Loop agents (`start`, `office`) use `true` unless you set it. See [providers.md](providers.md#sessions) |
 | `resetSessionEveryNTurns` | `0` | With resume on: write `SUMMARY.md` and start a fresh session every N tasks |
 | `sessionName` | `""` | Display name: opencode `--title`, copilot `--name`, shown in the office |
 | `autoStartLoop` | `false` | The VS Code extension starts the loop on open; `connect` sets it to `true` |
-| `taskCheckInMinutes` | `20` | In the schema; not read by the CLI |
-| `profilePath` | `""` | Set by `init --profile`; not otherwise read by the CLI |
+| `taskCheckInMinutes` | `20` | Minutes without provider activity during a task before the loop sends one check-in reminder; `0`, negative or invalid = 15 |
+| `profilePath` | `""` | Deprecated and not read. `init --profile` still writes it, but the path takes effect through `customProfileRefs` |
 
 ### Periodic actions and profile
 
@@ -54,7 +59,7 @@ Edit with `autodev config set <key> <value>` (scalars only; see
 | `skillEveryNTasks` / `memoryEveryNTasks` / `summaryEveryNTasks` | `0` | Skill, memory and summary prompts every N tasks |
 | `profileEveryNTasks` | `200` | Re-send the agent profile on resumed sessions every N tasks |
 | `enabledProfileSections` | `[]` | Profile sections to include; empty = all |
-| `customProfileRefs` | `[]` | Extra `@path` references appended to the profile |
+| `customProfileRefs` | `[]` | Extra `@path` references appended to the profile (`PROGRAM.md`); `init --profile <path>` adds to it |
 
 `0` disables an `…EveryNTasks` action.
 
@@ -68,7 +73,14 @@ Edit with `autodev config set <key> <value>` (scalars only; see
 | `copilotGithubToken` | `""` | **Secret.** GitHub token, exported as `COPILOT_GITHUB_TOKEN` |
 | `mcpStartupTimeoutSec` | `90` | MCP server startup timeout passed to providers |
 | `cozempicAutoInit` | `false` | Run `cozempic init` for Claude workspaces |
-| `opencodeCacheEnabled`, `opencodeTimeout`, `opencodeChunkTimeout` | `false`, `0`, `0` | In the schema; not read by the CLI |
+| `opencodeTimeout`, `opencodeChunkTimeout` | `0`, `0` | opencode HTTP and chunk timeouts in ms; `0` = opencode's default. See below |
+| `opencodeCacheEnabled` | `false` | Set `setCacheKey` in opencode's provider options. See below |
+
+For opencode runners, the loop writes non-default values of the three `opencode…` keys into
+`provider.<name>.options` (`timeout`, `chunkTimeout`, `setCacheKey`) of every provider
+section already in the workspace `opencode.json`, at loop start. The VS Code sidebar does
+the same when you change them. Setting a key back to `0`/`false` with the CLI does not
+remove a value written earlier; edit `opencode.json` to remove it.
 
 ### Office binding
 
@@ -105,7 +117,7 @@ The office can change only `mcpUpdateEnabled` and `skillUpdateEnabled` remotely 
 | Key | Default | Meaning |
 |---|---|---|
 | `discordToken`, `discordChannelId`, `discordOwners` | `""` | Discord notifications and commands; all three are needed. `discordToken` is a secret |
-| `disabledBuiltinMcp` | `[]` | Built-in MCP servers to drop (only `pixel-office` can actually be disabled) |
+| `disabledBuiltinMcp` | `[]` | Built-in MCP servers to drop. Only `pixel-office` (and optional catalog built-ins) can be disabled; the core servers are always on. Set by `mcp disable` and by `deprovision` on a bound workspace |
 | `mcpServers` | `{}` | Legacy; migrated into `.mcp.json` on the next sync |
 
 Inbound e-mail tasks are configured through the `env` of a `zerolib-email` entry in
@@ -126,7 +138,8 @@ no allowed senders, nothing is accepted.
 | `workspaceLegacyRoots` | desktop app | Older roots still searched for existing offices; never used for new ones |
 
 The CLI reads `workspaceRoot` and `workspaceLegacyRoots` but never writes them. `login`
-and `defaults` keep keys they don't own.
+and `defaults` keep keys they don't own. `autodev config --user` prints this file with
+`token` masked.
 
 ```json
 {
@@ -189,8 +202,8 @@ without the marker is refused.
 
 | Var | Default | Meaning |
 |---|---|---|
-| `GROK_HOME` | `~/.grok` | Grok data dir (sessions, auth) |
-| `GROK_BIN` | `grok` on PATH, else `~/.grok/bin/grok` | Grok binary |
+| `GROK_HOME` | `~/.grok` | Grok data dir (sessions, `auth.json`, `bin/grok`) |
+| `GROK_BIN` | `$GROK_HOME/bin/grok`, else `~/.grok/bin/grok`, else `grok` on PATH | Grok binary. When set, it wins over all of those. `autodev providers` uses the same order |
 | `TMUX_BIN` | `tmux` | tmux binary for `grok-tui` |
 | `XAI_API_KEY`, `GROK_API_KEY` | | API-key auth (otherwise grok's cached login) |
 | `GROK_MCP_STARTUP_TIMEOUT_SECS` | from `mcpStartupTimeoutSec` | Kept if you already set it |
@@ -265,7 +278,8 @@ The workspace also gets provider files that AutoDev manages: `.mcp.json`,
    run as a real task). Kept unless `--force`.
 3. `.autodev/settings.json`: all defaults plus `provider`, `hooksEnabled: true`, values
    from a legacy `.vscode/autodev.json`, and the `--git`/`--file-browser`/`--profile`/
-   `--session-name` flags.
+   `--session-name` flags. `resumeSession` is left out (unless the legacy file had it),
+   so the loop's default applies.
 4. Claude hooks in `.claude/settings.json` and Copilot hooks in
    `.github/copilot/settings.json` (unless `--no-hooks`).
 5. Missing `.gitignore` entries (below).

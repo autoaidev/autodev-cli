@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
 import { execSync } from 'child_process';
-import { parseTodo, pickNextTask, countRemaining, Task, pruneTodoToArchive, shortId, stableTaskId } from './todo';
+import { parseTodo, pickNextTask, countRemaining, Task, pruneTodoToArchive, shortId, stableIdForLine } from './todo';
 import { todoWriter } from './todoWriteManager';
 import { buildPrompt } from './prompt';
 import { rebuildProfile } from './messageBuilder';
@@ -15,8 +15,11 @@ import { appendJournalRow } from './journal';
 import { IFileWatcher, IDisposable, IProcessLauncher } from './core/adapters';
 import {
   TaskEnqueuer, LoopControl, EnqueueOptions, EnqueueResult, SteerOptions, CancelResult, LoopSnapshot,
-  LifecycleListener, DeliveredListener, SteerDeliveredListener,
+  LifecycleListener, DeliveredListener, SteerDeliveredListener, SteerAcceptedListener,
 } from './core/loopControl';
+import { HarnessEngine, HarnessHandle, MirroredMap, MirroredSet, harnessEngineEnabled } from './harness/engine';
+import { writeCurrentTurn } from './harness/currentTurn';
+import type { TurnOutcome } from './harness/types';
 import { TaskTombstones } from './core/taskTombstones';
 import { isKnownSlashCommand } from './core/commands';
 import { providerRegistry } from './providers/base/ProviderRegistry';
@@ -341,6 +344,13 @@ export interface LoopCallbacks {
    * `providerRegistry.get(active).cancel?.(root, log)`, then `launcher.killActive?.()`.
    */
   cancelProviderTurn?: (root: string, log: (msg: string) => void) => Promise<boolean>;
+  /**
+   * `autodev start --todo <file>`: the TODO file for THIS run. Overrides
+   * settings.todoPath in memory only (never written to settings.json).
+   */
+  todoPath?: string;
+  /** Called each time start() created the harness engine for this run (P2 attaches here). */
+  onHarness?: (h: HarnessHandle) => void;
 }
 
 /** One running-task cancel in flight (§3.5). Exactly one at a time. */
@@ -471,12 +481,12 @@ export class TaskLoopRunner implements LoopControl {
   private _lastCompactTime = 0;
   /** Dispatch attempt counter per task key (id or text). After 3 failed attempts the
    *  loop force-marks the task done so it doesn't block the queue indefinitely. */
-  private _taskAttempts = new Map<string, number>();
+  private _taskAttempts: Map<string, number> = new MirroredMap((k, v) => this._mirror('loopAttempts', k, v));
   /** Task keys (id or text) flagged as provider hard-failures this session.
    *  These must NOT be auto-completed by the give_up / stranded-[~] heuristics —
    *  a blocked task stays [~] + reported failed until it is retried. Cleared when
    *  a fresh [ ] dispatch of the same task begins (provider presumably recovered). */
-  private _blockedTasks = new Set<string>();
+  private _blockedTasks: Set<string> = new MirroredSet((k, v) => this._mirror('blocked', k, v));
   /** Per-task PROVIDER hard-failure retry counter (id or text). Distinct from
    *  _taskAttempts (which counts turns that RAN but did not mark the task done).
    *  A transient hard-failure (token blip / timeout / watchdog no-output / crash
@@ -485,26 +495,26 @@ export class TaskLoopRunner implements LoopControl {
    *  reported failed/blocked. Reset when the task completes or gets a fresh
    *  [ ] dispatch. `reauth_required` is never counted here (it has its own
    *  pause/resume path). */
-  private _hardFailAttempts = new Map<string, number>();
+  private _hardFailAttempts: Map<string, number> = new MirroredMap((k, v) => this._mirror('hardFailAttempts', k, v));
   /** Task keys queued for a provider-hard-failure RETRY: left [~] in-progress
    *  and NON-blocked so the loop re-dispatches them (rather than the
    *  stranded-[~] cleanup auto-marking them done). Consumed when the loop
    *  re-picks the task for re-dispatch. */
-  private _pendingRetry = new Set<string>();
+  private _pendingRetry: Set<string> = new MirroredSet((k, v) => this._mirror('pendingRetry', k, v));
   /** Per-task STRAND counter (id or text). Incremented each time the CLI exits
    *  leaving this task `[~]` in-progress without completing it. While ≤
    *  maxStrandRetries the task is reset to pending `[ ]` and re-attempted; past
    *  the ceiling it is promoted to _blockedTasks (needs-attention) and NEVER
    *  marked done. Advances purely in-memory BEFORE any TODO.md write so a
    *  locked/unwritable TODO.md can never flood the stranded sweep. */
-  private _strandCount = new Map<string, number>();
+  private _strandCount: Map<string, number> = new MirroredMap((k, v) => this._mirror('strandCount', k, v));
   /** Per-task CONSECUTIVE no-progress-turn counter (id or text). A grok/opencode
    *  turn that ends with no TODO checkbox transition AND no workspace file change
    *  ("ACK-without-doing") increments this; after maxNoProgressTurns() the task
    *  is promoted to _blockedTasks (needs-attention, NEVER done) and the loop
    *  stops re-nudging it. Reset to 0 on any real progress (a moved checkbox or a
    *  changed file). */
-  private _noProgressCount = new Map<string, number>();
+  private _noProgressCount: Map<string, number> = new MirroredMap((k, v) => this._mirror('noProgressCount', k, v));
   /** Counts completed tasks since the last auto-compact run. */
   private _autoCompactCounter = 0;
   /** Counts completed tasks since the last session reset. */
@@ -559,6 +569,14 @@ export class TaskLoopRunner implements LoopControl {
   private _resumeDispatch: { taskId: string; text: string; steerId: string; onDelivered?: () => void } | null = null;
   /** Upper bound on waiting for the provider to confirm a cancelled turn ended. */
   cancelTimeoutMs = 35_000;
+  private readonly _steerAcceptedListeners = new Set<SteerAcceptedListener>();
+  // ── harness engine (src/harness/engine.ts) — one per start(), null when disabled ──
+  private _engine: HarnessEngine | null = null;
+  private readonly _harnessListeners = new Set<(h: HarnessHandle) => void>();
+  /** Outcome the next turn.ended reports (hard-fail classification); reset per turn. */
+  private _turnOutcome: TurnOutcome | undefined;
+  /** Bus-mode office forwarder unsubscribe (hookForwarder: 'bus'). */
+  private _busForwarderUnsub: (() => void) | null = null;
 
   get state(): LoopState { return this._state; }
   /** Id of the task whose turn is currently in flight, if any. */
@@ -567,6 +585,28 @@ export class TaskLoopRunner implements LoopControl {
   get control(): LoopControl { return this; }
   get currentTask(): string | undefined { return this._currentTask; }
   get resumeAt(): Date | undefined { return this._resumeAt; }
+  /**
+   * The live harness engine of the running loop ({engine, bus, registry,
+   * control}), or null when the loop is not running / the engine is disabled
+   * (AUTODEV_HARNESS_ENGINE=0). Transports attach here.
+   */
+  get harness(): HarnessHandle | null {
+    const e = this._engine;
+    return e && !e.closed ? e.handle : null;
+  }
+  /** Called with the handle each time a start() creates its engine. Returns an unsubscribe fn. */
+  onHarness(listener: (h: HarnessHandle) => void): () => void {
+    this._harnessListeners.add(listener);
+    return () => { this._harnessListeners.delete(listener); };
+  }
+  private _liveEngine(): HarnessEngine | null {
+    const e = this._engine;
+    return e && !e.closed ? e : null;
+  }
+  /** G2: mirror a per-task counter into the registry (write-through; never read back yet). */
+  private _mirror(field: 'loopAttempts' | 'blocked' | 'hardFailAttempts' | 'pendingRetry' | 'strandCount' | 'noProgressCount', key: string, value: number | boolean | undefined): void {
+    this._engine?.mirror(field, key, value);
+  }
 
   // ── git primitives for the verify_and_keep gate ───────────────────────────
   // Only ever called on gate-active paths (CONTROL.md present). All swallow
@@ -740,6 +780,7 @@ export class TaskLoopRunner implements LoopControl {
     this._setState('running');
 
     const settings = loadSettingsForRoot(callbacks.workspaceRoot);
+    if (callbacks.todoPath) settings.todoPath = callbacks.todoPath;
     // Honor the runtime `-p <provider>` flag when reporting presence. The SDK
     // resolves the EFFECTIVE provider (explicit `-p` option → settings.json →
     // 'claude-tui' default) and exposes it via getActiveProvider(), but
@@ -985,6 +1026,12 @@ export class TaskLoopRunner implements LoopControl {
 
     const todoPath = settings.todoPath || path.join(root, 'TODO.md');
 
+    // Harness engine (HookBus + TaskRegistry) — live for the whole run, BEFORE the
+    // WS forwarder and the provider start, so every hook line / lifecycle frame of
+    // this run is seen. Adopts TODO.md (a stranded [~] → interrupted → queued) and
+    // writes stable ids back to id-less lines (same ids the dispatch backfill uses).
+    await this._startEngine(root, todoPath, settings, callbacks);
+
     // Seed Discord cursor to ignore history before the loop started
     if (this._discordPoller) {
       await this._discordPoller.initialize();
@@ -1101,6 +1148,7 @@ export class TaskLoopRunner implements LoopControl {
     this._stopPollers();
     this._enqueuer.stop();
     this._clearCurrentTask();
+    this._closeEngine();
     this._webhook = null;
     this._discordPoller = null;
     this._discordGateway?.destroy();
@@ -1109,6 +1157,42 @@ export class TaskLoopRunner implements LoopControl {
     if (this._emailPoller) { void this._emailPoller.dispose(); this._emailPoller = null; }
     this._setState('idle');
     callbacks.log('Task loop stopped');
+  }
+
+  /** Create this run's harness engine (no-op when disabled). Never throws. */
+  private async _startEngine(root: string, todoPath: string, settings: AutodevSettings, callbacks: LoopCallbacks): Promise<void> {
+    this._closeEngine();
+    if (!harnessEngineEnabled()) { return; }
+    let engine: HarnessEngine;
+    try {
+      engine = new HarnessEngine({
+        root,
+        control: this,
+        todoPath: () => this._todoFile() || todoPath,
+        loopView: () => ({ state: this._state, current_task_id: this._currentTaskId ?? null }),
+        provider: () => { try { return this._cb?.getActiveProvider?.() ?? this._settings?.provider ?? null; } catch { return this._settings?.provider ?? null; } },
+        model: () => { try { return this._settings ? (resolveConfiguredModel(this._settings) ?? null) : null; } catch { return null; } },
+        officeBound: () => !!this._webhook,
+        maxAttempts: settings.maxTaskAttempts ?? 3,
+        log: (m) => callbacks.log(m),
+      });
+    } catch (err) {
+      callbacks.log(`⚠️ harness engine failed to start (continuing without it): ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+    this._engine = engine;
+    await engine.adoptTodo({ startup: true, writeBack: true });
+    engine.refreshAgentState();
+    const h = engine.handle;
+    for (const l of [...this._harnessListeners]) { try { l(h); } catch (e) { callbacks.log(`harness listener threw: ${e}`); } }
+    try { callbacks.onHarness?.(h); } catch (e) { callbacks.log(`onHarness threw: ${e}`); }
+  }
+
+  /** Close this run's engine (flushes tasks.json, closes the bus it created). Idempotent. */
+  private _closeEngine(): void {
+    const e = this._engine;
+    this._engine = null;
+    if (e) { try { e.close(); } catch { /* ignore */ } }
   }
 
   /**
@@ -1862,6 +1946,7 @@ export class TaskLoopRunner implements LoopControl {
     const id = opts.id || `steer-${crypto.randomBytes(6).toString('hex')}`;
     const running = this._currentTaskId;
     if (opts.mode === 'interrupt' && running && !this._cancel && (!opts.taskId || opts.taskId === running)) {
+      this._emitSteerAccepted(id, 'interrupt', 'live');
       this._beginCancel(running, 'interrupted', { text: clean, steerId: id, onDelivered: opts.onDelivered });
       return { id, delivery: 'live' };
     }
@@ -1945,6 +2030,12 @@ export class TaskLoopRunner implements LoopControl {
     return this._enqueuer.onDelivered(listener);
   }
 
+  /** Fired when the loop accepted a steer (any path), before steer-delivered. */
+  onSteerAccepted(listener: SteerAcceptedListener): () => void {
+    this._steerAcceptedListeners.add(listener);
+    return () => { this._steerAcceptedListeners.delete(listener); };
+  }
+
   /** Fired when a steer is delivered (any path, office steers included). */
   onSteerDelivered(listener: SteerDeliveredListener): () => void {
     this._steerDeliveredListeners.add(listener);
@@ -1965,8 +2056,19 @@ export class TaskLoopRunner implements LoopControl {
       try { onDelivered?.(); } finally { if (delivery === null) { pending = true; } else { emit(); } }
     };
     delivery = await this._handleSteer(text, ack, id);
+    // steer.accepted strictly before steer.delivered (an ack that fired inside
+    // _handleSteer is held in `pending` until here).
+    if (delivery !== 'dropped') { this._emitSteerAccepted(id ?? '', mode, delivery); }
     if (pending) { emit(); }
     return delivery;
+  }
+
+  private _emitSteerAccepted(id: string, mode: 'queue' | 'interrupt', delivery: SteerReceipt['delivery']): void {
+    if (!this._steerAcceptedListeners.size) { return; }
+    const ev = { id, mode, delivery, task_id: this._currentTaskId ?? null };
+    for (const l of [...this._steerAcceptedListeners]) {
+      try { l(ev); } catch (err) { this._cb?.log(`steer accepted listener threw: ${err}`); }
+    }
   }
 
   private _emitSteerDelivered(id: string, mode: 'queue' | 'interrupt', delivery: SteerReceipt['delivery']): void {
@@ -2198,26 +2300,31 @@ export class TaskLoopRunner implements LoopControl {
     this._turnSeq++;
     // An id-less (watched) task still gets a turn so the file is never stale.
     this._currentTurnId = `t-${this._turnSeq}`;
-    this._writeCurrentTurn(id, this._currentTurnId);
+    this._turnOutcome = undefined;
+    // ONE writer of current-turn.json: the engine's HookBus (turn.started +
+    // the file); without an engine, the same currentTurn.ts writer directly.
+    const engine = this._liveEngine();
+    if (engine) {
+      engine.beginTurn({ task_id: id, turn_id: this._currentTurnId, attempt: id ? this._taskAttempts.get(id) : undefined });
+    } else if (this._workspaceRoot) {
+      writeCurrentTurn(this._workspaceRoot, { task_id: id, turn_id: this._currentTurnId });
+    }
   }
 
-  /** The turn ended: current-turn.json → `{task_id:null, turn_id:null}`. */
-  private _endTurn(): void {
+  /**
+   * The turn ended: turn.ended{outcome} + current-turn.json → `{task_id:null,
+   * turn_id:null}`. Outcome: the explicit one, else the hint a hard-fail left,
+   * else `cancelled` while a cancel/interrupt is in flight, else the provider's
+   * own Stop hint / `end_turn` (decided by the bus).
+   */
+  private _endTurn(outcome?: TurnOutcome): void {
     if (this._currentTurnId === null) { return; }
     this._currentTurnId = null;
-    this._writeCurrentTurn(null, null);
-  }
-
-  private _writeCurrentTurn(taskId: string | null, turnId: string | null): void {
-    const root = this._workspaceRoot;
-    if (!root) { return; }
-    try {
-      const file = path.join(root, CURRENT_TURN_FILE);
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ task_id: taskId, turn_id: turnId }), 'utf8');
-      fs.renameSync(tmp, file);
-    } catch { /* best-effort */ }
+    const o = outcome ?? this._turnOutcome ?? (this._cancel ? 'cancelled' : undefined);
+    this._turnOutcome = undefined;
+    const engine = this._liveEngine();
+    if (engine) { engine.endTurn(o); }
+    else if (this._workspaceRoot) { writeCurrentTurn(this._workspaceRoot, null); }
   }
 
   /**
@@ -2228,10 +2335,8 @@ export class TaskLoopRunner implements LoopControl {
     if (task.id) { return task; }
     // Occurrence = identical lines above it, so duplicate texts get distinct ids;
     // bump past any id already in the file (an earlier duplicate adopted it).
-    let occurrence = tasks.filter(t => t.line < task.line && t.text === task.text).length;
-    const taken = new Set(tasks.map(t => t.id).filter((x): x is string => !!x));
-    let id = stableTaskId(task.text, occurrence);
-    while (taken.has(id)) { id = stableTaskId(task.text, ++occurrence); }
+    // ONE function shared with the harness registry's adoption (todo.ts).
+    const id = stableIdForLine(tasks, task);
     const ok = await todoWriter.assignId(todoPath, task, id).catch(() => false);
     if (!ok) { this._cb?.log(`⚠️ Could not write task id ${id} back to TODO.md (tracking it in memory only)`); }
     return { ...task, id };
@@ -2356,6 +2461,15 @@ export class TaskLoopRunner implements LoopControl {
       };
       stampForwarderLock();
 
+      // Flag (settings.hookForwarder, default 'poll' — decision Q6): forward from
+      // the HookBus instead of the 10 s poll. Falls back to the poll when the loop
+      // runs without a harness engine.
+      const busEngine = this._settings?.hookForwarder === 'bus' ? this._liveEngine() : null;
+      if (busEngine) {
+        this._startBusForwarder(busEngine, stampForwarderLock, HOOKS_DEDUPE_WINDOW_MS);
+        return;
+      }
+
       const hooksInterval = setInterval(() => {
         if (this._state !== 'running') { return; }
         stampForwarderLock();
@@ -2388,42 +2502,95 @@ export class TaskLoopRunner implements LoopControl {
             this._hookLineSeen.set(hash, now);
             try {
               const ev = JSON.parse(line);
-              // Inject session name (workspace folder) so pixel office can display it
-              if (sessionName) { ev._session_name = sessionName; }
-              // claude-cli start path fires no token-bearing hook — usage lives
-              // only in the session transcript this hook references. Tail it for
-              // the latest message.usage so we can attach per-task tokens below
-              // (cheap: offset-guarded, reads only newly-appended bytes).
-              const tp = (ev && typeof ev === 'object') ? (ev as Record<string, unknown>)['transcript_path'] : undefined;
-              if (typeof tp === 'string' && tp) { this._tailClaudeUsageFromTranscript(tp); }
-              // Redact secrets from the whole hook object (tool_input/tool_response/
-              // assistant narration/file contents) before it leaves the machine —
-              // this stream is stored + rendered in the office feed/chat.
-              const data = redactDeep(ev) as Record<string, unknown>;
-              // Additive usage + model signal (mirrors mcpOperate.ts:965-966 — the
-              // server's HookEventNormalizer reads data.usage → Agent.usage, data.model
-              // → Agent.model). Attach the latest usage a provider surfaced for this
-              // root (opencode ACP/SDK, copilot SDK) ONLY when present and the frame
-              // doesn't already carry its own; else fall back to the Claude usage we
-              // tailed from the transcript. Grok yields neither → the field is simply
-              // omitted (never a zero-filled frame). Usage values only; nothing logged.
-              if (data && typeof data === 'object' && data['usage'] === undefined) {
-                const lu = this._workspaceRoot ? getLatestUsage(this._workspaceRoot) : undefined;
-                if (lu) {
-                  data['usage'] = lu.usage;
-                  if (lu.model && data['model'] === undefined) { data['model'] = lu.model; }
-                } else if (this._claudeLastUsage) {
-                  data['usage'] = this._claudeLastUsage;
-                  if (this._claudeLastModel && data['model'] === undefined) { data['model'] = this._claudeLastModel; }
-                }
-              }
-              this._webhookPoller!.sendFrame({ type: 'hook_event', data });
+              this._forwardHookObject(ev, sessionName);
             } catch { /* skip malformed lines */ }
           }
         } catch { /* ignore read errors */ }
       }, 10_000);
       this._pollerIntervals.push(hooksInterval);
     }
+  }
+
+  /**
+   * Ship ONE hook line object to the office as a `hook_event` frame (shared by
+   * the 10 s poll forwarder and the bus forwarder): session name, Claude
+   * transcript usage tail, redaction, usage/model attach. Mutates `ev`.
+   */
+  private _forwardHookObject(ev: Record<string, unknown>, sessionName: string | undefined): void {
+    // Inject session name (workspace folder) so pixel office can display it
+    if (sessionName) { ev._session_name = sessionName; }
+    // claude-cli start path fires no token-bearing hook — usage lives
+    // only in the session transcript this hook references. Tail it for
+    // the latest message.usage so we can attach per-task tokens below
+    // (cheap: offset-guarded, reads only newly-appended bytes).
+    const tp = (ev && typeof ev === 'object') ? (ev as Record<string, unknown>)['transcript_path'] : undefined;
+    if (typeof tp === 'string' && tp) { this._tailClaudeUsageFromTranscript(tp); }
+    // Redact secrets from the whole hook object (tool_input/tool_response/
+    // assistant narration/file contents) before it leaves the machine —
+    // this stream is stored + rendered in the office feed/chat.
+    const data = redactDeep(ev) as Record<string, unknown>;
+    // Additive usage + model signal (mirrors mcpOperate.ts:965-966 — the
+    // server's HookEventNormalizer reads data.usage → Agent.usage, data.model
+    // → Agent.model). Attach the latest usage a provider surfaced for this
+    // root (opencode ACP/SDK, copilot SDK) ONLY when present and the frame
+    // doesn't already carry its own; else fall back to the Claude usage we
+    // tailed from the transcript. Grok yields neither → the field is simply
+    // omitted (never a zero-filled frame). Usage values only; nothing logged.
+    if (data && typeof data === 'object' && data['usage'] === undefined) {
+      const lu = this._workspaceRoot ? getLatestUsage(this._workspaceRoot) : undefined;
+      if (lu) {
+        data['usage'] = lu.usage;
+        if (lu.model && data['model'] === undefined) { data['model'] = lu.model; }
+      } else if (this._claudeLastUsage) {
+        data['usage'] = this._claudeLastUsage;
+        if (this._claudeLastModel && data['model'] === undefined) { data['model'] = this._claudeLastModel; }
+      }
+    }
+    this._webhookPoller!.sendFrame({ type: 'hook_event', data });
+  }
+
+  /**
+   * `hookForwarder: 'bus'` — the office forwarder as a HookBus subscriber
+   * (docs/HARNESS-API-PLAN.md §4.5, Q6; default stays the 10 s poll). Every line
+   * the bus records or tails is forwarded at once (no 10 s latency), with the
+   * same per-line treatment as the poll path. Keeps the two jobs of the poll tick:
+   * heartbeating hook-forwarder.lock (so an mcp-operate bridge in this workspace
+   * does not forward too) and the Claude transcript usage tail (per line). The
+   * harness-only line keys (seq, _hb, _task_id, _turn_id) stay on the frame
+   * exactly as they do on the poll path (additive; the office ignores them).
+   * Lifecycle frames are never forwarded as hook_event (they ride the A2A frames).
+   * Lines are forwarded while the loop runs or is paused (the poll path stalls
+   * while paused and catches up on resume).
+   */
+  private _startBusForwarder(engine: HarnessEngine, stampForwarderLock: () => void, dedupeWindowMs: number): void {
+    const MAX_SEEN = 5_000;
+    stampForwarderLock();
+    const live = (): boolean => this._state === 'running' || this._state === 'paused';
+    this._busForwarderUnsub = engine.bus.onRawLine((line, json) => {
+      if (!this._webhookPoller || !live()) { return; }
+      const now = Date.now();
+      const hash = crypto.createHash('sha1').update(json).digest('hex');
+      const seenAt = this._hookLineSeen.get(hash);
+      if (seenAt !== undefined && now - seenAt <= dedupeWindowMs) { return; }
+      this._hookLineSeen.set(hash, now);
+      while (this._hookLineSeen.size > MAX_SEEN) {
+        const k = this._hookLineSeen.keys().next().value as string | undefined;
+        if (k === undefined) { break; }
+        this._hookLineSeen.delete(k);
+      }
+      const sessionName = (this._settings?.sessionName && this._settings.sessionName.trim())
+        || (this._workspaceRoot ? path.basename(this._workspaceRoot) : undefined);
+      try { this._forwardHookObject({ ...line }, sessionName); } catch { /* never break the bus */ }
+    });
+    const iv = setInterval(() => {
+      if (!live()) { return; }
+      stampForwarderLock();
+      const now = Date.now();
+      for (const [hash, ts] of this._hookLineSeen) {
+        if (now - ts > dedupeWindowMs) { this._hookLineSeen.delete(hash); }
+      }
+    }, 10_000);
+    this._pollerIntervals.push(iv);
   }
 
   /**
@@ -2536,6 +2703,7 @@ export class TaskLoopRunner implements LoopControl {
   private _stopPollers(): void {
     for (const id of this._pollerIntervals) { clearInterval(id); }
     this._pollerIntervals = [];
+    if (this._busForwarderUnsub) { this._busForwarderUnsub(); this._busForwarderUnsub = null; }
     // Tear down any persistent WebSocket connection (graceful: queued frames flush)
     if (this._webhookPoller) {
       this._webhookPoller.destroy();
@@ -2806,6 +2974,11 @@ export class TaskLoopRunner implements LoopControl {
                   // Best-effort reset; a failure here cannot flood (counter already
                   // advanced above, and we fall through to the loopInterval wait).
                   await todoWriter.resetToTodo(todoPath, t).catch(() => {});
+                  // Local-only frame (never sent to the office): the harness registry
+                  // moves the task running → interrupted → queued{stranded}.
+                  this._notifyLocal('task_stranded', {
+                    task: { text: t.text, id: t.id }, reason: 'stranded', count, max: maxStrand,
+                  });
                 } else {
                   // count > MAX → BLOCKED / needs-attention. NEVER done, NEVER
                   // reset again. Surface it the SAME way a provider hard-failure
@@ -3678,7 +3851,7 @@ export class TaskLoopRunner implements LoopControl {
         // The turn is over; the task is no longer "running" (a cancel while the
         // loop pauses below takes the queued path and completes at once).
         this._currentTaskId = undefined;
-        this._endTurn();
+        this._endTurn(err instanceof AuthError ? 'reauth' : err instanceof RateLimitError ? 'rate_limit' : 'error');
         // --- Auth required: pause INDEFINITELY, never mark the task done ----
         // A logged-out / out-of-credit CLI is not a task failure. Put the task
         // back to [ ], flip the office to a distinct 'needs reauth' state, and
@@ -4504,6 +4677,8 @@ export class TaskLoopRunner implements LoopControl {
           // the task [x] done — that would report an outage as SUCCESS.
           const reason = decision.reason;
           const taskKey = task.id ?? task.text;
+          // turn.ended outcome for this turn (whichever way the branch goes).
+          this._turnOutcome = /watchdog/i.test(reason) ? 'watchdog' : /crash|signal|exit/i.test(reason) ? 'crash' : 'error';
 
           // --- Transient failure: RETRY with exponential backoff --------------
           // A token blip / timeout / watchdog-no-output / crash / session-error
@@ -4538,6 +4713,13 @@ export class TaskLoopRunner implements LoopControl {
               workDir:   this._workspaceRoot,
               gitRepo:   this._gitRepo,
               gitBranch: this._gitBranch,
+            }, {
+              // Local listeners only (the office frame is unchanged): an explicit
+              // retry marker + the task, so the registry never parses `note`.
+              retrying:    true,
+              attempt,
+              max_retries: maxRetries,
+              task:        { text: task.text, id: task.id },
             });
             this._notifyDiscord(`⟳ **Provider turn failed — retrying (${attempt}/${maxRetries}) in ${backoffSec}s:**\n${discordLabel(task.text)}\n\`${reason}\``);
             // Wait out the backoff (aborts promptly if the loop is stopped), then
@@ -4893,12 +5075,23 @@ export class TaskLoopRunner implements LoopControl {
   private _setState(state: LoopState, taskText?: string): void {
     this._state = state;
     this._cb?.onStatusChange(state, taskText);
+    this._liveEngine()?.refreshAgentState();
   }
 
-  private _notifyWebhook(event: WebhookEvent, payload?: Record<string, unknown>): void {
+  /**
+   * `localExtra` is merged into the LOCAL listeners' copy only (harness fields
+   * such as `retrying:true`); the office frame is built from `payload` alone and
+   * stays byte-for-byte what it was.
+   */
+  private _notifyWebhook(event: WebhookEvent, payload?: Record<string, unknown>, localExtra?: Record<string, unknown>): void {
     this._webhook?.send(event, payload);
     // G5: lifecycle reaches local listeners (harness HookBus/registry) EVEN WHEN
     // no office is bound. Each listener gets its own shallow copy.
+    this._notifyLocal(event, localExtra ? { ...(payload ?? {}), ...localExtra } : payload);
+  }
+
+  /** Local-only lifecycle frame (never sent to the office): e.g. `task_stranded`. */
+  private _notifyLocal(event: string, payload?: Record<string, unknown>): void {
     if (this._lifecycleListeners.size) {
       for (const l of [...this._lifecycleListeners]) {
         try { l(event, { ...(payload ?? {}) }); } catch (err) { this._cb?.log(`lifecycle listener threw: ${err}`); }

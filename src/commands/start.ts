@@ -14,8 +14,30 @@ import { modelKeyForProvider, registerRuntimeModel, resolveRunnerModel, resolveR
 import type { HarnessHandle } from '../harness/engine';
 import { installShutdownSignals, onShutdown, requestShutdown, shutdownTimeoutMs } from '../core/shutdown';
 
-/** How long `start` waits for a live root-lock holder to go away before refusing. */
-export const ROOT_LOCK_WAIT_MS = 5_000;
+/**
+ * Exit code when another loop / harness owns the workspace root (EX_TEMPFAIL):
+ * "already running, try again later" — distinct from 1 (crash / error), so a
+ * supervisor (the desktop app) does not treat it as a crash and retry.
+ * The office-presence duplicate path keeps its historical exit 0.
+ */
+export const EXIT_ROOT_BUSY = 75;
+
+/** Kill switch for the root lock (`start` only): AUTODEV_ROOT_LOCK=0|false|off|no. */
+export const ROOT_LOCK_ENV = 'AUTODEV_ROOT_LOCK';
+
+export function rootLockDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return ['0', 'false', 'off', 'no'].includes(String(env[ROOT_LOCK_ENV] ?? '').trim().toLowerCase());
+}
+
+/**
+ * How long `start` waits for a live root-lock holder to go away before
+ * refusing: the previous loop's whole shutdown budget (AUTODEV_SHUTDOWN_TIMEOUT_MS,
+ * plus core/shutdown's 500 ms hard backstop) and 1 s of slack — an app restart
+ * spawns the new loop while the old one is still tearing down.
+ */
+export function rootLockWaitMs(env: NodeJS.ProcessEnv = process.env): number {
+  return shutdownTimeoutMs(env) + 1_500;
+}
 
 const PROVIDERS = ['claude-cli', 'claude-tui', 'copilot-cli', 'copilot-sdk', 'opencode-cli', 'opencode-sdk', 'grok-cli', 'grok-tui', 'grok-acp', 'dummy'] as const;
 
@@ -36,55 +58,76 @@ export function startCommand(program: Command): void {
       const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
 
       // ── Root lock / duplicate-loop guard (core/rootLock.ts) ────────────────
-      // One loop per workspace root. Two owners can hold a root:
-      //   - a harness server: .autodev/harness.json naming a live process (pid +
-      //     start identity, so a recycled pid never counts);
+      // One loop per workspace root among CLI processes. Owners:
       //   - an office-bound loop: .autodev/ws-presence.lock ({pid, slug, ts}),
       //     dropped once its WS connects and refreshed every heartbeat. A second
       //     loop would open a competing WS that (last-wins on the server's slug
-      //     index) evicts the first every ~5s — a WebSocket flap.
-      // Bail out instead. --force bypasses (intentional takeover/restart). At
-      // boot we haven't written a lock of our own, so the guard only ever sees
-      // ANOTHER process's lock — never our own — and never kills a lone
-      // re-connecting loop.
+      //     index) evicts the first every ~5s — a WebSocket flap. → exit 0
+      //     (historical behaviour, unchanged);
+      //   - a harness server / stdio host or another `start`: the atomic
+      //     .autodev/harness.lock (harness.json only counts alongside it).
+      //     → exit EXIT_ROOT_BUSY (75).
+      // --force bypasses (intentional takeover/restart). At boot we haven't
+      // written a lock of our own, so the guard only ever sees ANOTHER
+      // process's lock — never our own.
+      //
+      // The lock FAILS OPEN: it ships to every user, so any unexpected error
+      // (odd filesystem, permissions, a bug) only warns and the loop runs
+      // unlocked. We refuse only when a live holder was positively identified.
+      // Not covered: the VS Code extension's in-process loop does not take the
+      // lock (docs/commands.md), so it can still run beside a CLI loop.
+      const lockOff = rootLockDisabled();
       if (!opts.force) {
-        const lock = checkRootLock(cwd);
+        let lock: ReturnType<typeof checkRootLock> = { locked: false };
+        try { lock = checkRootLock(cwd); }
+        catch (e) { log.warn(`⚠ Could not check the workspace lock (${(e as Error).message}) — continuing.`); }
         if (lock.locked && lock.by === 'ws-presence') {
           log.warn(`⚠ Another autodev loop (pid ${lock.pid}) already owns this workspace — exiting to avoid a duplicate connection.`);
           log.gray('  Run `autodev start --force` to take over anyway.');
           process.exit(0);
         }
-        if (lock.locked && lock.by === 'harness') {
-          // A harness server owns the root: refuse with a non-zero code (nothing
-          // has started yet, so no shutdown path is needed — just end the action).
+        if (lock.locked && lock.by === 'harness' && !lockOff) {
+          // A harness server owns the root: refuse (nothing has started yet, so
+          // no shutdown path is needed — just end the action).
           log.error(`✖ A harness server (pid ${lock.pid}) already owns this workspace (.autodev/harness.json) — refusing to start a second loop.`);
           log.gray('  Drive it through its API, stop it first, or run `autodev start --force` to start anyway.');
-          process.exitCode = 1;
+          process.exitCode = EXIT_ROOT_BUSY;
           return;
         }
       }
 
-      // The atomic root lock (.autodev/harness.lock, shared with `harness serve`):
-      // a plain no-office loop holds it too, so two loops can never run on one
-      // root. A live holder gets ~5 s to go away (an app restart's previous loop
-      // still tearing down); a crashed holder is stale (dead pid / identity) and
-      // taken over. Released on every exit path (shutdown step + 'exit' backstop).
-      const claim = await acquireRootLockWaiting(cwd, 'loop', opts.force ? 0 : ROOT_LOCK_WAIT_MS);
-      if (!claim.ok) {
-        const who = claim.holder ? `${claim.holder.kind === 'harness' ? 'A harness server' : 'Another autodev loop'} (pid ${claim.holder.pid})` : 'Another process';
-        if (!opts.force) {
-          log.error(`✖ ${who} already owns this workspace (.autodev/harness.lock) — refusing to start a second loop.`);
-          log.gray('  Stop it first, or run `autodev start --force` to start anyway.');
-          process.exitCode = 1;
-          return;
+      // The atomic root lock (.autodev/harness.lock, shared with `harness
+      // serve` / `harness stdio`). A live holder gets rootLockWaitMs() to go
+      // away (an app restart's previous loop still tearing down); a crashed
+      // holder is stale (dead / zombie pid, identity, or no mtime refresh for
+      // 30 s off linux) and taken over. Released on every exit path (shutdown
+      // step + 'exit' backstop).
+      let releaseLock: () => void = () => {};
+      if (lockOff) {
+        log.gray(`  ${ROOT_LOCK_ENV}=0 — running without the workspace root lock.`);
+      } else {
+        try {
+          const claim = await acquireRootLockWaiting(cwd, 'loop', opts.force ? 0 : rootLockWaitMs());
+          if (claim.ok) {
+            releaseLock = claim.release;
+          } else if (claim.holder && !opts.force) {
+            const who = `${claim.holder.kind === 'harness' ? 'A harness server' : 'Another autodev loop'} (pid ${claim.holder.pid})`;
+            log.error(`✖ ${who} already owns this workspace (.autodev/harness.lock) — refusing to start a second loop.`);
+            log.gray('  Stop it first, or run `autodev start --force` to start anyway (if it is gone, delete .autodev/harness.lock).');
+            process.exitCode = EXIT_ROOT_BUSY;
+            return;
+          } else {
+            const who = claim.holder ? `pid ${claim.holder.pid}` : 'an unidentified holder (unreadable or being written)';
+            log.warn(`⚠ ${opts.force ? '--force: ' : ''}.autodev/harness.lock is held by ${who} — starting without the root lock.`);
+          }
+        } catch (e) {
+          log.warn(`⚠ Could not take the workspace root lock (${(e as Error).message}) — starting without it.`);
         }
-        log.warn(`⚠ --force: ${who} holds .autodev/harness.lock — starting without the root lock.`);
       }
-      const releaseLock = claim.ok ? claim.release : () => {};
-      process.on('exit', releaseLock);
+      process.on('exit', () => { try { releaseLock(); } catch { /* never block exit */ } });
 
       await runLoopProcess(cwd, opts, {
-        afterShutdownSetup: () => { onShutdown('root lock', () => releaseLock()); },
+        afterShutdownSetup: () => { onShutdown('root lock', () => { try { releaseLock(); } catch { /* ignore */ } }); },
       });
     });
 }

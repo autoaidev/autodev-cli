@@ -290,12 +290,12 @@ try {
   await ok('second serve on the same root is refused; `start` on that root is refused', async () => {
     const s2 = runCli(['harness', 'serve', root, '-p', 'dummy', '--no-office'], { home });
     const r2 = await Promise.race([s2.exited, sleep(20_000).then(() => ({ code: 'timeout' }))]);
-    assert.equal(r2.code, 1, s2.text());
+    assert.equal(r2.code, 75, s2.text());
     assert.match(s2.text(), new RegExp(`harness server \\(pid ${S.child.pid}\\) already owns this workspace`));
     assert.equal(readDiscovery(root).pid, S.child.pid, 'the first harness keeps its discovery file');
     const st = runCli(['start', root, '-p', 'dummy'], { home });
     const r3 = await Promise.race([st.exited, sleep(20_000).then(() => ({ code: 'timeout' }))]);
-    assert.equal(r3.code, 1, st.text());
+    assert.equal(r3.code, 75, st.text());
     assert.match(st.text(), /harness server .* already owns this workspace/);
   });
 

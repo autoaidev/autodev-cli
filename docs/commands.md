@@ -104,16 +104,36 @@ the same shutdown and exits 0.
 | `--todo <file>` | `TODO.md` | Task file, relative to the workspace |
 | `--once` | off | Exit when the TODO drains instead of polling forever |
 | `--session-name <name>` | | Display name (opencode `--title`, copilot `--name`, office) |
-| `--force` | | Start even if another live loop owns this workspace |
+| `--force` | | Start even if another live loop owns this workspace (no wait, no refusal) |
 
 Runner precedence: `-p` > `provider` explicitly set in `.autodev/settings.json` >
 `defaultProvider` from `autodev defaults` > `claude-tui`.
 Model precedence: `-m` (only for the runner's family) > the workspace `<family>Model` >
 your default model for that family > the runner's own default.
 
-Duplicate-loop guard: if `.autodev/ws-presence.lock` names another live process that
-refreshed it in the last 90 seconds, `start` warns and exits 0. `--force` skips the check.
+Duplicate-loop guards (`--force` skips both):
+
+- Office presence: if `.autodev/ws-presence.lock` names another live process that
+  refreshed it in the last 90 seconds, `start` warns and exits 0.
+- Root lock (1.6.0): `start` claims `.autodev/harness.lock`, the lock `harness serve` and
+  `harness stdio` also take, so one CLI loop runs per workspace even without an office.
+  If another live loop or harness holds it, `start` waits up to
+  `AUTODEV_SHUTDOWN_TIMEOUT_MS` + 1.5 s (4.5 s by default) for it to exit, then prints
+  `… already owns this workspace` and exits **75** (`EX_TEMPFAIL`, "already running").
+  A lock whose holder died, is a zombie, has a recycled pid, or stopped refreshing the
+  file (30 s on Windows/macOS, 2 min on Linux) is stale and taken over automatically.
+- The lock fails open: on a filesystem without hard links it uses an exclusive create
+  instead, and any unexpected lock error only warns; the loop then runs without the lock.
+- To recover from a lock you know is stale: `autodev start --force`, or delete
+  `.autodev/harness.lock`. `AUTODEV_ROOT_LOCK=0` turns the root lock off entirely.
+- Not covered: the VS Code extension's in-process loop does not take the root lock, so
+  it can still run beside a CLI loop on the same workspace.
+
+Exit codes: 0 normal end (`--once`, office removal, office duplicate), 75 another loop owns
+the workspace, 130 SIGINT, 143 SIGTERM, 1 error.
 An explicit `start` also clears the `.autodev/stopped` marker.
+
+Details: [HARNESS-API.md §11](HARNESS-API.md#11-behaviour-changes-in-160).
 
 ```bash
 autodev start                         # cwd, resolved runner

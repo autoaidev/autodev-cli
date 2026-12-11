@@ -257,11 +257,21 @@ export class HarnessEngine {
       ...(opts.registry ?? {}),
       root: this.root,
       onTransition: (task, step) => {
-        if (this.bus.closed) { return null; }
         const data: Record<string, unknown> = {
           from: step.from, to: step.to, reason: step.reason, attempt: step.attempt, cause: step.cause,
         };
         if (step.verified !== undefined) { data['verified'] = step.verified; }
+        // EVERY terminal transition drops the steers held for the task — also
+        // ones the loop never reports (closeMissing: a queued line removed
+        // outside the loop). Deferred: we are inside the registry's emit.
+        if (step.to === 'succeeded' || step.to === 'failed' || step.to === 'cancelled') {
+          const reason = step.to === 'succeeded' ? 'task_succeeded' : step.to === 'cancelled' ? 'task_cancelled' : 'task_failed';
+          const id = task.id;
+          queueMicrotask(() => {
+            try { this.control.dropSteersFor?.(id, reason); } catch (e) { this._log(`harness: dropSteersFor ${id} failed: ${errMsg(e)}`); }
+          });
+        }
+        if (this.bus.closed) { return null; }
         try { return this.bus.publish('task.state', task.id, data).seq; } catch { return null; }
       },
     });

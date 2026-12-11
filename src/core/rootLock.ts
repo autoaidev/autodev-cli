@@ -68,11 +68,25 @@ export function harnessRegistryPath(): string {
 
 // ── process identity ─────────────────────────────────────────────────────────
 
-/** True if `pid` is a live process (EPERM = exists under another user = alive). */
+/**
+ * True if `pid` is a live process (EPERM = exists under another user = alive).
+ * Linux: a zombie (state `Z` in /proc/<pid>/stat — exited, not yet reaped by
+ * its parent) is dead: it will never release anything it held.
+ */
 export function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) { return false; }
-  try { process.kill(pid, 0); return true; }
-  catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
+  try { process.kill(pid, 0); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EPERM') { return false; } }
+  return processState(pid) !== 'Z';
+}
+
+/** Linux: the state letter (field 3) of /proc/<pid>/stat; null elsewhere / unreadable. */
+export function processState(pid: number): string | null {
+  if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 0) { return null; }
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0] || null;
+  } catch { return null; }
 }
 
 /**
@@ -157,10 +171,24 @@ export function removeHarnessDiscovery(root: string, ownPid: number): boolean {
 // anything: the content (pid + start identity + kind) is written to a private
 // temp file which is then hard-linked to the lock name — link() fails with
 // EEXIST when another process holds it, and the lock file never exists
-// half-written. A lock naming a dead process (pid gone, or a recycled pid whose
-// start identity differs) is stale: it is removed under a short-lived takeover
-// mutex (`harness.lock.takeover`, also 'wx') and the claim is retried once, so
-// two contenders can never both "remove the stale lock" and then each take it.
+// half-written. Filesystems without hard links (exFAT/FAT, vboxsf, CIFS/SMB,
+// some FUSE mounts) fall back to open(O_CREAT|O_EXCL) + write: still exclusive,
+// but a reader can briefly see an empty / partial file, so a YOUNG unparsable
+// lock (< ROOT_LOCK_PARTIAL_GRACE_MS) counts as held.
+//
+// Liveness of a holder:
+//   - pid alive and not a zombie, start identity matches (linux), and
+//   - the holder refreshes the file's mtime every ROOT_LOCK_REFRESH_MS. A lock
+//     not refreshed for ROOT_LOCK_STALE_MS is stale wherever the start identity
+//     cannot be checked (Windows / macOS, /proc unreadable) — that is what makes
+//     a TerminateProcess'd holder (app Stop, taskkill) or a recycled pid after a
+//     reboot recoverable without --force. On linux the identity check stays the
+//     primary rule and ROOT_LOCK_STALE_LINUX_MS is a backstop (a holder in
+//     another pid namespace or on another host sharing the folder).
+// An unreadable lock (EACCES, transient I/O error) is treated as HELD, never
+// removed. A stale lock is removed under a short-lived takeover mutex
+// (`harness.lock.takeover`, also O_EXCL) and the claim is retried once, so two
+// contenders can never both "remove the stale lock" and then each take it.
 
 export type RootLockKind = 'harness' | 'loop';
 
@@ -174,38 +202,140 @@ export interface RootLockRecord {
 
 export type AcquireRootLockResult =
   | { ok: true; release: () => void }
+  /** `holder:null` = held by something we could not identify (unreadable / being written). */
   | { ok: false; holder: RootLockRecord | null };
 
 /** Takeover mutexes older than this are considered abandoned. */
 export const TAKEOVER_STALE_MS = 10_000;
 const TAKEOVER_WAIT_MS = 3_000;
+/** The holder touches the lock's mtime this often. */
+export const ROOT_LOCK_REFRESH_MS = 10_000;
+/** No refresh for this long = stale where the start identity is unavailable (non-linux). */
+export const ROOT_LOCK_STALE_MS = 30_000;
+/** Linux backstop (identity verified, but e.g. another pid namespace / host). */
+export const ROOT_LOCK_STALE_LINUX_MS = 120_000;
+/** An unparsable lock younger than this is being written (O_EXCL fallback) → held. */
+export const ROOT_LOCK_PARTIAL_GRACE_MS = 2_000;
+/** Leftover `harness.lock.<pid>.<rand>.tmp` / `harness.json.….tmp` older than this are swept. */
+export const ROOT_LOCK_TMP_STALE_MS = 60_000;
+
+/** link() errors that mean "this filesystem has no (usable) hard links" → O_EXCL fallback. */
+const NO_LINK_CODES = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EMLINK', 'EACCES']);
 
 function sleepSync(ms: number): void {
   try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* best effort */ }
 }
 
-/** Read `.autodev/harness.lock`; null when absent / unreadable / malformed. */
-export function readRootLock(root: string): RootLockRecord | null {
+function parseLockRecord(text: string): RootLockRecord | null {
   try {
-    const raw = JSON.parse(fs.readFileSync(rootLockPath(root), 'utf8')) as RootLockRecord;
+    const raw = JSON.parse(text) as RootLockRecord;
     if (!raw || typeof raw !== 'object' || raw.v !== 1 || !Number.isInteger(raw.pid) || raw.pid <= 0) { return null; }
     return raw;
   } catch { return null; }
 }
 
-/** Create `file` with `content` atomically (tmp + link). false when it already exists. */
-function linkCreate(file: string, content: string): boolean {
+/** What is at `.autodev/harness.lock` right now. */
+export type RootLockInspection =
+  | { state: 'absent' }
+  /** Exists but could not be read (EACCES, I/O error): treat as held. */
+  | { state: 'unreadable' }
+  /** Read but not a lock record (empty / partial / garbage). */
+  | { state: 'malformed'; mtimeMs: number; ino: number }
+  | { state: 'ok'; rec: RootLockRecord; mtimeMs: number; ino: number };
+
+export function inspectRootLock(root: string): RootLockInspection {
+  const file = rootLockPath(root);
+  let st: fs.Stats;
+  try { st = fs.statSync(file); }
+  catch (e) { return (e as NodeJS.ErrnoException).code === 'ENOENT' ? { state: 'absent' } : { state: 'unreadable' }; }
+  let text: string;
+  try { text = fs.readFileSync(file, 'utf8'); }
+  catch (e) { return (e as NodeJS.ErrnoException).code === 'ENOENT' ? { state: 'absent' } : { state: 'unreadable' }; }
+  const rec = parseLockRecord(text);
+  return rec ? { state: 'ok', rec, mtimeMs: st.mtimeMs, ino: st.ino } : { state: 'malformed', mtimeMs: st.mtimeMs, ino: st.ino };
+}
+
+/** Read `.autodev/harness.lock`; null when absent / unreadable / malformed. */
+export function readRootLock(root: string): RootLockRecord | null {
+  const i = inspectRootLock(root);
+  return i.state === 'ok' ? i.rec : null;
+}
+
+export interface RootLockLivenessOptions {
+  /** Clock (ms). Default Date.now(). */
+  now?: number;
+  /** Platform whose staleness rule applies. Default process.platform. */
+  platform?: NodeJS.Platform;
+}
+
+/**
+ * Is the lock holder `rec` (file last touched at `mtimeMs`) still holding it?
+ * isLiveHarness (pid alive, not a zombie, identity) AND refreshed recently:
+ * within ROOT_LOCK_STALE_MS where the start identity cannot be verified
+ * (non-linux, no pidStart, /proc unreadable), ROOT_LOCK_STALE_LINUX_MS otherwise.
+ */
+export function isRootLockLive(rec: RootLockRecord | null | undefined, mtimeMs: number, opts: RootLockLivenessOptions = {}): boolean {
+  if (!rec || !isLiveHarness(rec)) { return false; }
+  const age = (opts.now ?? Date.now()) - mtimeMs;
+  const platform = opts.platform ?? process.platform;
+  const verified = platform === 'linux' && !!rec.pidStart && processIdentity(rec.pid) === rec.pidStart;
+  return age <= (verified ? ROOT_LOCK_STALE_LINUX_MS : ROOT_LOCK_STALE_MS);
+}
+
+/** Remove `harness.lock.<pid>.<rand>.tmp` (and harness.json tmp) files left by a crash. Never throws. */
+export function sweepRootLockTmp(root: string, now: number = Date.now()): number {
+  const dir = path.join(root, '.autodev');
+  let n = 0;
+  let names: string[];
+  try { names = fs.readdirSync(dir); } catch { return 0; }
+  for (const name of names) {
+    if (!/^harness\.(lock|json)\.\d+\.[0-9a-f]+\.tmp$/.test(name)) { continue; }
+    const f = path.join(dir, name);
+    try {
+      if (now - fs.statSync(f).mtimeMs > ROOT_LOCK_TMP_STALE_MS) { fs.unlinkSync(f); n++; }
+    } catch { /* raced / gone */ }
+  }
+  return n;
+}
+
+/**
+ * Create `file` with `content` exclusively (false when it already exists):
+ * tmp + link() so the file is never seen half-written; on a filesystem without
+ * usable hard links, O_CREAT|O_EXCL + write. The tmp file is always unlinked.
+ */
+function exclusiveCreate(file: string, content: string): boolean {
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  writeFileSecure(tmp, content);
   try {
+    writeFileSecure(tmp, content);
     fs.linkSync(tmp, file);
     return true;
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'EEXIST') { return false; }
-    throw e;
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST') { return false; }
+    if (!code || !NO_LINK_CODES.has(code)) { throw e; }
+    // no usable hard links here → O_EXCL fallback below
   } finally {
-    try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+    try { fs.unlinkSync(tmp); } catch { /* already gone / never written */ }
   }
+  return openExclCreate(file, content);
+}
+
+/** O_CREAT|O_EXCL create + write (no hard links needed). false on EEXIST. */
+function openExclCreate(file: string, content: string): boolean {
+  let fd: number;
+  try { fd = fs.openSync(file, 'wx', 0o600); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === 'EEXIST') { return false; } throw e; }
+  try {
+    fs.writeSync(fd, content);
+    try { fs.fsyncSync(fd); } catch { /* not supported everywhere */ }
+  } catch (e) {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+    try { fs.unlinkSync(file); } catch { /* ignore */ }
+    throw e;
+  }
+  try { fs.closeSync(fd); } catch { /* ignore */ }
+  try { fs.chmodSync(file, 0o600); } catch { /* non-POSIX fs */ }
+  return true;
 }
 
 /** Run `fn` holding the takeover mutex (bounded wait). Returns false when it could not be taken. */
@@ -227,53 +357,103 @@ function withTakeover(root: string, fn: () => void): boolean {
   }
 }
 
-/**
- * Claim the root for this process. `ok:false` + the live holder when another
- * live process holds it (a lock naming us is re-entrant). A stale lock (dead pid
- * or mismatched start identity, or an unreadable file) is taken over once.
- * `release()` removes the lock only while it still names this process; it is
- * idempotent and synchronous (safe in a process 'exit' handler).
- */
-export function acquireRootLock(root: string, kind: RootLockKind, opts: { selfPid?: number } = {}): AcquireRootLockResult {
-  const selfPid = opts.selfPid ?? process.pid;
-  const file = rootLockPath(root);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const rec: RootLockRecord = { v: 1, pid: selfPid, pidStart: processIdentity(selfPid), kind, at: new Date().toISOString() };
-  const release = (): void => {
-    const cur = readRootLock(root);
-    if (cur && cur.pid === selfPid && cur.pidStart === rec.pidStart) { try { fs.unlinkSync(file); } catch { /* gone */ } }
-  };
-  for (let attempt = 0; attempt < 2; attempt++) {
-    if (linkCreate(file, JSON.stringify(rec) + '\n')) { return { ok: true, release }; }
-    const cur = readRootLock(root);
-    if (cur && cur.pid === selfPid && cur.pidStart === rec.pidStart) { return { ok: true, release }; }
-    if (cur && isLiveHarness(cur)) { return { ok: false, holder: cur }; }
-    if (attempt === 1) { break; }
-    // Stale (or unreadable): remove it under the takeover mutex, re-checking
-    // that it is STILL the same stale file (inode) before unlinking.
-    let ino: number | null = null;
-    try { ino = fs.statSync(file).ino; } catch { ino = null; }
-    const took = withTakeover(root, () => {
-      try {
-        const st = fs.statSync(file);
-        const again = readRootLock(root);
-        if (st.ino === ino && !(again && isLiveHarness(again))) { fs.unlinkSync(file); }
-      } catch { /* gone already */ }
-    });
-    if (!took) { break; }
+export interface AcquireRootLockOptions {
+  selfPid?: number;
+  /** Clock for the staleness rules (tests). Default Date.now. */
+  clock?: () => number;
+  /** Staleness platform rule (tests). Default process.platform. */
+  platform?: NodeJS.Platform;
+  /** mtime refresh interval (tests). Default ROOT_LOCK_REFRESH_MS; 0 disables. */
+  refreshMs?: number;
+}
+
+/** Is what `inspectRootLock` saw held by someone else (or unknown)? */
+function heldByOther(i: RootLockInspection, opts: AcquireRootLockOptions): { held: boolean; holder: RootLockRecord | null } {
+  const now = (opts.clock ?? Date.now)();
+  switch (i.state) {
+    case 'absent': return { held: false, holder: null };
+    case 'unreadable': return { held: true, holder: null };
+    case 'malformed': return { held: now - i.mtimeMs < ROOT_LOCK_PARTIAL_GRACE_MS, holder: null };
+    case 'ok': {
+      const live = isRootLockLive(i.rec, i.mtimeMs, { now, ...(opts.platform ? { platform: opts.platform } : {}) });
+      return { held: live, holder: live ? i.rec : null };
+    }
   }
-  const holder = readRootLock(root);
-  return { ok: false, holder: holder && isLiveHarness(holder) ? holder : null };
 }
 
 /**
- * acquireRootLock, retried every 100 ms for up to `waitMs` while a LIVE holder
- * has it (e.g. the previous loop of an app restart still tearing down).
+ * Claim the root for this process. `ok:false` + the live holder when another
+ * live process holds it (a lock naming us is re-entrant); `holder:null` when
+ * the lock exists but cannot be read, or is being written. A stale lock (dead
+ * or zombie pid, mismatched start identity, not refreshed in time, or an old
+ * malformed file) is taken over once. While held, the lock's mtime is
+ * refreshed every ROOT_LOCK_REFRESH_MS (unref'd timer). `release()` stops the
+ * refresh and removes the lock only while it still names this process; it is
+ * idempotent and synchronous (safe in a process 'exit' handler).
+ *
+ * Throws only on an unexpected filesystem error (callers that must never fail
+ * — `autodev start` — catch it and run unlocked).
  */
-export async function acquireRootLockWaiting(root: string, kind: RootLockKind, waitMs: number): Promise<AcquireRootLockResult> {
+export function acquireRootLock(root: string, kind: RootLockKind, opts: AcquireRootLockOptions = {}): AcquireRootLockResult {
+  const selfPid = opts.selfPid ?? process.pid;
+  const file = rootLockPath(root);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  sweepRootLockTmp(root);
+  const rec: RootLockRecord = { v: 1, pid: selfPid, pidStart: processIdentity(selfPid), kind, at: new Date().toISOString() };
+  const mine = (r: RootLockRecord | null): boolean => !!r && r.pid === selfPid && r.pidStart === rec.pidStart;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let released = false;
+  const release = (): void => {
+    released = true;
+    if (timer) { clearInterval(timer); timer = null; }
+    if (mine(readRootLock(root))) { try { fs.unlinkSync(file); } catch { /* gone */ } }
+  };
+  const granted = (): AcquireRootLockResult => {
+    const every = opts.refreshMs ?? ROOT_LOCK_REFRESH_MS;
+    if (every > 0 && !timer && !released) {
+      timer = setInterval(() => {
+        try {
+          if (!mine(readRootLock(root))) { return; } // taken over / removed — never touch a foreign lock
+          const t = new Date((opts.clock ?? Date.now)());
+          fs.utimesSync(file, t, t);
+        } catch { /* best effort; staleness is judged by readers */ }
+      }, every);
+      timer.unref?.();
+    }
+    return { ok: true, release };
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (exclusiveCreate(file, JSON.stringify(rec) + '\n')) { return granted(); }
+    const i = inspectRootLock(root);
+    if (i.state === 'absent') { continue; } // released between our create and read: retry
+    if (i.state === 'ok' && mine(i.rec)) { return granted(); }
+    const h = heldByOther(i, opts);
+    if (h.held) { return { ok: false, holder: h.holder }; }
+    if (attempt === 1) { break; }
+    // Stale: remove it under the takeover mutex, re-checking that it is STILL
+    // the same stale file (inode) before unlinking.
+    const ino = i.state === 'ok' || i.state === 'malformed' ? i.ino : null;
+    const took = withTakeover(root, () => {
+      const again = inspectRootLock(root);
+      if ((again.state === 'ok' || again.state === 'malformed') && again.ino === ino && !heldByOther(again, opts).held) {
+        try { fs.unlinkSync(file); } catch { /* gone already */ }
+      }
+    });
+    if (!took) { break; }
+  }
+  const last = inspectRootLock(root);
+  const h = heldByOther(last, opts);
+  return { ok: false, holder: h.holder };
+}
+
+/**
+ * acquireRootLock, retried every 100 ms for up to `waitMs` while a holder has
+ * it (e.g. the previous loop of an app restart still tearing down).
+ */
+export async function acquireRootLockWaiting(root: string, kind: RootLockKind, waitMs: number, opts: AcquireRootLockOptions = {}): Promise<AcquireRootLockResult> {
   const until = Date.now() + Math.max(0, waitMs);
   for (;;) {
-    const r = acquireRootLock(root, kind);
+    const r = acquireRootLock(root, kind, opts);
     if (r.ok || Date.now() >= until) { return r; }
     await new Promise((res) => setTimeout(res, 100));
   }
@@ -283,24 +463,33 @@ export async function acquireRootLockWaiting(root: string, kind: RootLockKind, w
 
 /**
  * Is this root owned by another live harness or loop?
- *   - `harness.json` naming a live process (pid + identity) other than us, or
+ *   - `harness.json` naming a live process (pid + identity) other than us that
+ *     also holds the live root lock (by:'harness', message names harness.json), or
  *   - `ws-presence.lock` naming a live, fresh owner other than us
  *     (presenceGuard.foreignLoopOwner — the existing office guard rule), or
- *   - `.autodev/harness.lock` naming a live process other than us (harness
- *     serve → by:'harness', plain start → by:'loop').
+ *   - `.autodev/harness.lock` naming a live, recently refreshed process other
+ *     than us (isRootLockLive; harness serve/stdio → by:'harness', plain start
+ *     → by:'loop').
+ * Informational: acquireRootLock is the authority (it also treats an
+ * unreadable / half-written lock as held). Never throws on a missing root.
  */
 export function checkRootLock(root: string, opts: RootLockOptions = {}): RootLockStatus {
   const selfPid = opts.selfPid ?? process.pid;
+  const li = inspectRootLock(root);
+  const lk = li.state === 'ok' && li.rec.pid !== selfPid && isRootLockLive(li.rec, li.mtimeMs, { ...(opts.now !== undefined ? { now: opts.now } : {}) })
+    ? li.rec : null;
+  // harness.json alone never locks a root: a live harness server always holds
+  // the (refreshed) root lock too, so a discovery file whose pid does not hold
+  // it is a leftover (a TerminateProcess'd server, a recycled pid on Windows).
   const h = readHarnessDiscovery(root);
-  if (h && h.pid !== selfPid && isLiveHarness(h)) {
+  if (h && h.pid !== selfPid && lk && lk.pid === h.pid && isLiveHarness(h)) {
     return { locked: true, by: 'harness', pid: h.pid };
   }
   // The office presence guard keeps precedence over the lock file (an
   // office-bound loop holds both; its duplicate keeps the existing message).
   const wsPid = foreignLoopOwner(readPresenceLock(root), { selfPid, ...(opts.now !== undefined ? { now: opts.now } : {}) });
   if (wsPid !== null) { return { locked: true, by: 'ws-presence', pid: wsPid }; }
-  const lk = readRootLock(root);
-  if (lk && lk.pid !== selfPid && isLiveHarness(lk)) {
+  if (lk) {
     return { locked: true, by: lk.kind === 'loop' ? 'loop' : 'harness', pid: lk.pid };
   }
   return { locked: false };

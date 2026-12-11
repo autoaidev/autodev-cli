@@ -82,7 +82,7 @@ try {
       await waitFor(() => kids.filter((k) => k.exitCode !== null).length === 5, 30_000, () => `5 losers exit\n${kids.map((k) => `${k.pid}:${k.exitCode}`).join(' ')}`);
       const alive = kids.filter((k) => k.exitCode === null);
       assert.equal(alive.length, 1);
-      for (const k of kids) { if (k !== alive[0]) { assert.equal(k.exitCode, 1, k.text()); assert.match(k.text(), /already owns this workspace/); } }
+      for (const k of kids) { if (k !== alive[0]) { assert.equal(k.exitCode, 75, k.text()); assert.match(k.text(), /already owns this workspace/); } }
       const d = readDiscovery(root);
       assert.equal(d.pid, alive[0].pid);
       assert.equal(rl.readRootLock(root).pid, alive[0].pid);
@@ -112,12 +112,12 @@ try {
     assert.equal(lk.kind, 'loop');
     const sv = runCli(['harness', 'serve', root, '-p', 'dummy', '--no-office'], { home });
     const r = await Promise.race([sv.exited, sleep(20_000).then(() => ({ code: 'timeout' }))]);
-    assert.equal(r.code, 1, sv.text());
+    assert.equal(r.code, 75, sv.text());
     assert.match(sv.text(), new RegExp(`Another autodev loop \\(pid ${st.pid}\\) already owns this workspace`));
     // a second plain start is refused too (after its short wait)
     const st2 = runCli(['start', root, '-p', 'dummy'], { home });
     const r2 = await Promise.race([st2.exited, sleep(20_000).then(() => ({ code: 'timeout' }))]);
-    assert.equal(r2.code, 1, st2.text());
+    assert.equal(r2.code, 75, st2.text());
     st.kill('SIGTERM');
     assert.equal((await st.exited).code, 143);
     assert.ok(!fs.existsSync(lockFile(root)), 'released on SIGTERM');

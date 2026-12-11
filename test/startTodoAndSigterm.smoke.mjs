@@ -111,15 +111,19 @@ try {
   await sleep(100);
   const rl = await import('../out/core/rootLock.js');
 
-  await ok('e2e: live harness.json owner → start refuses, exit 1, loop never starts', async () => {
+  await ok('e2e: live harness.json owner (holding the root lock) → start refuses, exit 75, loop never starts', async () => {
     const root = mkRoot('locked');
     rl.writeHarnessDiscovery(root, {
       v: 1, pid: holder.pid, pidStart: rl.processIdentity(holder.pid), port: 1, socket: null,
       token: 'placeholder', epoch: 'e', startedAt: new Date().toISOString(), provider: 'dummy', root,
     });
+    // A live harness always holds the root lock too (harness.json alone is a leftover).
+    fs.writeFileSync(path.join(root, '.autodev', 'harness.lock'), JSON.stringify({
+      v: 1, pid: holder.pid, pidStart: rl.processIdentity(holder.pid), kind: 'harness', at: new Date().toISOString(),
+    }));
     const child = startCli([root, '-p', 'dummy']);
     const res = await Promise.race([child.exited, sleep(20_000).then(() => ({ code: 'timeout' }))]);
-    assert.equal(res.code, 1, child.text());
+    assert.equal(res.code, 75, child.text());
     assert.match(child.text(), new RegExp(`harness server \\(pid ${holder.pid}\\) already owns this workspace`));
     assert.doesNotMatch(child.text(), /Task loop starting/);
   });

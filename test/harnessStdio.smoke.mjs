@@ -254,12 +254,12 @@ try {
     const S2 = startStdio(root);
     allRuns.push(S2);
     const r2 = await S2.exited;
-    assert.equal(r2.code, 1, S2.stderr);
+    assert.equal(r2.code, 75, S2.stderr);
     assert.match(S2.stderr, /already owns this workspace/);
     assert.equal(S2.lines.length, 0, `refused stdio wrote to stdout: ${S2.lines.join('\n')}`);
     const sv = runCli(['harness', 'serve', root, '-p', 'dummy', '--no-office'], { home });
     const rs = await sv.exited;
-    assert.equal(rs.code, 1, sv.text());
+    assert.equal(rs.code, 75, sv.text());
     assert.match(sv.text(), new RegExp(`\\(pid ${S.child.pid}\\) already owns this workspace`));
   });
 

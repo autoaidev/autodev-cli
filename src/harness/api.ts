@@ -200,8 +200,8 @@ export class HarnessApi {
   private readonly _clock: () => number;
   private readonly _steerIdem = new Map<string, SteerIdem>();
   private readonly _steerInflight = new Map<string, Promise<SteerAccepted>>();
-  /** steer id → accepted-at (until its delivery is reported). */
-  private readonly _steerPending = new Map<string, number>();
+  /** steer id → accepted-at + target task (until its delivery is reported or the task is terminal). */
+  private readonly _steerPending = new Map<string, { at: number; taskId: string }>();
   private _stopping: Promise<void> | null = null;
   private _stopCancel = false;
   /** When the stop was upgraded to cancel (the cancel wait cap counts from here). */
@@ -445,10 +445,13 @@ export class HarnessApi {
       try {
         receipt = await h.control.steer(input.text, { mode, taskId: task.id, onDelivered });
       } catch (e) {
+        if ((e as { code?: unknown } | null)?.code === 'steer_queue_full') {
+          throw new HarnessError('steer_queue_full', e instanceof Error ? e.message : String(e));
+        }
         throw new HarnessError('internal', `steer failed: ${e instanceof Error ? e.message : String(e)}`);
       }
       steerId = receipt.id;
-      if (!delivered) { this._steerPending.set(steerId, this._clock()); }
+      if (!delivered) { this._steerPending.set(steerId, { at: this._clock(), taskId: task.id }); }
       const out: SteerAccepted = { id: receipt.id, delivery: receipt.delivery, mode, task_id: task.id, from: this.origin, duplicate: false };
       if (key) {
         this._steerIdem.set(key, { at: this._clock(), steer: out });
@@ -475,10 +478,21 @@ export class HarnessApi {
     }
   }
 
+  /**
+   * Forget pending steers that can no longer be delivered: older than the TTL,
+   * or aimed at a task that is now terminal (its held steers were dropped —
+   * also when the loop never reported it, e.g. a queued line removed by hand).
+   */
   private _prunePendingSteers(): void {
     const now = this._clock();
-    for (const [k, at] of this._steerPending) {
-      if (now - at > STEER_PENDING_TTL_MS) { this._steerPending.delete(k); }
+    const h = this._h.handle();
+    const reg = h && !h.engine.closed ? h.registry : null;
+    for (const [k, p] of this._steerPending) {
+      if (now - p.at > STEER_PENDING_TTL_MS) { this._steerPending.delete(k); continue; }
+      if (!reg) { continue; }
+      let state: string | undefined;
+      try { state = reg.get(p.taskId)?.state; } catch { state = undefined; }
+      if (state === 'succeeded' || state === 'failed' || state === 'cancelled') { this._steerPending.delete(k); }
     }
   }
 
@@ -633,15 +647,42 @@ export function maxSocketPathBytes(platform: NodeJS.Platform = process.platform)
  * a foreign owner or a group/other-accessible mode is refused). Throws an Error
  * when no usable path exists. libuv would otherwise silently truncate the path.
  */
+/** The private fallback socket dirs a root can use (`<runtime|tmp>/autodev-harness-<hash>`). */
+export function fallbackSocketDirs(root: string, env: NodeJS.ProcessEnv = process.env): string[] {
+  const hash = crypto.createHash('sha256').update(path.resolve(root)).digest('hex').slice(0, 16);
+  const bases = [env['XDG_RUNTIME_DIR'], os.tmpdir()].filter((b): b is string => typeof b === 'string' && path.isAbsolute(b));
+  return [...new Set(bases.map((b) => path.join(b, `autodev-harness-${hash}`)))];
+}
+
+/**
+ * Remove what a previous (SIGKILLed) harness of `root` left behind: a stale
+ * `.autodev/harness.sock` and the private fallback socket dir(s) with their
+ * stale socket. Only sockets are unlinked, only an own plain dir is removed,
+ * and only when empty afterwards. Call ONLY while holding the root lock (any
+ * socket there then belongs to a dead owner). Never throws.
+ */
+export function cleanupStaleSockets(root: string, env: NodeJS.ProcessEnv = process.env): void {
+  const unlinkSocket = (f: string): void => {
+    try { if (fs.lstatSync(f).isSocket()) { fs.unlinkSync(f); } } catch { /* absent */ }
+  };
+  unlinkSocket(harnessSocketPath(root));
+  for (const dir of fallbackSocketDirs(root, env)) {
+    try {
+      const st = fs.lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) { continue; }
+      if (typeof process.getuid === 'function' && st.uid !== process.getuid()) { continue; }
+      unlinkSocket(path.join(dir, 'harness.sock'));
+      fs.rmdirSync(dir); // ENOTEMPTY → kept
+    } catch { /* absent / not empty */ }
+  }
+}
+
 export function resolveSocketPath(root: string, env: NodeJS.ProcessEnv = process.env): { path: string; fallback: boolean } {
   const max = maxSocketPathBytes();
   const preferred = harnessSocketPath(root);
   if (Buffer.byteLength(preferred) <= max) { return { path: preferred, fallback: false }; }
-  const hash = crypto.createHash('sha256').update(path.resolve(root)).digest('hex').slice(0, 16);
-  const bases = [env['XDG_RUNTIME_DIR'], os.tmpdir()].filter((b): b is string => typeof b === 'string' && path.isAbsolute(b));
   const errors: string[] = [];
-  for (const b of bases) {
-    const dir = path.join(b, `autodev-harness-${hash}`);
+  for (const dir of fallbackSocketDirs(root, env)) {
     const file = path.join(dir, 'harness.sock');
     if (Buffer.byteLength(file) > max) { errors.push(`${file} is too long`); continue; }
     try {

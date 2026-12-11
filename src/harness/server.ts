@@ -23,6 +23,7 @@
 
 import * as fs from 'fs';
 import * as http from 'http';
+import * as path from 'path';
 import type { Socket } from 'net';
 import { HarnessError } from './registry';
 import { HarnessApi, HarnessNotReadyError, HTTP_STATUS, maxSocketPathBytes, type EventQuery } from './api';
@@ -176,13 +177,21 @@ export class HarnessHttpServer {
     });
   }
 
-  /** Unlink the socket file only if it is still the one this server created (same inode). */
+  /**
+   * Unlink the socket file only if it is still the one this server created
+   * (same inode); a private fallback dir (`autodev-harness-<hash>`) is removed
+   * too once empty.
+   */
   removeOwnSocket(): void {
     if (!this._socket || this._socketIno === null) { return; }
     try {
       const st = fs.lstatSync(this._socket);
       if (st.isSocket() && st.ino === this._socketIno) { fs.unlinkSync(this._socket); }
     } catch { /* gone */ }
+    const dir = path.dirname(this._socket);
+    if (/^autodev-harness-[0-9a-f]{16}$/.test(path.basename(dir))) {
+      try { fs.rmdirSync(dir); } catch { /* not empty / gone */ }
+    }
   }
 
   /** End every stream, stop listening, drop idle keep-alive sockets. Idempotent. */

@@ -45,6 +45,7 @@ import * as child_process from 'child_process';
 import { randomUUID } from 'crypto';
 import { ensureGrokTrustAt } from './trustStore';
 import { eventTypeFor } from '../../hookEventNormalizer';
+import { recordHookEvent } from '../../core/hookSink';
 import { RateLimitDetector } from '../../rateLimit';
 import { saveSessionId, getSessionId, clearSessionId } from '../../sessionState';
 import { MCP_STARTUP_TIMEOUT_DEFAULT_SEC } from '../../core/mcpStartupTimeout';
@@ -223,12 +224,9 @@ export function forceIdleGrokTui(root: string): void {
  * native Claude-Code hook schema (pixel-office reads `hook_event_name`).
  */
 function _emitGrokHook(root: string, hookEventName: string, extra: Record<string, unknown> = {}): void {
-  try {
-    const dir = path.join(root, '.autodev');
-    if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
-    const ev = { hook_event_name: hookEventName, event_type: eventTypeFor(hookEventName), provider: 'grok-tui', cwd: root, timestamp: new Date().toISOString(), ...extra };
-    fs.appendFileSync(path.join(dir, 'hooks-events.jsonl'), JSON.stringify(ev) + '\n', 'utf8');
-  } catch { /* non-critical */ }
+  // One ingest point (§4.5): HookBus when present, else legacy append + stamp.
+  const ev = { hook_event_name: hookEventName, event_type: eventTypeFor(hookEventName), provider: 'grok-tui', cwd: root, timestamp: new Date().toISOString(), ...extra };
+  recordHookEvent(root, ev);
 }
 
 /**

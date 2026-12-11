@@ -16,6 +16,7 @@ import * as net from 'net';
 import { execSync } from 'child_process';
 import { pathToFileURL } from 'url';
 import { normalizeEvent } from '../../hookEventNormalizer';
+import { recordHookEvent } from '../../core/hookSink';
 import { LiveNarrationStreamer, appendHookEventLine } from '../../core/liveNarration';
 import { OpencodeProviderUsage } from './ProviderUsage';
 import { setLatestUsage } from '../base/usageRegistry';
@@ -340,10 +341,9 @@ function _appendHookEvent(root: string, rawEv: Record<string, unknown>): void {
   try {
     const normalized = normalizeEvent('opencode-sdk', rawEv);
     if (!normalized) { return; }
-    const dir = path.join(root, '.autodev');
-    if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
-    fs.appendFileSync(path.join(dir, 'hooks-events.jsonl'), JSON.stringify(normalized) + '\n', 'utf8');
-  } catch { /* ignore write errors — non-critical */ }
+    // One ingest point (§4.5): HookBus when present, else legacy append + stamp.
+    recordHookEvent(root, normalized as unknown as Record<string, unknown>);
+  } catch { /* ignore — non-critical */ }
 }
 
 async function _startEventLogger(root: string, client: SdkClient): Promise<void> {

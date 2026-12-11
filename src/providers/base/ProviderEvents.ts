@@ -6,6 +6,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { eventTypeFor } from './ProviderNormalizer';
+import { recordHookEvent } from '../../core/hookSink';
 import type { HookEvent } from './types';
 
 export abstract class ProviderEvents {
@@ -30,11 +31,8 @@ export abstract class ProviderEvents {
 
   /** Append an already-built event to the workspace JSONL sink. */
   append(root: string, ev: HookEvent): void {
-    try {
-      const dir = path.join(root, '.autodev');
-      if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
-      fs.appendFileSync(path.join(dir, 'hooks-events.jsonl'), JSON.stringify(ev) + '\n', 'utf8');
-    } catch { /* non-critical telemetry */ }
+    // One ingest point (§4.5): HookBus when present, else legacy append + stamp.
+    recordHookEvent(root, ev as unknown as Record<string, unknown>);
   }
 
   /** Read every event currently in the workspace JSONL (best-effort). */

@@ -98,50 +98,91 @@ export function hooksJsonlPath(workspaceRoot: string): string {
 
 const HOOK_SCRIPTS_MARKER = '// __autodev_hooks_script__';
 
+/**
+ * Script revision, written into both generated scripts. Bump it whenever the
+ * script bodies change: `areHooksInstalled()` compares the files on disk with
+ * the current bodies and rewrites stale ones (see refreshHookScriptsIfStale),
+ * so existing installs pick the change up on the next start/connect/init.
+ *   v2 — stamp `_task_id` / `_turn_id` from `.autodev/current-turn.json` at
+ *        WRITE time (docs/HARNESS-API-PLAN.md §4.5); never fail the hook.
+ */
+export const HOOK_SCRIPTS_VERSION = 2;
+
+/**
+ * Shared JS (embedded in both scripts): read `<dir of jsonlPath>/current-turn.json`
+ * and stamp `_task_id`/`_turn_id` on the event. The keys are ALWAYS written
+ * (null between turns, or when the file is missing / corrupt) so a HookBus
+ * tailing the file treats the stamp as authoritative. One small sync read —
+ * no extra work on the hook's hot path beyond that.
+ */
+const HOOK_TURN_STAMP_JS = `function stampTurn(d, jsonlPath) {
+  let task = null, turn = null;
+  try {
+    const t = JSON.parse(fs.readFileSync(p.join(p.dirname(jsonlPath), 'current-turn.json'), 'utf8'));
+    if (t && typeof t.task_id === 'string') { task = t.task_id; }
+    if (t && typeof t.turn_id === 'string') { turn = t.turn_id; }
+  } catch { }
+  if (!Object.prototype.hasOwnProperty.call(d, '_task_id')) { d._task_id = task; d._turn_id = turn; }
+  else if (!Object.prototype.hasOwnProperty.call(d, '_turn_id')) { d._turn_id = null; }
+}`;
+
 /** Content of hook-append.js — reads stdin JSON, optionally overrides
- *  hook/provider fields, then appends to the JSONL sink.
+ *  hook/provider fields, stamps the current task/turn, then appends to the
+ *  JSONL sink. Never exits non-zero (a telemetry hook must not fail the agent).
  *  Args: <jsonlPath> [injectEvent] [injectProvider] */
-const HOOK_APPEND_SCRIPT = `${HOOK_SCRIPTS_MARKER}
+const HOOK_APPEND_SCRIPT = `${HOOK_SCRIPTS_MARKER} v${HOOK_SCRIPTS_VERSION}
 // Reads one JSON event from stdin and appends it to <jsonlPath>.
 // Args: <jsonlPath> [injectEvent] [injectProvider]
 // Compatible with both CJS and ESM host packages (uses createRequire shim).
 import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
+const fs = require('fs'), p = require('path');
 const [,, jsonlPath, injectEvent, injectProvider] = process.argv;
+${HOOK_TURN_STAMP_JS}
 let s = '';
 process.stdin.on('data', c => s += c).on('end', () => {
-  let d;
-  try { d = JSON.parse(s); } catch (e) { d = { _raw: s.replace(/[\\r\\n]+/g, ' ') }; }
-  if (injectEvent)    { d.hook     = injectEvent; }
-  if (injectProvider) { d.provider = injectProvider; }
-  d.timestamp = new Date().toISOString();
-  const fs = require('fs'), p = require('path');
-  fs.mkdirSync(p.dirname(jsonlPath), { recursive: true });
-  fs.appendFileSync(jsonlPath, JSON.stringify(d) + '\\n');
+  try {
+    let d;
+    try { d = JSON.parse(s); } catch (e) { d = null; }
+    if (!d || typeof d !== 'object' || Array.isArray(d)) { d = { _raw: s.replace(/[\\r\\n]+/g, ' ') }; }
+    if (injectEvent)    { d.hook     = injectEvent; }
+    if (injectProvider) { d.provider = injectProvider; }
+    d.timestamp = new Date().toISOString();
+    stampTurn(d, jsonlPath);
+    fs.mkdirSync(p.dirname(jsonlPath), { recursive: true });
+    fs.appendFileSync(jsonlPath, JSON.stringify(d) + '\\n');
+  } catch { }
 });
 `;
 
-/** Content of hook-event.js — reads a payload from a temp JSON file,
- *  appends it to the JSONL sink, then deletes the temp file.
- *  Args: <jsonlPath> <payloadFile> */
-const HOOK_EVENT_SCRIPT = `${HOOK_SCRIPTS_MARKER}
+/** Content of hook-event.js — reads a payload from a temp JSON file, stamps
+ *  the current task/turn, appends it to the JSONL sink, then deletes the temp
+ *  file. Args: <jsonlPath> <payloadFile> */
+const HOOK_EVENT_SCRIPT = `${HOOK_SCRIPTS_MARKER} v${HOOK_SCRIPTS_VERSION}
 // Reads a synthetic event payload from <payloadFile>, appends to <jsonlPath>,
 // then deletes the temp payload file.
 // Args: <jsonlPath> <payloadFile>
 // Compatible with both CJS and ESM host packages (uses createRequire shim).
 import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
-const [,, jsonlPath, payloadFile] = process.argv;
 const fs = require('fs'), p = require('path');
+const [,, jsonlPath, payloadFile] = process.argv;
+${HOOK_TURN_STAMP_JS}
 try {
   const d = JSON.parse(fs.readFileSync(payloadFile, 'utf8'));
   d.timestamp = new Date().toISOString();
+  stampTurn(d, jsonlPath);
   fs.mkdirSync(p.dirname(jsonlPath), { recursive: true });
   fs.appendFileSync(jsonlPath, JSON.stringify(d) + '\\n');
-} finally {
+} catch { } finally {
   try { fs.unlinkSync(payloadFile); } catch { }
 }
 `;
+
+/** Test seam: the exact generated script bodies. */
+export function hookScriptBodies(): { append: string; event: string } {
+  return { append: HOOK_APPEND_SCRIPT, event: HOOK_EVENT_SCRIPT };
+}
 
 function hookScriptsDir(workspaceRoot: string): string {
   return path.join(workspaceRoot, '.autodev', 'scripts');
@@ -154,6 +195,26 @@ function ensureHookScripts(workspaceRoot: string): void {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'hook-append.mjs'), HOOK_APPEND_SCRIPT, 'utf8');
   fs.writeFileSync(path.join(dir, 'hook-event.mjs'),  HOOK_EVENT_SCRIPT,  'utf8');
+}
+
+/**
+ * Rewrite `.autodev/scripts/hook-*.mjs` when their content differs from the
+ * current bodies (older HOOK_SCRIPTS_VERSION, hand-edited, or deleted). Called
+ * by the `are*HooksInstalled` checks when the settings entries are current —
+ * the settings commands embed only the script PATH, so without this an
+ * existing install would keep running the old script body forever. Returns
+ * true when something was rewritten. Never throws.
+ */
+export function refreshHookScriptsIfStale(workspaceRoot: string): boolean {
+  try {
+    const dir = hookScriptsDir(workspaceRoot);
+    const same = (f: string, body: string): boolean => {
+      try { return fs.readFileSync(path.join(dir, f), 'utf8') === body; } catch { return false; }
+    };
+    if (same('hook-append.mjs', HOOK_APPEND_SCRIPT) && same('hook-event.mjs', HOOK_EVENT_SCRIPT)) { return false; }
+    ensureHookScripts(workspaceRoot);
+    return true;
+  } catch { return false; }
 }
 
 /** Quote a file path for use in a shell command (handles spaces).  Uses
@@ -331,7 +392,10 @@ export function areClaudeHooksInstalled(workspaceRoot: string): boolean {
   // Treat as "not installed" if ANY autodev entry is stale (legacy
   // homedir-pointing form, or any other shape) so the migration step
   // re-runs and overwrites the lot with the current per-workspace form.
-  return allAutodev.every(g => isCurrentClaudeEntry(g, workspaceRoot));
+  const current = allAutodev.every(g => isCurrentClaudeEntry(g, workspaceRoot));
+  // Entries are current → make sure the scripts they run are too.
+  if (current) { refreshHookScriptsIfStale(workspaceRoot); }
+  return current;
 }
 
 export function installClaudeHooks(workspaceRoot: string): void {
@@ -433,7 +497,9 @@ export function areCopilotHooksInstalled(workspaceRoot: string): boolean {
   );
   if (allAutodev.length === 0) return false;
   // Same migration trigger as Claude: any stale entry → reinstall.
-  return allAutodev.every(e => isCurrentCopilotEntry(e, workspaceRoot));
+  const current = allAutodev.every(e => isCurrentCopilotEntry(e, workspaceRoot));
+  if (current) { refreshHookScriptsIfStale(workspaceRoot); }
+  return current;
 }
 
 export function installCopilotHooks(workspaceRoot: string): void {

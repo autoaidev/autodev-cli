@@ -25,10 +25,9 @@
 // already streams natively and must stay unchanged.
 // ---------------------------------------------------------------------------
 
-import * as fs from 'fs';
-import * as path from 'path';
 import { StringDecoder } from 'string_decoder';
 import { eventTypeFor } from '../hookEventNormalizer';
+import { recordHookEvent } from './hookSink';
 
 /** A minimal live hook event in the unified schema pixel-office consumes. */
 export interface LiveHookEvent {
@@ -68,11 +67,9 @@ export function buildNotificationEvent(provider: string, root: string, message: 
  * own emit callback instead.
  */
 export function appendHookEventLine(root: string, ev: LiveHookEvent): void {
-  try {
-    const dir = path.join(root, '.autodev');
-    if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
-    fs.appendFileSync(path.join(dir, 'hooks-events.jsonl'), JSON.stringify(ev) + '\n', 'utf8');
-  } catch { /* non-critical — never let a telemetry write break a task */ }
+  // One ingest point (§4.5): the HookBus when this process has one for `root`,
+  // else the legacy append + `_task_id`/`_turn_id` stamp. Never throws.
+  recordHookEvent(root, ev);
 }
 
 // Strip ANSI/VT control sequences so raw terminal stdout (copilot-cli /

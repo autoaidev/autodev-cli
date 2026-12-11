@@ -5,6 +5,14 @@ import * as crypto from 'crypto';
 
 function uuid(): string { return crypto.randomUUID(); }
 
+/** The real task id carried as `payload.task.id` (a non-empty string), if any. */
+function realTaskId(payload: Record<string, unknown>): string | undefined {
+  const t = payload['task'];
+  if (!t || typeof t !== 'object') { return undefined; }
+  const id = (t as Record<string, unknown>)['id'];
+  return typeof id === 'string' && id.trim() ? id : undefined;
+}
+
 // ---------------------------------------------------------------------------
 // A2A WebhookClient — mirrors PHP WebhookClient.php 1-to-1
 //
@@ -114,7 +122,10 @@ export class WebhookClient {
           status: { state: 'TASK_STATE_COMPLETED', timestamp: now }, metadata: { event: 'all_tasks_done', ...payload } } };
 
       case 'task_start': {
-        this.currentTaskId = uuid(); this.currentArtifactId = null;
+        // G12: the A2A taskId IS the real task id (TODO.md `[id]`), so the office
+        // and the harness talk about the same task; a random one only when the
+        // task has no id.
+        this.currentTaskId = realTaskId(payload) ?? uuid(); this.currentArtifactId = null;
         const taskObj = payload['task'];
         const taskText = typeof taskObj === 'string' ? taskObj
           : (taskObj && typeof taskObj === 'object' && 'text' in taskObj) ? String((taskObj as Record<string, unknown>)['text']) : '';
@@ -125,14 +136,14 @@ export class WebhookClient {
       }
 
       case 'task_done': {
-        const taskId = this.currentTaskId ?? uuid();
+        const taskId = realTaskId(payload) ?? this.currentTaskId ?? uuid();
         this.currentTaskId = null; this.currentArtifactId = null;
         return { task: { id: taskId, contextId: this.contextId,
           status: { state: 'TASK_STATE_COMPLETED', timestamp: now }, metadata: payload } };
       }
 
       case 'task_fail': {
-        const taskId = this.currentTaskId ?? uuid();
+        const taskId = realTaskId(payload) ?? this.currentTaskId ?? uuid();
         const errorText = typeof payload['error'] === 'string' ? payload['error'] : 'Task failed';
         this.currentTaskId = null; this.currentArtifactId = null;
         return { task: { id: taskId, contextId: this.contextId,

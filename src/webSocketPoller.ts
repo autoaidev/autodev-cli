@@ -6,9 +6,8 @@ import * as path from 'path';
 import { VncSessionManager } from './vnc/manager';
 import { RdpSessionManager } from './rdp/manager';
 import { saveAttachment } from './messageBuilder';
-import { shortId, parseTodo } from './todo';
-import { todoWriter } from './todoWriteManager';
-import { TodoTaskVerifier, TodoState } from './todoTaskVerifier';
+import { shortId, isValidTaskId } from './todo';
+import { TaskEnqueuer } from './core/loopControl';
 import { isKnownSlashCommand } from './core/commands';
 import { handleFbRequest } from './fileBrowser';
 import { handleGitRequest } from './git/gitRequest';
@@ -71,11 +70,16 @@ export class WebSocketPoller {
   private _seenDeliveriesFile: string | null = null;
   private static readonly MAX_SEEN_DELIVERIES = 2000;
 
-  // Verify-and-re-append backstop for pushed tasks. A delivered task is tracked
-  // here until its line is DURABLY present in TODO.md; a grok-acp turn that
-  // clobbers TODO.md is repaired on the next tick, and the task_ack is deferred
-  // until the line is confirmed present (so the office's 45s sweep stays armed).
-  private _todoVerifier: TodoTaskVerifier | null = null;
+  // Verify-and-re-append backstop for pushed tasks lives in the loop's
+  // TaskEnqueuer (core/loopControl.ts — the ONE enqueue body, shared with the
+  // harness). A delivered task is tracked there until its line is DURABLY present
+  // in TODO.md; a grok-acp turn that clobbers TODO.md is repaired on the next
+  // tick, and the task_ack (routed back through _sendTaskAck) is deferred until
+  // the line is confirmed present (so the office's 45s sweep stays armed).
+  // `_enqueuer` is injected by the loop; `_ownEnqueuer` is a private fallback
+  // for a poller used standalone (tests / tools without a TaskLoopRunner).
+  private _enqueuer: TaskEnqueuer | null = null;
+  private _ownEnqueuer: TaskEnqueuer | null = null;
 
   // Heartbeat: send a WS Ping every 25 s and expect a Pong. If 2 pings in a
   // row come back without a pong (≈55 s), force-reconnect. Without this the
@@ -94,6 +98,12 @@ export class WebSocketPoller {
 
   /** Called once when the WS connection is first established (and on each reconnect). */
   setOnConnect(cb: () => void): void { this._onConnect = cb; }
+
+  /** Use the loop's TaskEnqueuer for user_message tasks (its verifier acks through us). */
+  setEnqueuer(enqueuer: TaskEnqueuer): void {
+    this._enqueuer = enqueuer;
+    enqueuer.setAckSink((dbTaskId) => this._sendTaskAck(dbTaskId));
+  }
 
   /** Called whenever a task is successfully appended to TODO.md via a WS push. */
   setOnTaskAppend(cb: () => void): void { this._onTaskAppend = cb; }
@@ -207,36 +217,29 @@ export class WebSocketPoller {
   }
 
   /**
-   * Lazily build the verify-and-re-append poller (needs `_todoPath`, set in
-   * start()). Wires the TODO.md read, the idempotent re-append, and the deferred
-   * ack to this poller's real implementations.
+   * The enqueue body for user_message tasks: the injected loop TaskEnqueuer, or
+   * (standalone poller) a lazily-built private one wired to this poller's TODO
+   * path, wake callback and deferred ack.
    */
-  private _verifier(): TodoTaskVerifier {
-    if (!this._todoVerifier) {
-      this._todoVerifier = new TodoTaskVerifier({
-        readState: (): TodoState => {
-          const present = new Set<string>();
-          const done = new Set<string>();
-          for (const t of parseTodo(this._todoPath)) {
-            if (!t.id) { continue; }
-            (t.status === 'done' ? done : present).add(t.id);
-          }
-          return { present, done };
-        },
-        appendIfAbsent: (id, payload) => todoWriter.appendIfAbsent(this._todoPath, payload, id).then(() => undefined),
-        sendAck: (dbTaskId) => this._sendTaskAck(dbTaskId),
-        onReappended: () => this._onTaskAppend?.(),
+  private _queue(): TaskEnqueuer {
+    if (this._enqueuer) { return this._enqueuer; }
+    if (!this._ownEnqueuer) {
+      this._ownEnqueuer = new TaskEnqueuer({
+        getTodoPath: () => this._todoPath,
+        onWake: () => this._onTaskAppend?.(),
         log: (m) => this._log(m),
       });
+      this._ownEnqueuer.setAckSink((dbTaskId) => this._sendTaskAck(dbTaskId));
     }
-    return this._todoVerifier;
+    return this._ownEnqueuer;
   }
 
   /** Tear down the connection permanently. */
   destroy(): void {
     this._destroyed = true;
     this._stopHeartbeat();
-    this._todoVerifier?.stop();
+    this._ownEnqueuer?.stop();
+    this._enqueuer?.setAckSink(null); // the loop's enqueuer outlives this socket
     this._vncManager.stopAll();
     this._rdpManager.stopAll();
     if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
@@ -697,7 +700,7 @@ export class WebSocketPoller {
         // Idempotent server-side; only for real DB tasks (metadata.taskId present).
         if (meta['event'] === 'user_message' && typeof meta['taskId'] === 'string') {
           const dbId = meta['taskId'] as string;
-          if (!this._todoVerifier?.has(dbId)) { this._sendTaskAck(dbId); }
+          if (!(this._enqueuer ?? this._ownEnqueuer)?.isTracking(dbId)) { this._sendTaskAck(dbId); }
         }
         return;
       }
@@ -799,7 +802,7 @@ export class WebSocketPoller {
       // office shows. Reusing dbTaskId makes our TODO task == the server's task,
       // so task_start/done update that one row. Only mint an id when the frame has
       // none (older server). Attachments still share this id as their prefix.
-      const wsTaskId = dbTaskId ?? shortId();
+      const wsTaskId = (dbTaskId && isValidTaskId(dbTaskId)) ? dbTaskId : shortId();
       const rawParts = meta['parts'] as Array<Record<string, unknown>> | undefined;
       const textParts: string[] = [];
       const attRefs: string[] = [];
@@ -847,21 +850,20 @@ export class WebSocketPoller {
       }
 
       if (!this._todoPath) { this._log('WS failed to append task to TODO.md: todoPath is empty'); return; }
-      // Append the task immediately so the loop can pick it up now — but
-      // idempotently by id, and WITHOUT acking. A grok-acp turn may clobber this
-      // line; the verify poller (registered below) repairs the clobber on its
-      // next tick and only sends task_ack once the line is DURABLY present. Until
-      // then the office's 45s redelivery sweep stays armed as a backstop, so a
-      // CLI crash before the line is durable still gets the task re-pushed.
-      todoWriter.appendIfAbsent(this._todoPath, fullText, wsTaskId)
+      // LoopControl.enqueue body (core/loopControl.ts TaskEnqueuer): append the
+      // task immediately so the loop can pick it up now — idempotently by id, and
+      // WITHOUT acking — register it with the verify poller and wake the loop. A
+      // grok-acp turn may clobber this line; the verifier repairs the clobber on
+      // its next tick and only sends task_ack (via _sendTaskAck) once the line is
+      // DURABLY present. Until then the office's 45s redelivery sweep stays armed
+      // as a backstop, so a CLI crash before the line is durable still gets the
+      // task re-pushed.
+      this._queue().enqueue(fullText, { id: wsTaskId, source: 'office', dbTaskId })
         .then(() => {
           // At-least-once: only record the delivery as seen AFTER the durable
           // TODO append succeeds. On failure we leave it unseen so the server's
           // reconnect replay re-delivers it instead of dropping it.
           if (taskId) { this._markSeenDelivery(taskId); }
-          // Register for verify-and-re-append. The ack is deferred to the poller.
-          this._verifier().track(wsTaskId, fullText, dbTaskId);
-          this._onTaskAppend?.();
         })
         .catch(err => { this._log(`WS failed to append task to TODO.md: ${err}`); });
     }

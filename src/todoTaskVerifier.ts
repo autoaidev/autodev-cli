@@ -62,6 +62,12 @@ export interface TodoTaskVerifierOptions {
   sendAck: (dbTaskId: string) => void;
   /** Fired after a re-append so callers can nudge the loop (optional). */
   onReappended?: () => void;
+  /**
+   * Fired once per tracked task when it is confirmed — durably present
+   * (`'present'`) or already completed (`'done'`) — right after the deferred ack.
+   * This is the moment the harness reports `task.delivered` (§3.3). Optional.
+   */
+  onConfirmed?: (id: string, how: 'present' | 'done') => void;
   log?: (msg: string) => void;
 }
 
@@ -121,6 +127,7 @@ export class TodoTaskVerifier {
         // backstop; ack so it un-fades, then stop tracking (never re-append).
         if (task.dbTaskId) { this._opts.sendAck(task.dbTaskId); }
         this._tasks.delete(id);
+        this._confirmed(id, 'done');
         continue;
       }
       if (state.present.has(id)) {
@@ -129,6 +136,7 @@ export class TodoTaskVerifier {
           // Durably present → NOW send the deferred ack and stop polling it.
           if (task.dbTaskId) { this._opts.sendAck(task.dbTaskId); }
           this._tasks.delete(id);
+          this._confirmed(id, 'present');
         }
       } else {
         // Clobbered (or never landed) → repair idempotently and restart the
@@ -157,6 +165,10 @@ export class TodoTaskVerifier {
 
   private _stopTimer(): void {
     if (this._timer) { clearInterval(this._timer); this._timer = null; }
+  }
+
+  private _confirmed(id: string, how: 'present' | 'done'): void {
+    try { this._opts.onConfirmed?.(id, how); } catch (err) { this._log(`todo verify: onConfirmed(${id}) threw: ${err}`); }
   }
 
   private _log(msg: string): void { this._opts.log?.(msg); }

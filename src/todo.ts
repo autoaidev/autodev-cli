@@ -57,6 +57,13 @@ export function parseTodoContent(content: string): Task[] {
 // it mints a DUPLICATE row (title `[id] text`) on every report.
 const TASK_ID_RE = /^\[(task-(?:\d{4}-\d{2}-\d{2}|\d{8})-[a-f0-9]{6}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-f0-9]{16})\]\s+(.+)$/i;
 
+/** True when `id` is a task id the TODO.md parser recognises as a `[id]` prefix
+ *  (`task-YYYY-MM-DD-hex6`, a UUID, or 16 hex). Any other id would be parsed as
+ *  part of the task text, so enqueue paths must reject it. */
+export function isValidTaskId(id: string): boolean {
+  return typeof id === 'string' && TASK_ID_RE.test(`[${id}] x`);
+}
+
 /** Extract optional leading task ID, e.g. "[task-2026-04-21-a3f9k2] actual text" */
 function extractId(raw: string): { id?: string; text: string } {
   const m = raw.match(TASK_ID_RE);
@@ -364,4 +371,136 @@ export function pruneTodoToArchive(todoPath: string, workspaceRoot: string): num
   }
 
   return doneCount;
+}
+
+// ---------------------------------------------------------------------------
+// Harness / LoopControl helpers (docs/HARNESS-API-PLAN.md §3.3-§3.5, Q2, G15, G17)
+// ---------------------------------------------------------------------------
+
+/** Locate the line index of `task` in `lines`: by id, then by line number (text
+ *  verified), then by text. Returns -1 when nothing matches. Any marker matches. */
+function findTaskLineIndex(lines: string[], task: Pick<Task, 'id' | 'text' | 'line'>): number {
+  const parsed = lines.map((ln, i) => parseLine(ln, i + 1));
+  if (task.id) {
+    const i = parsed.findIndex(t => t?.id === task.id);
+    if (i >= 0) { return i; }
+  }
+  const li = (task.line ?? 0) - 1;
+  if (li >= 0 && li < parsed.length && parsed[li] && parsed[li]!.text === task.text) { return li; }
+  return parsed.findIndex(t => !!t && t.text === task.text);
+}
+
+/** Leading indent + optional `- ` of a task line (preserved on rewrites). */
+function linePrefix(ln: string): string {
+  const m = ln.match(/^(\s*(?:-\s*)?)\[/u);
+  return m ? m[1] : '- ';
+}
+
+/**
+ * Stable id for a TODO line that has no `[id]` (G15). 16 hex (matches TASK_ID_RE),
+ * derived from the text plus how many identical lines precede it, so two equal
+ * lines still get distinct ids. Written back to the line by {@link assignTaskId}.
+ */
+export function stableTaskId(text: string, occurrence = 0): string {
+  return crypto.createHash('sha1').update(`${text}\n${occurrence}`).digest('hex').slice(0, 16);
+}
+
+/**
+ * Write `id` into the line of an id-less `task` (`- [ ] text` → `- [ ] [id] text`).
+ * Returns true when the line now carries the id. A line that already has an id is
+ * left untouched (returns true only if it is this id).
+ */
+export function assignTaskId(filePath: string, task: Pick<Task, 'id' | 'text' | 'line'>, id: string): boolean {
+  if (!fs.existsSync(filePath)) { return false; }
+  const content = fs.readFileSync(filePath, 'utf8');
+  const lines = content.split('\n');
+  const idx = findTaskLineIndex(lines, { text: task.text, line: task.line });
+  if (idx < 0) { return false; }
+  const cur = parseLine(lines[idx], idx + 1);
+  if (!cur) { return false; }
+  if (cur.id) { return cur.id === id; }
+  const m = lines[idx].match(/^(\s*(?:-\s*)?(?:\[x\]\s*(?:\d{4}-\d{2}-\d{2}\s+)?|\[~\]\s*|\[\s+\]\s*))(.+)$/iu);
+  if (!m) { return false; }
+  lines[idx] = `${m[1]}[${id}] ${m[2]}`;
+  fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
+  return true;
+}
+
+/**
+ * Insert a `- [ ] [id] text` line BEFORE the first `[ ]` line in the file
+ * (`priority:"high"`). parseTodo/pickNextTask ignore sections, so the first open
+ * line anywhere is what the loop picks next. Idempotent by id: a no-op when a
+ * line with this id already exists. Falls back to {@link appendTask} when the file
+ * has no `[ ]` line.
+ */
+export function insertTaskAtHead(filePath: string, text: string, id: string): string {
+  const content = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
+  const parsed = parseTodoContent(content);
+  if (parsed.some(t => t.id === id)) { return id; }
+  const first = parsed.find(t => t.status === 'todo');
+  if (!first) { return appendTask(filePath, text, id); }
+  const lines = content.split('\n');
+  const idx = first.line - 1;
+  lines.splice(idx, 0, `${linePrefix(lines[idx])}[ ] [${id}] ${text}`);
+  fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
+  return id;
+}
+
+/** Text of a terminal line without a trailing `(cancelled)` / `(failed: …)` label. */
+function baseText(text: string): string {
+  return text.replace(/\s+\((?:cancelled|failed:[^)]*)\)\s*$/u, '');
+}
+
+/**
+ * Rewrite `task`'s line (any marker) to `- [x] <date> [id] text (cancelled)` (Q2).
+ * `[x]` keeps the parser unchanged and older loops from re-claiming it. Returns
+ * true when a line was rewritten (or already carried the label).
+ */
+export function markCancelled(filePath: string, task: Pick<Task, 'id' | 'text' | 'line'>): boolean {
+  if (!fs.existsSync(filePath)) { return false; }
+  const lines = fs.readFileSync(filePath, 'utf8').split('\n');
+  const idx = findTaskLineIndex(lines, task);
+  if (idx < 0) { return false; }
+  const cur = parseLine(lines[idx], idx + 1);
+  if (!cur) { return false; }
+  if (cur.status === 'done' && /\(cancelled\)\s*$/u.test(cur.text)) { return true; }
+  const date = new Date().toISOString().slice(0, 10);
+  const id = cur.id ?? task.id;
+  lines[idx] = `${linePrefix(lines[idx])}[x] ${date} ${id ? `[${id}] ` : ''}${baseText(cur.text)} (cancelled)`;
+  fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
+  return true;
+}
+
+/**
+ * Move `task`'s line into a `## Failed` section as
+ * `- [x] <date> [id] text (failed: <reason>)` (G17 / Q2). `[x]` means neither
+ * pickNextTask, the stranded sweep nor `autoResetPendingTasks` (which only touches
+ * `[~]`) can re-claim it. The section is created at the end of the file when
+ * absent. Returns true when the line was moved.
+ */
+export function moveTaskToFailed(filePath: string, task: Pick<Task, 'id' | 'text' | 'line'>, reason: string): boolean {
+  if (!fs.existsSync(filePath)) { return false; }
+  const lines = fs.readFileSync(filePath, 'utf8').split('\n');
+  const idx = findTaskLineIndex(lines, task);
+  if (idx < 0) { return false; }
+  const cur = parseLine(lines[idx], idx + 1);
+  if (!cur) { return false; }
+  const date = new Date().toISOString().slice(0, 10);
+  const id = cur.id ?? task.id;
+  const safeReason = String(reason || 'failed').replace(/[()\n\r]/g, ' ').trim().slice(0, 120);
+  const entry = `- [x] ${date} ${id ? `[${id}] ` : ''}${baseText(cur.text)} (failed: ${safeReason})`;
+  lines.splice(idx, 1);
+  const headIdx = lines.findIndex(l => /^##\s+Failed\s*$/u.test(l.trim()));
+  if (headIdx >= 0) {
+    // Insert at the end of the Failed section (before the next heading).
+    let at = headIdx + 1;
+    while (at < lines.length && !/^#{1,6}\s+/u.test(lines[at])) { at++; }
+    while (at > headIdx + 1 && lines[at - 1].trim() === '') { at--; }
+    lines.splice(at, 0, entry);
+  } else {
+    while (lines.length && lines[lines.length - 1].trim() === '') { lines.pop(); }
+    lines.push('', '## Failed', entry, '');
+  }
+  fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
+  return true;
 }

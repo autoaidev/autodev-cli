@@ -1,4 +1,5 @@
-import { appendTask, appendTaskIfAbsent, resetToTodo, resetAllInProgress, markDone, markInProgress, Task } from './todo';
+import { appendTask, appendTaskIfAbsent, resetToTodo, resetAllInProgress, markDone, markInProgress, Task,
+    insertTaskAtHead, markCancelled, moveTaskToFailed, assignTaskId } from './todo';
 
 /**
  * Serialises all mutating TODO.md operations so concurrent callers
@@ -51,6 +52,26 @@ class TodoWriteManager {
     /** Mark a task as [x] done in TODO.md. */
     markDone(filePath: string, task: Task): Promise<void> {
         return this._enqueue(filePath, () => markDone(filePath, task));
+    }
+
+    /** Idempotent-by-id insert BEFORE the first `[ ]` line (`priority: high`). */
+    insertAtHeadIfAbsent(filePath: string, text: string, id: string): Promise<string> {
+        return this._enqueue(filePath, () => insertTaskAtHead(filePath, text, id));
+    }
+
+    /** Rewrite a task line to `- [x] <date> [id] text (cancelled)`. */
+    markCancelled(filePath: string, task: Pick<Task, 'id' | 'text' | 'line'>): Promise<boolean> {
+        return this._enqueue(filePath, () => markCancelled(filePath, task));
+    }
+
+    /** Move a task line into `## Failed` as `- [x] <date> [id] text (failed: reason)`. */
+    moveToFailed(filePath: string, task: Pick<Task, 'id' | 'text' | 'line'>, reason: string): Promise<boolean> {
+        return this._enqueue(filePath, () => moveTaskToFailed(filePath, task, reason));
+    }
+
+    /** Write a stable `[id]` into an id-less task line. */
+    assignId(filePath: string, task: Pick<Task, 'id' | 'text' | 'line'>, id: string): Promise<boolean> {
+        return this._enqueue(filePath, () => assignTaskId(filePath, task, id));
     }
 
     /** Move a [ ] task to [~] in-progress (used to flag a provider hard-failure

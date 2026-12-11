@@ -33,7 +33,7 @@ export async function startFakeLoop({ todo, behavior, settings = {}, files = {},
   const { TaskLoopRunner } = await import('../../out/taskLoop.js');
   const { NodeFileWatcher } = await import('../../out/core/adapters.js');
   const { newMessageOutput } = await import('../../out/sessionState.js');
-  const { parseTodo, markDone } = await import('../../out/todo.js');
+  const { parseTodo, markDone, markInProgress } = await import('../../out/todo.js');
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-fakeloop-'));
   fs.mkdirSync(path.join(root, '.autodev'), { recursive: true });
@@ -64,6 +64,8 @@ export async function startFakeLoop({ todo, behavior, settings = {}, files = {},
       done() { const t = findLine(label); if (t) { markDone(todoPath, t); } fs.writeFileSync(exitFile, '0\n'); },
       doneNoExit() { const t = findLine(label); if (t) { markDone(todoPath, t); } },
       exit(code) { fs.writeFileSync(exitFile, `${code}\n`); },
+      /** Mark the line [~] (deferred / in progress) and exit 0. */
+      progress() { const t = findLine(label); if (t) { markInProgress(todoPath, t); } fs.writeFileSync(exitFile, '0\n'); },
       hardFail() {
         fs.appendFileSync(path.join(root, '.autodev', 'hooks-events.jsonl'), JSON.stringify({
           hook_event_name: 'StopFailure', event_type: 'stop_failure', error: 'boom', timestamp: new Date().toISOString(),

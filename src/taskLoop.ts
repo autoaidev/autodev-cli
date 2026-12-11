@@ -1074,6 +1074,10 @@ export class TaskLoopRunner implements LoopControl {
     // is done (it always releases the gate, bounded by its own deadline).
     if (this._shutdownGate) { await this._shutdownGate; }
 
+    // A cancel the loop stopped before finalizing: settle it now (no provider
+    // wait — the host is closing the sessions) so the line and the office agree.
+    await this._abandonCancel(todoPath);
+
     const elapsed = Math.round((Date.now() - this._loopStartTime) / 1000);
     this._notifyWebhook('loop_complete', {
       total:     this._completedCount + this._failedCount,
@@ -1906,7 +1910,8 @@ export class TaskLoopRunner implements LoopControl {
   snapshot(): LoopSnapshot {
     let queue = 0;
     const p = this._todoFile();
-    if (p) { try { queue = parseTodo(p).filter(t => t.status === 'todo').length; } catch { /* unreadable */ } }
+    // Open `[ ]` lines, excluding the one the running turn is working on.
+    if (p) { try { queue = parseTodo(p).filter(t => t.status === 'todo' && (!t.id || t.id !== this._currentTaskId)).length; } catch { /* unreadable */ } }
     let model: string | null = null;
     try { model = this._settings ? (resolveConfiguredModel(this._settings) ?? null) : null; } catch { model = null; }
     let provider: string | null = null;
@@ -2082,6 +2087,21 @@ export class TaskLoopRunner implements LoopControl {
     }
   }
 
+  /** Loop stopping with a cancel still pending: rewrite + emit without waiting on the provider. */
+  private async _abandonCancel(todoPath: string): Promise<void> {
+    const rec = this._cancel;
+    if (!rec) { return; }
+    this._cancel = null;
+    try {
+      if (!rec.resume) {
+        const line = this._findLine(todoPath, rec.taskId);
+        if (line) { await todoWriter.markCancelled(todoPath, line).catch(() => false); }
+        this._forgetTask(rec.taskId);
+        this._emitCancelled(rec.taskId, line?.text ?? rec.text, rec.reason);
+      }
+    } finally { rec.resolveFinalized(); }
+  }
+
   /** Queued (not running) cancel: tombstone synchronously, rewrite the line, emit. */
   private async _cancelQueued(taskId: string, reason: string): Promise<CancelResult> {
     const resolved = Promise.resolve();
@@ -2206,8 +2226,12 @@ export class TaskLoopRunner implements LoopControl {
    */
   private async _ensureTaskId(todoPath: string, task: Task, tasks: Task[]): Promise<Task> {
     if (task.id) { return task; }
-    const occurrence = tasks.filter(t => t.line < task.line && !t.id && t.text === task.text).length;
-    const id = stableTaskId(task.text, occurrence);
+    // Occurrence = identical lines above it, so duplicate texts get distinct ids;
+    // bump past any id already in the file (an earlier duplicate adopted it).
+    let occurrence = tasks.filter(t => t.line < task.line && t.text === task.text).length;
+    const taken = new Set(tasks.map(t => t.id).filter((x): x is string => !!x));
+    let id = stableTaskId(task.text, occurrence);
+    while (taken.has(id)) { id = stableTaskId(task.text, ++occurrence); }
     const ok = await todoWriter.assignId(todoPath, task, id).catch(() => false);
     if (!ok) { this._cb?.log(`⚠️ Could not write task id ${id} back to TODO.md (tracking it in memory only)`); }
     return { ...task, id };

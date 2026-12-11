@@ -41,9 +41,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomBytes } from 'crypto';
-import { redactDeep } from './redactSecrets';
-import { EventRing, formatCursor, parseCursor, type EventDraft, type RingEntry } from '../harness/ring';
-import { EnvelopeNormalizer, type NormalizerOptions, type NormalizerTimers } from '../harness/normalize';
+import { redactDeep, redactSecrets } from './redactSecrets';
+import { EventRing, RING_MAX_BYTES, RING_MAX_EVENTS, formatCursor, parseCursor, type EventDraft, type RingEntry } from '../harness/ring';
+import { EnvelopeNormalizer, preTruncateStrings, type NormalizerOptions, type NormalizerTimers } from '../harness/normalize';
 import { removeCurrentTurn, writeCurrentTurn } from '../harness/currentTurn';
 import type { EventType, HarnessErrorCode, HarnessEvent, Liveness, LoopState, TurnOutcome } from '../harness/types';
 
@@ -74,6 +74,14 @@ export const TAIL_MAX_LINE_BYTES = 8 * 1024 * 1024;
 export const AGENT_IDLE_REEMIT_MS = 60_000;
 /** lifecycle() and the hook-line path can both report reauth/rate-limit: collapse within this window. */
 export const ERROR_DEDUPE_MS = 10_000;
+/**
+ * Ring caps while nothing serves the stream (B5): every loop process has a bus,
+ * but only a harness transport (HTTP/SSE/stdio) replays it. Until one attaches
+ * (`enableFullRetention()`, also implied by the first `subscribe()`), the ring
+ * keeps 1,000 events / 2 MB; afterwards the §6 caps (10,000 / 16 MB).
+ */
+export const RING_LEAN_MAX_EVENTS = 1_000;
+export const RING_LEAN_MAX_BYTES = 2 * 1024 * 1024;
 const TURN_HINTS_MAX = 32;
 const ERROR_DEDUPE_MAX = 64;
 
@@ -123,8 +131,11 @@ export interface HookBusOptions {
   pollMs?: number;
   tailChunkBytes?: number;
   maxLineBytes?: number;
+  /** Full-retention ring caps (default 10,000 events / 16 MB). */
   ringMaxEvents?: number;
   ringMaxBytes?: number;
+  /** Start with the full caps instead of the lean ones (default false; see enableFullRetention). */
+  fullRetention?: boolean;
   maxSubscribers?: number;
   subscriberMaxEvents?: number;
   subscriberMaxBytes?: number;
@@ -286,6 +297,19 @@ function strOrNull(v: unknown): string | null {
   return typeof v === 'string' && v ? v : null;
 }
 
+/** The smallest safe line for a payload that cannot be redacted / serialized. */
+function minimalLine(raw: Record<string, unknown>, stamped: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const k of ['hook_event_name', 'hook', 'event', 'event_type', 'provider', 'session_id', 'timestamp']) {
+    const v = raw[k];
+    if (typeof v === 'string' || typeof v === 'number') { out[k] = v; }
+  }
+  for (const k of Object.values(HOOK_LINE_KEYS)) {
+    if (k in stamped) { out[k] = stamped[k]; }
+  }
+  return out;
+}
+
 export class HookBus {
   private static readonly _byRoot = new Map<string, HookBus>();
 
@@ -336,6 +360,7 @@ export class HookBus {
   private _closed = false;
   private _idleTimer: unknown = null;
   private _wroteTurnFile = false;
+  private _fullRetention = false;
 
   // tail state
   private _tailOffset = 0;
@@ -359,13 +384,18 @@ export class HookBus {
     this._timers = opts.timers ?? defaultTimers;
     this._redact = opts.redact ?? redactDeep;
     this._lastPublishAt = this._clock();
+    const full = this._fullCaps();
+    this._fullRetention = opts.fullRetention === true;
     this._ring = new EventRing({
       epoch: this.epoch,
       startSeq: opts.startSeq,
-      maxEvents: opts.ringMaxEvents,
-      maxBytes: opts.ringMaxBytes,
+      maxEvents: this._fullRetention ? full.events : Math.min(full.events, RING_LEAN_MAX_EVENTS),
+      maxBytes: this._fullRetention ? full.bytes : Math.min(full.bytes, RING_LEAN_MAX_BYTES),
       clock: this._clock,
     });
+    // A new bus = a new loop owns this root: whatever current-turn.json says is
+    // from a previous process (possibly SIGKILLed mid-turn) → reset it to nulls.
+    if (opts.persistCurrentTurn !== false) { writeCurrentTurn(this.root, null); this._wroteTurnFile = true; }
     this._norm = new EnvelopeNormalizer({
       ...(opts.normalizer ?? {}),
       emit: (d) => this._publishDraft(d),
@@ -377,6 +407,30 @@ export class HookBus {
     if (idleMs > 0) {
       this._idleTimer = this._timers.setInterval(() => this.tickIdle(), Math.max(250, Math.floor(idleMs / 4)));
     }
+  }
+
+  // ── retention ────────────────────────────────────────────────────────────
+
+  private _fullCaps(): { events: number; bytes: number } {
+    return { events: this._o.ringMaxEvents ?? RING_MAX_EVENTS, bytes: this._o.ringMaxBytes ?? RING_MAX_BYTES };
+  }
+
+  /** True once the ring runs with the full §6 caps. */
+  get fullRetention(): boolean { return this._fullRetention; }
+
+  /**
+   * Raise the replay ring from the lean caps (1,000 events / 2 MB) to the full
+   * §6 caps (`ringMaxEvents`/`ringMaxBytes`, default 10,000 / 16 MB). A harness
+   * transport (HTTP/SSE/stdio server) calls this when it starts serving, so
+   * replay covers what happened before its first client; the first
+   * `subscribe()` also implies it. Idempotent; never shrinks. Retained events
+   * and seqs are kept.
+   */
+  enableFullRetention(): void {
+    if (this._fullRetention || this._closed) { return; }
+    this._fullRetention = true;
+    const full = this._fullCaps();
+    this._ring.resize(Math.max(full.events, this._ring.maxEvents), Math.max(full.bytes, this._ring.maxBytes));
   }
 
   // ── read-only state ──────────────────────────────────────────────────────
@@ -411,37 +465,31 @@ export class HookBus {
     const out: HarnessEvent[] = [];
     const prev = this._collect;
     this._collect = out;
-    let red: Record<string, unknown>;
-    let task: string | null;
-    let turn: string | null;
     const preStamped = Object.prototype.hasOwnProperty.call(raw, HOOK_LINE_KEYS.task);
+    const task: string | null = preStamped ? strOrNull(raw[HOOK_LINE_KEYS.task]) : this._turn?.task_id ?? null;
+    const turn: string | null = preStamped ? strOrNull(raw[HOOK_LINE_KEYS.turn]) : this._turn?.turn_id ?? null;
+    // Redaction, normalize and the file append are independent (A17/B11): a
+    // throwing redactor / normalizer must never cost the line in
+    // hooks-events.jsonl (the app tailer + office forwarder read it).
+    const red = this._redactLine(raw);
     try {
-      red = this._redact(raw);
-      if (preStamped) {
-        task = strOrNull(raw[HOOK_LINE_KEYS.task]);
-        turn = strOrNull(raw[HOOK_LINE_KEYS.turn]);
-      } else {
-        task = this._turn?.task_id ?? null;
-        turn = this._turn?.turn_id ?? null;
-      }
       this._norm.ingest(red, { task_id: task, turn_id: turn, provider: opts.provider ?? this.provider });
-    } catch {
-      this._collect = prev;
-      return out;
-    } finally {
+    } catch { /* a normalizer bug never drops the file line */ }
+    finally {
       this._collect = prev;
     }
     const persist = this._o.persist !== false;
     if (persist || this._rawLine.size) {
       const line: Record<string, unknown> = { ...red };
       if (line['timestamp'] === undefined) { line['timestamp'] = new Date(this._clock()).toISOString(); }
-      if (!preStamped) {
+      if (!Object.prototype.hasOwnProperty.call(line, HOOK_LINE_KEYS.task)) {
         line[HOOK_LINE_KEYS.task] = task;
         line[HOOK_LINE_KEYS.turn] = turn;
       }
       line[HOOK_LINE_KEYS.seq] = this._ring.lastSeq;
       line[HOOK_LINE_KEYS.marker] = this.nonce;
-      const json = JSON.stringify(line);
+      let json: string;
+      try { json = JSON.stringify(line); } catch { json = JSON.stringify(minimalLine(raw, line)); }
       if (persist) {
         try {
           fs.mkdirSync(path.dirname(this.file), { recursive: true });
@@ -451,6 +499,23 @@ export class HookBus {
       this._emitRawLine(line, json, 'record');
     }
     return out;
+  }
+
+  /**
+   * Redact a raw line, best effort: the configured redactor; if it throws, a
+   * string-level pass over the JSON; if even that fails, a minimal line (hook
+   * name + timestamp) — never the unredacted payload.
+   */
+  private _redactLine(raw: Record<string, unknown>): Record<string, unknown> {
+    try {
+      const r = this._redact(raw);
+      if (isObj(r)) { return r; }
+    } catch { /* fall through */ }
+    try {
+      const r = JSON.parse(redactSecrets(JSON.stringify(raw))) as unknown;
+      if (isObj(r)) { return { ...r, _redaction: 'fallback' }; }
+    } catch { /* fall through */ }
+    return { ...minimalLine(raw, {}), _redaction: 'failed' };
   }
 
   /**
@@ -744,6 +809,7 @@ export class HookBus {
     if (this._subs.size >= (this._o.maxSubscribers ?? SUBSCRIBER_MAX)) {
       throw new HarnessBusError('too_many_subscribers', 'too many event subscribers');
     }
+    this.enableFullRetention(); // a consumer exists: §6 replay caps from now on
     const sub = new Subscription(this, opts, sink);
     this._subs.add(sub);
     const c = parseCursor(opts.since ?? null);
@@ -895,7 +961,9 @@ export class HookBus {
     if (!isObj(obj) || obj[HOOK_LINE_KEYS.marker] === this.nonce) { return; }
     if (this._rawLine.size) { this._emitRawLine(obj, s, 'tail'); }
     try {
-      const red = this._redact(obj);
+      // Cut huge strings BEFORE redaction (B10): the normalizer caps every field
+      // at ≤ 32 KB anyway, and the file line itself is never rewritten here.
+      const red = this._redact(preTruncateStrings(obj));
       const stamped = Object.prototype.hasOwnProperty.call(obj, HOOK_LINE_KEYS.task);
       this._norm.ingest(red, stamped
         ? { task_id: strOrNull(obj[HOOK_LINE_KEYS.task]), turn_id: strOrNull(obj[HOOK_LINE_KEYS.turn]), provider: this.provider }

@@ -74,7 +74,7 @@ await ok('cancel during the wait → finalizer, line cancelled, next task runs',
     assert.equal(verifyRuns(L), 1, 'verify gate ran only for the completed task');
     assert.equal(L.dispatches('hang forever'), 1, 'cancelled task never re-dispatched');
     const ct = JSON.parse(fs.readFileSync(path.join(L.root, '.autodev', 'current-turn.json'), 'utf8'));
-    assert.deepEqual(ct, { task_id: null, turn_id: null }, 'current-turn cleared at turn end');
+    assert.deepEqual({ task_id: ct.task_id, turn_id: ct.turn_id }, { task_id: null, turn_id: null }, 'current-turn cleared at turn end');
   } finally { await L.stop(); }
 });
 

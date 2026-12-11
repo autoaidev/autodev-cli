@@ -50,3 +50,32 @@ export async function withTimeout<T>(p: Promise<T>, ms: number, fallback: T): Pr
     if (t) { clearTimeout(t); }
   }
 }
+
+/**
+ * Hard bound (ms) on everything a provider cancel does AFTER its grace: the
+ * kill / evict / dispose escalation plus the wait for the turn to unwind. Every
+ * provider cancel finishes within `graceMs + CANCEL_ESCALATION_MS` (default
+ * 30 s + 3 s), strictly below the loop's own `cancelTimeoutMs` (35 s), so an
+ * escalation never outlives the loop's wait and then acts on the NEXT turn.
+ * (A user who raises AUTODEV_CANCEL_GRACE_MS past ~32 s also needs a larger
+ * loop timeout — the loop then just reports "not confirmed" and moves on.)
+ */
+export const CANCEL_ESCALATION_MS = 3000;
+
+/** A cancel's time budget, measured from its start: the in-band interrupt (and
+ *  the wait for the turn to end) gets `graceMs`; the escalation gets what is left
+ *  of `graceMs + CANCEL_ESCALATION_MS`. */
+export interface CancelBudget {
+  /** ms left of the grace (≥ 0). */
+  graceLeft(): number;
+  /** ms left of the whole budget, grace + escalation (≥ `minMs`). */
+  left(minMs?: number): number;
+}
+
+export function cancelBudget(graceMs: number, now: number = Date.now()): CancelBudget {
+  const g = Math.max(0, graceMs);
+  return {
+    graceLeft: () => Math.max(0, now + g - Date.now()),
+    left: (minMs = 0) => Math.max(minMs, now + g + CANCEL_ESCALATION_MS - Date.now()),
+  };
+}

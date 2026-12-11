@@ -86,12 +86,20 @@ export function processIdentity(pid: number): string | null {
   } catch { return null; }
 }
 
-/** pid alive AND (where both sides know it) the same process start identity. */
+/**
+ * Is the harness/loop named by `info` still running?
+ *   - pid must be > 1 (pid 1 = init: always "alive" via EPERM, never ours) and alive;
+ *   - linux: the recorded `pidStart` must match /proc/<pid>/stat starttime — a
+ *     record WITHOUT pidStart is stale (every writer on linux records it; a
+ *     hand-written / truncated file must not lock the root forever);
+ *   - other OSes (no cheap start identity): liveness only.
+ */
 export function isLiveHarness(info: { pid: number; pidStart?: string | null } | null | undefined): boolean {
-  if (!info || !pidAlive(info.pid)) { return false; }
-  if (!info.pidStart) { return true; }
+  if (!info || !Number.isInteger(info.pid) || info.pid <= 1 || !pidAlive(info.pid)) { return false; }
+  if (process.platform !== 'linux') { return true; } // no cheap identity: liveness only
+  if (!info.pidStart) { return false; }              // linux writers always record it → stale record
   const now = processIdentity(info.pid);
-  if (now === null) { return true; } // identity unavailable here → liveness only
+  if (now === null) { return true; }                 // /proc unreadable (hidepid / other user) → liveness only
   return now === info.pidStart;
 }
 
@@ -184,7 +192,7 @@ function persisted(pred: (e: HarnessRegistryEntry) => boolean): boolean {
  */
 export function registerHarness(entry: Omit<HarnessRegistryEntry, 'registeredAt'>): void {
   const rec: HarnessRegistryEntry = {
-    root: path.resolve(entry.root), pid: entry.pid, pidStart: entry.pidStart ?? null,
+    root: path.resolve(entry.root), pid: entry.pid, pidStart: entry.pidStart ?? processIdentity(entry.pid),
     port: entry.port ?? null, socket: entry.socket ?? null, registeredAt: new Date().toISOString(),
   };
   for (let attempt = 0; attempt < 3; attempt++) {

@@ -15,12 +15,15 @@ const PLUGIN_FILENAME = 'autodev-hooks.ts';
 const PLUGIN_MARKER   = '// __autodev_opencode_hooks__';
 /**
  * Plugin template revision, written on the marker line. Bump it whenever the
- * template changes: `isOpenCodeHooksInstalled()` treats any other revision as
- * stale, so the dispatcher's install-if-missing path rewrites old installs.
+ * template changes: `isOpenCodeHooksInstalled()` treats an OLDER (or missing)
+ * revision as stale, so the dispatcher's install-if-missing path upgrades old
+ * installs — and a NEWER revision (written by another CLI copy sharing the
+ * workspace) as installed, so copies never flip-flop / downgrade it.
  *   v2 — `AUTODEV_ROOT` env overrides the baked dir; `_task_id`/`_turn_id`
  *        stamped from `.autodev/current-turn.json` at write time (§4.5).
+ *   v3 — ignore a current-turn.json whose writer `pid` is dead.
  */
-export const OPENCODE_PLUGIN_VERSION = 2;
+export const OPENCODE_PLUGIN_VERSION = 3;
 const PLUGIN_VERSION_LINE = `${PLUGIN_MARKER} v${OPENCODE_PLUGIN_VERSION}`;
 
 function pluginDir(workspaceRoot: string): string {
@@ -66,8 +69,13 @@ function stampTurn(ev: Record<string, unknown>): void {
   let task: string | null = null, turn: string | null = null;
   try {
     const t = JSON.parse(readFileSync(CURRENT_TURN, 'utf8'));
-    if (t && typeof t.task_id === 'string') { task = t.task_id; }
-    if (t && typeof t.turn_id === 'string') { turn = t.turn_id; }
+    // A file left by a dead (SIGKILLed) loop names a task that is not running.
+    let live = true;
+    if (t && typeof t.pid === 'number' && t.pid > 0) {
+      try { process.kill(t.pid, 0); } catch (e) { live = !!e && (e as { code?: string }).code === 'EPERM'; }
+    }
+    if (live && t && typeof t.task_id === 'string') { task = t.task_id; }
+    if (live && t && typeof t.turn_id === 'string') { turn = t.turn_id; }
   } catch { }
   ev['_task_id'] = task;
   ev['_turn_id'] = turn;
@@ -419,23 +427,48 @@ export const AutodevHooksPlugin = async () => ({
 // Public API
 // ---------------------------------------------------------------------------
 
+/** Template revision on a plugin's first line: `v<N>` (unversioned marker = 1),
+ *  or null when the line is not our marker. */
+export function openCodePluginRevision(content: string): number | null {
+  const m = /^\/\/ __autodev_opencode_hooks__(?: v(\d+))?\s*$/.exec(content.split('\n', 1)[0] ?? '');
+  if (!m) { return null; }
+  return m[1] ? Number.parseInt(m[1], 10) : 1;
+}
+
 export function isOpenCodeHooksInstalled(workspaceRoot: string): boolean {
   try {
     const content = fs.readFileSync(pluginPath(workspaceRoot), 'utf8');
     // Check both the marker AND that the dir is workspace-scoped (not a stale install).
-    // A different template revision (older install) is stale → reinstall.
+    // An OLDER template revision is stale → reinstall; the same or a NEWER one
+    // (another CLI copy's) counts as installed — never downgraded.
     const expectedDir = path.join(workspaceRoot, '.autodev').replace(/\\/g, '/');
-    const firstLine = content.split('\n', 1)[0].trim();
-    return firstLine === PLUGIN_VERSION_LINE && content.includes(expectedDir);
+    const rev = openCodePluginRevision(content);
+    return rev !== null && rev >= OPENCODE_PLUGIN_VERSION && content.includes(expectedDir);
   } catch {
     return false;
   }
 }
 
+/** Install the plugin — atomically (tmp → rename: opencode never loads a
+ *  half-written file), and never over a NEWER revision for the same workspace. */
 export function installOpenCodeHooks(workspaceRoot: string): void {
   const dir = pluginDir(workspaceRoot);
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(pluginPath(workspaceRoot), buildPluginContent(workspaceRoot), 'utf8');
+  const file = pluginPath(workspaceRoot);
+  try {
+    const cur = fs.readFileSync(file, 'utf8');
+    const rev = openCodePluginRevision(cur);
+    const expectedDir = path.join(workspaceRoot, '.autodev').replace(/\\/g, '/');
+    if (rev !== null && rev > OPENCODE_PLUGIN_VERSION && cur.includes(expectedDir)) { return; }
+  } catch { /* missing → install */ }
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    fs.writeFileSync(tmp, buildPluginContent(workspaceRoot), 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw e;
+  }
 }
 
 /**

@@ -43,7 +43,8 @@ await ok('loop backfills ids at dispatch; payloads carry them; current-turn.json
   L = await startFakeLoop({
     todo: ['- [ ] write docs', '- [ ] write docs'],
     behavior: (t) => {
-      seenTurn.push(JSON.parse(fs.readFileSync(path.join(L.root, '.autodev', 'current-turn.json'), 'utf8')));
+      const ct = JSON.parse(fs.readFileSync(path.join(L.root, '.autodev', 'current-turn.json'), 'utf8'));
+      seenTurn.push({ task_id: ct.task_id, turn_id: ct.turn_id });
       t.done();
     },
   });
@@ -57,7 +58,7 @@ await ok('loop backfills ids at dispatch; payloads carry them; current-turn.json
     assert.deepEqual(L.events('task_done').map((e) => e.p.task.id), ids, 'task_done carries the id');
     assert.deepEqual(seenTurn, [{ task_id: ids[0], turn_id: 't-1' }, { task_id: ids[1], turn_id: 't-1' }]);
     const after = JSON.parse(fs.readFileSync(path.join(L.root, '.autodev', 'current-turn.json'), 'utf8'));
-    assert.deepEqual(after, { task_id: null, turn_id: null });
+    assert.deepEqual({ task_id: after.task_id, turn_id: after.turn_id }, { task_id: null, turn_id: null });
   } finally { await L.stop(); }
 });
 

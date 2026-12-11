@@ -50,7 +50,7 @@ import { RateLimitDetector } from '../../rateLimit';
 import { saveSessionId, getSessionId, clearSessionId } from '../../sessionState';
 import { MCP_STARTUP_TIMEOUT_DEFAULT_SEC } from '../../core/mcpStartupTimeout';
 import { killProcessTree, killProcessTreeAndWait } from '../../core/killProcessTree';
-import { CANCELLED_EXIT_CODE, cancelGraceMs, waitUntil } from '../base/cancel';
+import { CANCELLED_EXIT_CODE, cancelBudget, cancelGraceMs, waitUntil } from '../base/cancel';
 import { classifyGrokTurn, GROK_AUTH_MARKERS, GROK_REAUTH_MESSAGE, isGrokAuthFailure } from './authClassify';
 import { scanGrokTurnEnd, scanGrokFirstToken, scanGrokTurnStart, grokLoopForwardHooks } from '../../core/grokEvents';
 import { newestGrokSessionDir, grokSessionDirFor, getGrokLatestSessionId } from './sessions';
@@ -1181,12 +1181,20 @@ function runGrokTmuxTurn(
           tmux(['send-keys', '-t', sess.name, 'Escape']);
           for (let i = 0; i < 8; i++) {
             await sleep(500);
-            if (!hasSession(sess.name)) { break; }
+            if (!hasSession(sess.name)) { settled = true; break; } // grok is gone: nothing runs
             if (!RUNNING_INDICATOR.test(capturePane(sess.name))) { settled = true; break; }
           }
         }
         toolOffset = scanGrokToolEvents(root, chatPath, toolOffset, pendingTools);
-        finishCancelled(settled ? 'interrupted (Escape)' : 'Escape sent, grok still shows a running indicator');
+        if (!settled && hasSession(sess.name)) {
+          // Escape did not stop it: grok is STILL working. Reporting the cancel as
+          // done would let the next task be pasted into a running grok (A13) — kill
+          // the session like the watchdog does; the next turn relaunches with --resume.
+          log('Grok TUI: Escape did not stop the turn — killing the tmux session (next turn resumes)');
+          killSession(sess.name);
+          _tmuxSessions.delete(root);
+        }
+        finishCancelled(settled ? 'interrupted (Escape)' : 'Escape did not settle — tmux session killed');
         return;
       }
 
@@ -2266,17 +2274,25 @@ export async function cancelGrokTurn(root: string, log: (msg: string) => void, o
     const acpBusy = !!acp && acp.isBusy();
     if (!_busyRoots.has(root) && !acpBusy) { return true; }
     const graceMs = opts.graceMs ?? cancelGraceMs();
+    // Bounded by graceMs + CANCEL_ESCALATION_MS (< the loop's cancel timeout), and
+    // the headless child is captured NOW so a late kill can never hit the next
+    // turn's process (A13).
+    const budget = cancelBudget(graceMs);
+    const child = _activeChildren.get(root);
     _cancelRequested.add(root);
     log('Grok: cancel requested for the in-flight turn');
     let ok = true;
     if (acp && acpBusy) { ok = await acp.cancelTurn({ graceMs }); }
-    const child = _activeChildren.get(root);
-    if (child && typeof child.pid === 'number') {
-      ok = (await killProcessTreeAndWait(child.pid, { timeoutMs: 5000 })) && ok;
+    // A headless child spawned while the cancel started (turn still starting) is
+    // this turn's too — but only while the turn is still busy.
+    const victim = child ?? (_busyRoots.has(root) ? _activeChildren.get(root) : undefined);
+    if (victim && typeof victim.pid === 'number' && _activeChildren.get(root) === victim) {
+      ok = (await killProcessTreeAndWait(victim.pid, { timeoutMs: Math.min(5000, budget.left(1000)) })) && ok;
     }
     // Wait for the turn path to observe the cancel and finish (exit file written,
-    // busy cleared). tmux: up to ~9 s of Escape/settle polling after one poll tick.
-    const ended = await waitUntil(() => !_busyRoots.has(root), graceMs + 15_000);
+    // busy cleared). tmux: ≤ ~10 s (one poll tick + 2× Escape/settle, then the
+    // session is killed), well inside the default budget.
+    const ended = await waitUntil(() => !_busyRoots.has(root), budget.left(_tmuxSessions.has(root) ? 11_000 : 1000));
     return ok && ended;
   } catch (err) {
     try { log(`Grok: cancel failed: ${(err as Error)?.message ?? err}`); } catch { /* ignore */ }

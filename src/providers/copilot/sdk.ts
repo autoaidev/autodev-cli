@@ -21,7 +21,7 @@ import { LiveNarrationStreamer, appendHookEventLine } from '../../core/liveNarra
 import { extractCopilotUsage } from './ProviderUsage';
 import { setLatestUsage } from '../base/usageRegistry';
 import type { CopilotLaunchOptions } from './cli';
-import { CANCELLED_EXIT_CODE, cancelGraceMs, waitUntil, withTimeout } from '../base/cancel';
+import { CANCELLED_EXIT_CODE, cancelBudget, cancelGraceMs, waitUntil, withTimeout } from '../base/cancel';
 
 // ---------------------------------------------------------------------------
 // Minimal runtime types mirroring @github/copilot sdk/index.d.ts
@@ -248,6 +248,21 @@ const _cancelRequested = new Set<string>();
 /** The active turn's completion helper per root (set while a turn runs), so a
  *  cancel whose abort never yields session.idle can still end the turn. */
 const _completers = new Map<string, (reason: string, exitCode?: number) => void>();
+/** Per-root turn generation (A13): a cancel's escalation acts only on the turn it
+ *  was started for, never on the next one. */
+const _turnGen = new Map<string, number>();
+
+/** Test-only: inject a fake SDK module + auth (or reset with null) so the turn and
+ *  cancel paths run offline. */
+export function __setCopilotSdkForTest(fake: { sdk: unknown; auth: unknown } | null): void {
+  if (fake) {
+    _sdkPromise = Promise.resolve(fake.sdk as SdkModule);
+    _authCache = fake.auth as AuthInfo;
+  } else {
+    _sdkPromise = null;
+    _authCache = undefined;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Public interface (same shape as the old PTY-based provider)
@@ -368,6 +383,7 @@ export function sendCopilotSdkPrompt(
   try { fs.writeFileSync(exitFile,   '', 'utf8'); } catch { /* ignore */ }
 
   _cancelRequested.delete(root); // a new turn starts: any stale cancel is spent
+  _turnGen.set(root, (_turnGen.get(root) ?? 0) + 1);
   _busyRoots.add(root);
 
   _sendAsync(root, promptFilePath, stdoutFile, exitFile, log, launch).catch(e => {
@@ -602,16 +618,34 @@ export async function cancelCopilotSdk(root: string, log: (msg: string) => void,
   try {
     if (!_busyRoots.has(root)) { return true; }
     const graceMs = opts.graceMs ?? cancelGraceMs();
+    // Bounded by graceMs + CANCEL_ESCALATION_MS (< the loop's cancel timeout) and
+    // scoped to THIS turn (A13).
+    const budget = cancelBudget(graceMs);
+    const gen = _turnGen.get(root);
+    const ended = (): boolean => !_busyRoots.has(root) || _turnGen.get(root) !== gen;
     _cancelRequested.add(root);
     const st = _sessions.get(root);
     if (st && typeof st.session.abort === 'function') {
       log('Copilot SDK: aborting the in-flight turn');
-      await withTimeout(st.session.abort('cancelled').then(() => true), 5000, false);
+      await withTimeout(st.session.abort('cancelled').then(() => true), Math.min(5000, budget.graceLeft()), false);
     }
-    if (await waitUntil(() => !_busyRoots.has(root), graceMs)) { return true; }
-    log(`Copilot SDK: no session.idle ${Math.round(graceMs / 1000)}s after abort — ending the turn`);
-    _completers.get(root)?.('abort-timeout');
-    return await waitUntil(() => !_busyRoots.has(root), 1000);
+    if (await waitUntil(ended, budget.graceLeft())) { return true; }
+    log(`Copilot SDK: no session.idle ${Math.round(graceMs / 1000)}s after abort — ending the turn and disposing the session`);
+    // The session is STILL mid-turn: keeping it would let that turn's late
+    // session.idle complete the NEXT turn early. End this turn (cancelled exit
+    // code) and dispose the session; the next task creates a fresh one.
+    const completer = _completers.get(root);
+    if (completer) { // the prompt was (being) sent: this session is mid-turn
+      completer('abort-timeout');
+      const cur = _sessions.get(root);
+      if (cur) {
+        cur.offIdle?.();
+        cur.narrator?.dispose();
+        try { cur.session.dispose(); } catch { /* ignore */ }
+        _sessions.delete(root);
+      }
+    }
+    return await waitUntil(ended, Math.min(1000, budget.left(250)));
   } catch (err) {
     try { log(`Copilot SDK: cancel failed: ${(err as Error)?.message ?? err}`); } catch { /* ignore */ }
     return false;

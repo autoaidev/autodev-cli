@@ -26,7 +26,7 @@ import {
   compactOpencodeAcp, forceIdleOpencodeAcp, closeOpencodeAcp, closeAllOpencodeAcp,
   steerOpencodeAcpTracked, ensureOpencodeAcpSteer, cancelOpencodeAcp,
 } from './acp';
-import { CANCELLED_EXIT_CODE, cancelGraceMs, waitUntil, withTimeout } from '../base/cancel';
+import { CANCELLED_EXIT_CODE, cancelBudget, cancelGraceMs, waitUntil, withTimeout } from '../base/cancel';
 // Re-export the durable-steer primitives so the task loop can reach them through
 // the same opencodeSdkProvider barrel it already uses.
 export { opencodeAcpEnabled, hasOpencodeAcpSession, steerOpencodeAcpTracked, ensureOpencodeAcpSteer } from './acp';
@@ -700,16 +700,17 @@ export async function cancelOpencodeSdk(root: string, log: (msg: string) => void
     }
     if (!_busyRoots.has(root)) { return true; }
     const graceMs = opts.graceMs ?? cancelGraceMs();
+    const budget = cancelBudget(graceMs); // whole cancel < the loop's cancel timeout (A13)
     _cancelRequested.add(root);
     const st = _state.get(root);
     if (st) {
       log(`OpenCode SDK: aborting the in-flight turn (session ${st.sessionId})`);
-      await withTimeout(st.client.session.abort({ path: { id: st.sessionId } }).then(() => true), 5000, false);
+      await withTimeout(st.client.session.abort({ path: { id: st.sessionId } }).then(() => true), Math.min(5000, budget.graceLeft()), false);
     }
-    if (await waitUntil(() => !_busyRoots.has(root), graceMs)) { return true; }
+    if (await waitUntil(() => !_busyRoots.has(root), budget.graceLeft())) { return true; }
     log(`OpenCode SDK: turn still running ${Math.round(graceMs / 1000)}s after abort — evicting the server`);
-    _evictClient(root);
-    return await waitUntil(() => !_busyRoots.has(root), 5000);
+    if (!st || _state.get(root) === st) { _evictClient(root); } // never a server started for a later turn
+    return await waitUntil(() => !_busyRoots.has(root), budget.left(1000));
   } catch (err) {
     try { log(`OpenCode SDK: cancel failed: ${(err as Error)?.message ?? err}`); } catch { /* ignore */ }
     return false;

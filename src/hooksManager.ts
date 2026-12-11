@@ -99,14 +99,20 @@ export function hooksJsonlPath(workspaceRoot: string): string {
 const HOOK_SCRIPTS_MARKER = '// __autodev_hooks_script__';
 
 /**
- * Script revision, written into both generated scripts. Bump it whenever the
- * script bodies change: `areHooksInstalled()` compares the files on disk with
- * the current bodies and rewrites stale ones (see refreshHookScriptsIfStale),
- * so existing installs pick the change up on the next start/connect/init.
+ * Script revision, written into both generated scripts (`… v<N>` on the marker
+ * line). Bump it whenever the script bodies change. Scripts are only ever
+ * UPGRADED: a file on disk with a LOWER (or no) revision is rewritten, one with
+ * the same or a HIGHER revision is left alone — several CLI copies (global npm,
+ * the extension's vendored copy, the app bundle) share one workspace, and
+ * "rewrite whenever not byte-identical" made them flip-flop (and downgrade) on
+ * every start. Writes are atomic (tmp → rename) so a hook spawned mid-write
+ * never runs a half-written file.
  *   v2 — stamp `_task_id` / `_turn_id` from `.autodev/current-turn.json` at
  *        WRITE time (docs/HARNESS-API-PLAN.md §4.5); never fail the hook.
+ *   v3 — ignore a current-turn.json whose writer `pid` is dead (a SIGKILLed
+ *        loop must not leave a stale task stamped on every later line).
  */
-export const HOOK_SCRIPTS_VERSION = 2;
+export const HOOK_SCRIPTS_VERSION = 3;
 
 /**
  * Shared JS (embedded in both scripts): read `<dir of jsonlPath>/current-turn.json`
@@ -119,8 +125,12 @@ const HOOK_TURN_STAMP_JS = `function stampTurn(d, jsonlPath) {
   let task = null, turn = null;
   try {
     const t = JSON.parse(fs.readFileSync(p.join(p.dirname(jsonlPath), 'current-turn.json'), 'utf8'));
-    if (t && typeof t.task_id === 'string') { task = t.task_id; }
-    if (t && typeof t.turn_id === 'string') { turn = t.turn_id; }
+    let live = true;
+    if (t && typeof t.pid === 'number' && t.pid > 0) {
+      try { process.kill(t.pid, 0); } catch (e) { live = !!e && e.code === 'EPERM'; }
+    }
+    if (live && t && typeof t.task_id === 'string') { task = t.task_id; }
+    if (live && t && typeof t.turn_id === 'string') { turn = t.turn_id; }
   } catch { }
   if (!Object.prototype.hasOwnProperty.call(d, '_task_id')) { d._task_id = task; d._turn_id = turn; }
   else if (!Object.prototype.hasOwnProperty.call(d, '_turn_id')) { d._turn_id = null; }
@@ -188,32 +198,75 @@ function hookScriptsDir(workspaceRoot: string): string {
   return path.join(workspaceRoot, '.autodev', 'scripts');
 }
 
-/** Write (or overwrite) the two hook script files to .autodev/scripts/.
- *  Safe to call on every install — idempotent and fast. */
-function ensureHookScripts(workspaceRoot: string): void {
+const HOOK_SCRIPT_REVISION_RE = /^\/\/ __autodev_hooks_script__(?: v(\d+))?\s*$/;
+
+/**
+ * Revision of a generated hook script on disk: its `v<N>` (an unversioned
+ * marker = 1), or null when the file is missing / not one of ours.
+ */
+export function hookScriptRevisionOnDisk(file: string): number | null {
+  let head: string;
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(128);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      head = buf.subarray(0, n).toString('utf8');
+    } finally { fs.closeSync(fd); }
+  } catch { return null; }
+  const m = HOOK_SCRIPT_REVISION_RE.exec(head.split('\n', 1)[0] ?? '');
+  if (!m) { return null; }
+  return m[1] ? Number.parseInt(m[1], 10) : 1;
+}
+
+/** Atomic text write (tmp in the same dir → rename): readers see old or new, never half. */
+function writeFileAtomic(file: string, body: string): void {
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    fs.writeFileSync(tmp, body, 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw e;
+  }
+}
+
+/** Write the two hook script files to .autodev/scripts/ — UPGRADE-only: a file
+ *  is (atomically) written when it is missing, not ours, or carries an older
+ *  revision; the same or a newer revision is left untouched (never downgrade).
+ *  Safe to call on every install — idempotent and fast. Returns true when
+ *  something was written. */
+function ensureHookScripts(workspaceRoot: string): boolean {
   const dir = hookScriptsDir(workspaceRoot);
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'hook-append.mjs'), HOOK_APPEND_SCRIPT, 'utf8');
-  fs.writeFileSync(path.join(dir, 'hook-event.mjs'),  HOOK_EVENT_SCRIPT,  'utf8');
+  let wrote = false;
+  for (const [name, body] of [['hook-append.mjs', HOOK_APPEND_SCRIPT], ['hook-event.mjs', HOOK_EVENT_SCRIPT]] as const) {
+    const file = path.join(dir, name);
+    const rev = hookScriptRevisionOnDisk(file);
+    if (rev !== null && rev >= HOOK_SCRIPTS_VERSION) { continue; }
+    writeFileAtomic(file, body);
+    wrote = true;
+  }
+  return wrote;
 }
 
 /**
- * Rewrite `.autodev/scripts/hook-*.mjs` when their content differs from the
- * current bodies (older HOOK_SCRIPTS_VERSION, hand-edited, or deleted). Called
- * by the `are*HooksInstalled` checks when the settings entries are current —
- * the settings commands embed only the script PATH, so without this an
- * existing install would keep running the old script body forever. Returns
- * true when something was rewritten. Never throws.
+ * Upgrade `.autodev/scripts/hook-*.mjs` when they are missing or carry an
+ * OLDER revision than this CLI's HOOK_SCRIPTS_VERSION (never downgrades a newer
+ * one written by another CLI copy). Called by the `are*HooksInstalled` checks
+ * when the settings entries are current — the settings commands embed only the
+ * script PATH, so without this an existing install would keep running the old
+ * script body forever. Returns true when something was rewritten. Never throws.
  */
 export function refreshHookScriptsIfStale(workspaceRoot: string): boolean {
   try {
     const dir = hookScriptsDir(workspaceRoot);
-    const same = (f: string, body: string): boolean => {
-      try { return fs.readFileSync(path.join(dir, f), 'utf8') === body; } catch { return false; }
+    const current = (f: string): boolean => {
+      const rev = hookScriptRevisionOnDisk(path.join(dir, f));
+      return rev !== null && rev >= HOOK_SCRIPTS_VERSION;
     };
-    if (same('hook-append.mjs', HOOK_APPEND_SCRIPT) && same('hook-event.mjs', HOOK_EVENT_SCRIPT)) { return false; }
-    ensureHookScripts(workspaceRoot);
-    return true;
+    if (current('hook-append.mjs') && current('hook-event.mjs')) { return false; }
+    return ensureHookScripts(workspaceRoot);
   } catch { return false; }
 }
 

@@ -13,6 +13,18 @@ function realTaskId(payload: Record<string, unknown>): string | undefined {
   return typeof id === 'string' && id.trim() ? id : undefined;
 }
 
+/**
+ * G12 (the A2A taskId IS the real TODO.md task id) is part of the harness engine
+ * and goes away with its kill switch: AUTODEV_HARNESS_ENGINE=0|false|off|no
+ * restores the pre-1.5 random per-dispatch A2A taskId. Same parsing as
+ * harness/engine.ts harnessEngineEnabled() (kept local: this module is loaded by
+ * light-weight callers that must not pull in the engine).
+ */
+function realIdsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = String(env['AUTODEV_HARNESS_ENGINE'] ?? '').trim().toLowerCase();
+  return !(v === '0' || v === 'false' || v === 'off' || v === 'no');
+}
+
 // ---------------------------------------------------------------------------
 // A2A WebhookClient — mirrors PHP WebhookClient.php 1-to-1
 //
@@ -31,6 +43,8 @@ export type WebhookEvent =
 export class WebhookClient {
   private readonly contextId: string;
   private currentTaskId: string | null = null;
+  /** The real (TODO.md) id of the task the last task_start announced, if it had one. */
+  private currentRealTaskId: string | null = null;
   private currentArtifactId: string | null = null;
   private meta: Record<string, unknown> = {};
   private _wsSender: ((frame: unknown) => boolean) | null = null;
@@ -95,11 +109,28 @@ export class WebhookClient {
     if (t) { clearTimeout(t); }
   }
 
+  /**
+   * A2A taskId of a task_done / task_fail frame. A frame about a task OTHER than
+   * the one the last task_start announced (a queued cancel while another task
+   * runs) gets its own id and leaves the running task's A2A id alone (A10) —
+   * otherwise the running task's later frames would ride random uuids. A frame
+   * about the running task (or with no id) closes it as before.
+   */
+  private terminalTaskId(payload: Record<string, unknown>): string {
+    const real = realTaskId(payload);
+    const useReal = realIdsEnabled();
+    const other = !!real && !!this.currentRealTaskId && real !== this.currentRealTaskId;
+    if (other) { return (useReal ? real : undefined) ?? uuid(); }
+    const id = (useReal ? real : undefined) ?? this.currentTaskId ?? uuid();
+    this.currentTaskId = null; this.currentRealTaskId = null; this.currentArtifactId = null;
+    return id;
+  }
+
   private toStreamResponse(event: WebhookEvent, payload: Record<string, unknown>): unknown {
     const now = new Date().toISOString();
     switch (event) {
       case 'loop_start':
-        this.currentTaskId = null; this.currentArtifactId = null;
+        this.currentTaskId = null; this.currentRealTaskId = null; this.currentArtifactId = null;
         return { task: { id: uuid(), contextId: this.contextId,
           status: { state: 'TASK_STATE_SUBMITTED', timestamp: now }, metadata: payload } };
 
@@ -125,7 +156,9 @@ export class WebhookClient {
         // G12: the A2A taskId IS the real task id (TODO.md `[id]`), so the office
         // and the harness talk about the same task; a random one only when the
         // task has no id.
-        this.currentTaskId = realTaskId(payload) ?? uuid(); this.currentArtifactId = null;
+        const real = realTaskId(payload) ?? null;
+        this.currentRealTaskId = real;
+        this.currentTaskId = (realIdsEnabled() ? real : null) ?? uuid(); this.currentArtifactId = null;
         const taskObj = payload['task'];
         const taskText = typeof taskObj === 'string' ? taskObj
           : (taskObj && typeof taskObj === 'object' && 'text' in taskObj) ? String((taskObj as Record<string, unknown>)['text']) : '';
@@ -136,16 +169,14 @@ export class WebhookClient {
       }
 
       case 'task_done': {
-        const taskId = realTaskId(payload) ?? this.currentTaskId ?? uuid();
-        this.currentTaskId = null; this.currentArtifactId = null;
+        const taskId = this.terminalTaskId(payload);
         return { task: { id: taskId, contextId: this.contextId,
           status: { state: 'TASK_STATE_COMPLETED', timestamp: now }, metadata: payload } };
       }
 
       case 'task_fail': {
-        const taskId = realTaskId(payload) ?? this.currentTaskId ?? uuid();
+        const taskId = this.terminalTaskId(payload);
         const errorText = typeof payload['error'] === 'string' ? payload['error'] : 'Task failed';
-        this.currentTaskId = null; this.currentArtifactId = null;
         return { task: { id: taskId, contextId: this.contextId,
           status: { state: 'TASK_STATE_FAILED', timestamp: now,
             message: { messageId: uuid(), role: 'ROLE_AGENT', parts: [{ text: errorText }] } },

@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
 import { execSync } from 'child_process';
-import { parseTodo, pickNextTask, countRemaining, Task, pruneTodoToArchive, shortId, stableIdForLine } from './todo';
+import { parseTodo, pickNextTask, countRemaining, Task, pruneTodoToArchive, shortId, stableIdForLine, stableIdSalt, isFailedLine } from './todo';
 import { todoWriter } from './todoWriteManager';
 import { buildPrompt } from './prompt';
 import { rebuildProfile } from './messageBuilder';
@@ -358,8 +358,13 @@ interface CancelRecord {
   taskId: string;
   text: string;
   reason: string;
-  /** Resolves when the provider reported the turn ended (or the cancel timeout). */
-  done: Promise<void>;
+  /**
+   * Resolves when the provider cancel settled (or the cancel timeout): true when
+   * the provider / launcher CONFIRMED the turn ended, false when it could not.
+   */
+  done: Promise<boolean>;
+  /** A4: the provider was asked again once sendToAi returned (at most once). */
+  recancelled?: boolean;
   /** Resolves after _finalizeCancelled rewrote the line + emitted the lifecycle event. */
   finalized: Promise<void>;
   resolveFinalized: () => void;
@@ -369,6 +374,16 @@ interface CancelRecord {
 
 /** Relative path of the per-turn correlation file hook scripts stamp lines from. */
 export const CURRENT_TURN_FILE = path.join('.autodev', 'current-turn.json');
+
+/** B12: hook lines the bus-mode office forwarder may hold for the next tick. */
+const BUS_FWD_QUEUE_MAX = 2_000;
+
+/** B8: an `AgentThought` (reasoning) hook line — local only, never sent to the office. */
+export function isThoughtLine(ev: unknown): boolean {
+  if (!ev || typeof ev !== 'object') { return false; }
+  const o = ev as Record<string, unknown>;
+  return o['hook_event_name'] === 'AgentThought' || o['event_type'] === 'agent_thought' || o['event_type'] === 'thinking';
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -572,6 +587,15 @@ export class TaskLoopRunner implements LoopControl {
   private readonly _steerAcceptedListeners = new Set<SteerAcceptedListener>();
   // ── harness engine (src/harness/engine.ts) — one per start(), null when disabled ──
   private _engine: HarnessEngine | null = null;
+  /**
+   * AUTODEV_HARNESS_ENGINE kill switch, read once per start() (A7). Off restores
+   * the pre-1.5 TODO.md behaviour: no stable-id write-back, a blocked task stays
+   * `[~]` (no `## Failed` move), random A2A task ids (webhook.ts).
+   */
+  private _harnessOn = true;
+  /** B12: hook lines the bus forwarder will send on the next tick (bounded). */
+  private _busFwdQueue: Array<{ line: Record<string, unknown>; sessionName: string | undefined }> = [];
+  private _busFwdScheduled = false;
   private readonly _harnessListeners = new Set<(h: HarnessHandle) => void>();
   /** Outcome the next turn.ended reports (hard-fail classification); reset per turn. */
   private _turnOutcome: TurnOutcome | undefined;
@@ -843,6 +867,7 @@ export class TaskLoopRunner implements LoopControl {
     this._settings = settings;
     this._workspaceRoot = root;
     this._tombstones.load(root);
+    this._harnessOn = harnessEngineEnabled();
     this._completedCount = 0;
     this._failedCount = 0;
     this._loopStartTime = Date.now();
@@ -1025,11 +1050,13 @@ export class TaskLoopRunner implements LoopControl {
     }
 
     const todoPath = settings.todoPath || path.join(root, 'TODO.md');
+    // A6: a tombstone only guards an id that is still in TODO.md.
+    this._pruneTombstones(todoPath);
 
     // Harness engine (HookBus + TaskRegistry) — live for the whole run, BEFORE the
     // WS forwarder and the provider start, so every hook line / lifecycle frame of
-    // this run is seen. Adopts TODO.md (a stranded [~] → interrupted → queued) and
-    // writes stable ids back to id-less lines (same ids the dispatch backfill uses).
+    // this run is seen. Adopts TODO.md in memory (a stranded [~] → interrupted →
+    // queued); id-less lines get their stable id written back at dispatch (B1).
     await this._startEngine(root, todoPath, settings, callbacks);
 
     // Seed Discord cursor to ignore history before the loop started
@@ -1181,7 +1208,9 @@ export class TaskLoopRunner implements LoopControl {
       return;
     }
     this._engine = engine;
-    await engine.adoptTodo({ startup: true, writeBack: true });
+    // B1: adoption is in memory only — no startup write-back to TODO.md. The loop
+    // writes a line's (salted, stable) id back when it dispatches it.
+    await engine.adoptTodo({ startup: true });
     engine.refreshAgentState();
     const h = engine.handle;
     for (const l of [...this._harnessListeners]) { try { l(h); } catch (e) { callbacks.log(`harness listener threw: ${e}`); } }
@@ -2092,6 +2121,23 @@ export class TaskLoopRunner implements LoopControl {
   }
 
   /**
+   * A6: drop tombstones whose id is in no TODO.md line any more (the cancelled
+   * line was archived to DONE.md or deleted). Run at start and after a prune —
+   * NOT every iteration: a provider that clobbers TODO.md may drop the line for a
+   * moment and then restore its stale `[ ]` copy, which the tombstone must catch.
+   */
+  private _pruneTombstones(todoPath: string): void {
+    if (!this._tombstones.size || !todoPath) { return; }
+    let ids: Set<string>;
+    try {
+      if (!fs.existsSync(todoPath)) { return; }
+      ids = new Set(parseTodo(todoPath).map(t => t.id).filter((x): x is string => !!x));
+    } catch { return; }
+    const n = this._tombstones.prune((id) => ids.has(id));
+    if (n) { this._cb?.log(`🧹 Dropped ${n} cancel tombstone(s) whose TODO.md line is gone`); }
+  }
+
+  /**
    * Start stopping the running task: ONE `_cancel` record (+ tombstone unless it
    * is an interrupt), abort every wait on the task, and start the provider
    * cancel. `done` resolves when the provider reports the turn ended (or after
@@ -2102,7 +2148,7 @@ export class TaskLoopRunner implements LoopControl {
     let resolveFinalized: () => void = () => {};
     const finalized = new Promise<void>((r) => { resolveFinalized = r; });
     const rec: CancelRecord = {
-      taskId, text: this._currentTask ?? '', reason, resume, finalized, resolveFinalized, done: Promise.resolve(),
+      taskId, text: this._currentTask ?? '', reason, resume, finalized, resolveFinalized, done: Promise.resolve(true),
     };
     this._cancel = rec;
     if (!resume) { this._tombstones.add(taskId, reason); }
@@ -2118,24 +2164,37 @@ export class TaskLoopRunner implements LoopControl {
     return rec;
   }
 
-  /** Ask the provider to stop its in-flight turn; bounded by cancelTimeoutMs. Never rejects. */
-  private async _cancelProviderTurn(): Promise<void> {
+  /**
+   * Ask the provider to stop its in-flight turn; bounded by cancelTimeoutMs. Never
+   * rejects. Resolves true only when the turn is CONFIRMED over: the host override
+   * / provider.cancel() said so, or — when the provider has no cancel() or could
+   * not confirm — the launcher's killActive() reaped every per-turn child (A4).
+   */
+  private async _cancelProviderTurn(): Promise<boolean> {
     const root = this._workspaceRoot;
-    if (!root) { return; }
+    if (!root) { return true; }
     const log = (m: string): void => { this._cb?.log(m); };
+    const killFallback = async (): Promise<boolean> => {
+      const launcher = this._cb?.launcher as (IProcessLauncher & { killActive?: () => Promise<boolean> }) | undefined;
+      if (!launcher?.killActive) { return false; }
+      try { return await launcher.killActive(); } catch { return false; }
+    };
     const work = (async (): Promise<boolean> => {
       try {
         if (this._cb?.cancelProviderTurn) { return await this._cb.cancelProviderTurn(root, log); }
         const pid = this._cb?.getActiveProvider?.();
         const provider = pid && providerRegistry.has(pid) ? providerRegistry.get(pid) : undefined;
-        if (provider?.cancel) { return await provider.cancel(root, log); }
-        const launcher = this._cb?.launcher as (IProcessLauncher & { killActive?: () => Promise<boolean> }) | undefined;
-        if (launcher?.killActive) { return await launcher.killActive(); }
+        if (provider?.cancel) {
+          if (await provider.cancel(root, log)) { return true; }
+          log('⚠️ cancel: the provider could not confirm the turn ended — falling back to killing the launched turn process');
+          return await killFallback();
+        }
+        if (this._cb?.launcher?.killActive) { return await killFallback(); }
         log('⚠️ cancel: provider has no cancel() and the host gave no launcher kill — the turn may run until it ends');
         return false;
       } catch (err) {
         log(`⚠️ cancel: provider cancel failed: ${err instanceof Error ? err.message : String(err)}`);
-        return false;
+        return await killFallback();
       }
     })();
     let t: ReturnType<typeof setTimeout> | undefined;
@@ -2145,6 +2204,23 @@ export class TaskLoopRunner implements LoopControl {
     ]);
     if (t) { clearTimeout(t); }
     if (!ok) { log('⚠️ cancel: the provider did not confirm the turn ended — moving on'); }
+    return ok;
+  }
+
+  /**
+   * A4: a cancel that landed before sendToAi returned (prompt building, ACP
+   * startup / ensureReady) may have found no turn to stop — the provider answered
+   * "nothing in flight" and THEN the turn started. Stop it again now that it
+   * exists (a no-op for a provider whose turn is already over: cancel() resolves
+   * true when nothing is in flight). The finalizer awaits this second cancel and
+   * its result decides the exit-file unblock.
+   */
+  private _recancelAfterSend(taskId: string | undefined): void {
+    const rc = this._cancel;
+    if (!rc || rc.taskId !== taskId || rc.recancelled) { return; }
+    rc.recancelled = true;
+    this._cb?.log('⏹ cancel landed while the turn was starting — stopping the started turn too');
+    rc.done = rc.done.then(() => this._cancelProviderTurn());
   }
 
   /**
@@ -2159,8 +2235,11 @@ export class TaskLoopRunner implements LoopControl {
     const rec = this._cancel;
     if (!rec) { return; }
     try {
-      await rec.done;
-      this._unblockExitFile();
+      // Only a CONFIRMED-over turn may have its exit file unblocked: an empty exit
+      // file is what keeps the next dispatch from landing on a per-turn CLI that
+      // is still editing the repo ("CLI still running — skipping send").
+      const confirmed = await rec.done;
+      if (confirmed) { this._unblockExitFile(); }
       if (rec.resume) {
         // Interrupt: keep the attempt / hard-fail budget (NOT a new attempt), only
         // drop the paths that would re-dispatch or force-complete it on their own.
@@ -2303,12 +2382,15 @@ export class TaskLoopRunner implements LoopControl {
     this._turnOutcome = undefined;
     // ONE writer of current-turn.json: the engine's HookBus (turn.started +
     // the file); without an engine, the same currentTurn.ts writer directly.
-    const engine = this._liveEngine();
-    if (engine) {
-      engine.beginTurn({ task_id: id, turn_id: this._currentTurnId, attempt: id ? this._taskAttempts.get(id) : undefined });
-    } else if (this._workspaceRoot) {
-      writeCurrentTurn(this._workspaceRoot, { task_id: id, turn_id: this._currentTurnId });
-    }
+    // The harness must never crash the loop (A18).
+    try {
+      const engine = this._liveEngine();
+      if (engine) {
+        engine.beginTurn({ task_id: id, turn_id: this._currentTurnId, attempt: id ? this._taskAttempts.get(id) : undefined });
+      } else if (this._workspaceRoot) {
+        writeCurrentTurn(this._workspaceRoot, { task_id: id, turn_id: this._currentTurnId });
+      }
+    } catch (err) { this._cb?.log(`⚠️ harness: turn start bookkeeping failed: ${err instanceof Error ? err.message : String(err)}`); }
   }
 
   /**
@@ -2322,23 +2404,35 @@ export class TaskLoopRunner implements LoopControl {
     this._currentTurnId = null;
     const o = outcome ?? this._turnOutcome ?? (this._cancel ? 'cancelled' : undefined);
     this._turnOutcome = undefined;
-    const engine = this._liveEngine();
-    if (engine) { engine.endTurn(o); }
-    else if (this._workspaceRoot) { writeCurrentTurn(this._workspaceRoot, null); }
+    try {
+      const engine = this._liveEngine();
+      if (engine) { engine.endTurn(o); }
+      else if (this._workspaceRoot) { writeCurrentTurn(this._workspaceRoot, null); }
+    } catch (err) { this._cb?.log(`⚠️ harness: turn end bookkeeping failed: ${err instanceof Error ? err.message : String(err)}`); }
   }
 
   /**
    * G15: every dispatched task gets an id. A line adopted from TODO.md without
-   * `[id]` gets a stable hash id written back to it (text + occurrence index).
+   * `[id]` gets a stable hash id written back to it (workspace salt + text +
+   * occurrence index — A2). When the write-back fails (unwritable / CRLF edge /
+   * the line moved) the task is dispatched WITHOUT an id, exactly as before 1.5
+   * (A5): an id that exists only in memory would split the loop's id-keyed and
+   * text-keyed retry / blocked bookkeeping.
    */
   private async _ensureTaskId(todoPath: string, task: Task, tasks: Task[]): Promise<Task> {
     if (task.id) { return task; }
+    let salt = '';
+    try { salt = this._workspaceRoot ? stableIdSalt(this._workspaceRoot) : ''; } catch { salt = ''; }
     // Occurrence = identical lines above it, so duplicate texts get distinct ids;
-    // bump past any id already in the file (an earlier duplicate adopted it).
+    // bump past any id already in the file (an earlier duplicate adopted it) and
+    // past cancelled (tombstoned) ids — a re-added cancelled text starts fresh.
     // ONE function shared with the harness registry's adoption (todo.ts).
-    const id = stableIdForLine(tasks, task);
+    const id = stableIdForLine(tasks, task, { salt, reserved: (x) => this._tombstones.has(x) });
     const ok = await todoWriter.assignId(todoPath, task, id).catch(() => false);
-    if (!ok) { this._cb?.log(`⚠️ Could not write task id ${id} back to TODO.md (tracking it in memory only)`); }
+    if (!ok) {
+      this._cb?.log(`⚠️ Could not write task id ${id} back to TODO.md — dispatching the task without an id`);
+      return task;
+    }
     return { ...task, id };
   }
 
@@ -2502,6 +2596,8 @@ export class TaskLoopRunner implements LoopControl {
             this._hookLineSeen.set(hash, now);
             try {
               const ev = JSON.parse(line);
+              // B8: reasoning (AUTODEV_ACP_THOUGHTS=1) stays local — never forwarded.
+              if (isThoughtLine(ev)) { continue; }
               this._forwardHookObject(ev, sessionName);
             } catch { /* skip malformed lines */ }
           }
@@ -2562,6 +2658,17 @@ export class TaskLoopRunner implements LoopControl {
    * Lines are forwarded while the loop runs or is paused (the poll path stalls
    * while paused and catches up on resume).
    */
+  /** B12: send the queued bus-forwarder lines (in order, each isolated). */
+  private _drainBusForwardQueue(): void {
+    this._busFwdScheduled = false;
+    const batch = this._busFwdQueue;
+    this._busFwdQueue = [];
+    for (const item of batch) {
+      if (!this._webhookPoller) { break; }
+      try { this._forwardHookObject(item.line, item.sessionName); } catch { /* never break the bus */ }
+    }
+  }
+
   private _startBusForwarder(engine: HarnessEngine, stampForwarderLock: () => void, dedupeWindowMs: number): void {
     const MAX_SEEN = 5_000;
     stampForwarderLock();
@@ -2578,9 +2685,19 @@ export class TaskLoopRunner implements LoopControl {
         if (k === undefined) { break; }
         this._hookLineSeen.delete(k);
       }
+      // B8: reasoning (AUTODEV_ACP_THOUGHTS=1) stays local — never forwarded.
+      if (isThoughtLine(line)) { return; }
       const sessionName = (this._settings?.sessionName && this._settings.sessionName.trim())
         || (this._workspaceRoot ? path.basename(this._workspaceRoot) : undefined);
-      try { this._forwardHookObject({ ...line }, sessionName); } catch { /* never break the bus */ }
+      // B12: never do the forwarding work (transcript tail, redaction, socket
+      // write) inside the provider's own hook-write call — queue it (bounded)
+      // and send on the next tick.
+      if (this._busFwdQueue.length >= BUS_FWD_QUEUE_MAX) { this._busFwdQueue.shift(); }
+      this._busFwdQueue.push({ line: { ...line }, sessionName });
+      if (!this._busFwdScheduled) {
+        this._busFwdScheduled = true;
+        setImmediate(() => this._drainBusForwardQueue());
+      }
     });
     const iv = setInterval(() => {
       if (!live()) { return; }
@@ -2756,6 +2873,18 @@ export class TaskLoopRunner implements LoopControl {
       }
 
       let tasks = parseTodo(todoPath);
+      // A6 re-queue rule (todo.ts requeueUncheckedTerminalLines): a cancelled /
+      // failed line the user un-checked (it still carries its label) is re-queued
+      // as a clean `[ ]` line — a cancelled one under a FRESH id.
+      if (tasks.some(t => t.status !== 'done' && /\((?:cancelled|failed:[^)]*)\)\s*$/u.test(t.text))) {
+        const requeued = await todoWriter.requeueUnchecked(todoPath).catch(() => []);
+        for (const r of requeued) {
+          this._cb?.log(`↻ Re-queued un-checked ${r.kind} task${r.id !== r.oldId ? ` as ${r.id}` : ''}: ${discordLabel(r.text)}`);
+          if (r.kind === 'cancelled') { this._tombstones.remove(r.oldId); }
+          this._forgetTask(r.oldId);
+        }
+        if (requeued.length) { tasks = parseTodo(todoPath); }
+      }
       // Tombstoned (cancelled) lines a provider restored from its own copy of
       // TODO.md (grok rewrites it) are re-cancelled and never dispatched.
       const restored = tasks.filter(t => t.id && t.status !== 'done' && this._tombstones.has(t.id));
@@ -2765,6 +2894,12 @@ export class TaskLoopRunner implements LoopControl {
           await todoWriter.markCancelled(todoPath, t).catch(() => false);
         }
         tasks = parseTodo(todoPath);
+      }
+      // A3: a tombstoned line is never a candidate — filtered BEFORE any pick /
+      // attempt bookkeeping, so a line the re-cancel above could not rewrite (or a
+      // second copy) can never spin the loop or be force-completed.
+      if (this._tombstones.size) {
+        tasks = tasks.filter(t => !(t.id && t.status !== 'done' && this._tombstones.has(t.id)));
       }
       let task = pickNextTask(tasks); // first [ ] task
 
@@ -2866,8 +3001,15 @@ export class TaskLoopRunner implements LoopControl {
         const rd = this._resumeDispatch;
         this._resumeDispatch = null;
         const t = tasks.find(x => x.id === rd.taskId && x.status !== 'done');
-        if (t) { task = t; resumeSteer = rd; }
-        else { void this._steerWithEvents(rd.text, rd.steerId, 'interrupt', rd.onDelivered); }
+        if (t && !cliIsRunning) { task = t; resumeSteer = rd; }
+        else {
+          // The task finished meanwhile, OR the interrupted turn could not be
+          // confirmed stopped (the CLI still runs, so a re-dispatch would be
+          // skipped): deliver the steer through the normal queue path instead, so
+          // it is delivered — and acked — deterministically (A12).
+          if (t) { this._cb?.log(`⚡ Interrupted turn still running — delivering the steer as a queued steer instead`); }
+          void this._steerWithEvents(rd.text, rd.steerId, 'interrupt', rd.onDelivered);
+        }
       }
       if (!task && cliIsRunning) {
         const inProgress = tasks.find(t => t.status === 'in-progress');
@@ -2897,7 +3039,11 @@ export class TaskLoopRunner implements LoopControl {
       }
 
       if (!task) {
-        const remaining = countRemaining(tasks);
+        // A9: a `## Failed` line (`[x] … (failed: …)`) is NOT completed work — it
+        // needs attention, exactly like the pre-1.5 blocked `[~]` line it replaces,
+        // so it keeps all_tasks_done from firing. (`(cancelled)` lines do not:
+        // nothing is left to do for them.)
+        const remaining = countRemaining(tasks) + tasks.filter(isFailedLine).length;
         if (remaining === 0) {
           if (!allTasksDoneNotified) {
             allTasksDoneNotified = true;
@@ -3000,8 +3146,9 @@ export class TaskLoopRunner implements LoopControl {
                   this._notifyDiscord(`⚠ **Task stranded — blocked (not done):**\n${discordLabel(t.text)}`);
                   // G17: failed is terminal — move the line to `## Failed` as [x] so
                   // neither this sweep, pickNextTask nor autoResetPendingTasks
-                  // re-claims it (the user re-queues it by editing the line).
-                  await todoWriter.moveToFailed(todoPath, t, 'stranded').catch(() => false);
+                  // re-claims it (the user re-queues it by un-checking the line).
+                  // Kill switch (A7): pre-1.5 — the line stays [~], blocked in memory.
+                  if (this._harnessOn) { await todoWriter.moveToFailed(todoPath, t, 'stranded').catch(() => false); }
                   if (this._workspaceRoot) {
                     appendHookEventLine(this._workspaceRoot, {
                       hook_event_name: 'StopFailure', event_type: 'stop_failure',
@@ -3033,9 +3180,21 @@ export class TaskLoopRunner implements LoopControl {
       allTasksDoneNotified = false;
 
       // G15: a dispatched task always has an id — adopt id-less lines with a
-      // stable hash id written back to TODO.md (not while a CLI turn is running
-      // on it: that would race the agent's own TODO writes).
-      if (!task.id && !watchingInProgress) { task = await this._ensureTaskId(todoPath, task, tasks); }
+      // stable hash id written back to TODO.md. Not while a turn is still running
+      // (watching an in-progress task, or a persistent provider's previous turn):
+      // that would race the agent's own TODO writes (A16). Not with the harness
+      // kill switch on (A7: pre-1.5 behaviour, no write-back).
+      if (!task.id && !watchingInProgress && !cliIsRunning && this._harnessOn) {
+        task = await this._ensureTaskId(todoPath, task, tasks);
+      }
+      // Cancelled (queued cancel) while it was being picked — the cancel already
+      // rewrote the line and reported it; never dispatch it. Checked BEFORE the
+      // attempt bookkeeping (A3): no iteration / attempt is counted for it, and the
+      // next iteration's tombstone filter keeps it out (no spin).
+      if (task.id && this._tombstones.has(task.id) && !this._cancel) {
+        this._clearCurrentTask();
+        continue;
+      }
 
       if (!watchingInProgress) {
         this._iterations++;
@@ -3106,12 +3265,6 @@ export class TaskLoopRunner implements LoopControl {
       const isNewWatchedTask = watchingInProgress && this._currentTask !== task.text;
       this._currentTask = task.text;
       this._currentTaskId = task.id;
-      // Cancelled (queued cancel) while it was being picked — the cancel already
-      // rewrote the line and reported it; never dispatch it.
-      if (task.id && this._tombstones.has(task.id) && !this._cancel) {
-        this._clearCurrentTask();
-        continue;
-      }
       this._setState('running', task.text);
 
       // Resumed-turn signal for the message builder. Mirror the dispatcher's
@@ -3241,8 +3394,10 @@ export class TaskLoopRunner implements LoopControl {
           this._beginTurn(task.id);
           // Send to AI — resolves as soon as the prompt is pasted, not when Claude finishes
           await this._cb!.sendToAi(prompt, task.text, includeProfile, messageFile);
+          if (this.isCancelled(task.id)) { this._recancelAfterSend(task.id); }
           if (resumeSteer && !this.isCancelled(task.id)) {
             const rs = resumeSteer;
+            resumeSteer = null; // delivered (A12: never re-queued by the error path)
             try { rs.onDelivered?.(); } catch { /* ignore */ }
             this._emitSteerDelivered(rs.steerId, 'interrupt', 'live');
           }
@@ -3476,8 +3631,10 @@ export class TaskLoopRunner implements LoopControl {
             this._taskAttempts.delete(npKey);
             this._pendingRetry.delete(npKey);
             this._cb?.log(`⚠ Task made no progress after ${maxNP} turns — marking needs-attention (not silently re-running): ${discordLabel(task.text)}`);
-            // G17: failed is terminal — the line moves to `## Failed` as [x].
-            await todoWriter.moveToFailed(todoPath, task, 'no_progress').catch(() => false);
+            // G17: failed is terminal — the line moves to `## Failed` as [x]
+            // (kill switch AUTODEV_HARNESS_ENGINE=0: pre-1.5 `[~]` blocked, A7).
+            if (this._harnessOn) { await todoWriter.moveToFailed(todoPath, task, 'no_progress').catch(() => false); }
+            else { await todoWriter.markInProgress(todoPath, task).catch(() => {}); }
             if (this.isCancelled(task.id)) { await this._finalizeCancelled(todoPath); this._clearCurrentTask(); continue; } // cancel-ok: finalizer
             const duration = Math.round((Date.now() - taskStartTime) / 1000);
             const errText = `no progress after ${maxNP} consecutive turns (no deliverable produced — needs attention)`;
@@ -3818,6 +3975,8 @@ export class TaskLoopRunner implements LoopControl {
             } else if (action.type === 'pruneTodo') {
               if (this._workspaceRoot) {
                 const pruned = pruneTodoToArchive(todoPath, this._workspaceRoot);
+                // A6: archived `(cancelled)` lines take their tombstones with them.
+                this._pruneTombstones(todoPath);
                 if (pruned > 0) {
                   this._cb?.log(`🧹 Pruned ${pruned} completed task(s) from TODO.md → DONE.md`);
                   this._notifyDiscord(`🧹 Pruned ${pruned} completed task(s) from TODO.md → DONE.md`);
@@ -3848,6 +4007,14 @@ export class TaskLoopRunner implements LoopControl {
         // Cancel invariant: a cancelled task never reaches the pause / reset /
         // task_fail handling below — the finalizer owns it.
         if (this.isCancelled(task.id)) { await this._finalizeCancelled(todoPath); this._clearCurrentTask(); continue; }
+        // A12: the re-dispatch that was to carry an interrupt steer failed before
+        // the steer reached the agent — deliver it through the queue path instead
+        // (never silently lost, its ack still fires once delivered).
+        if (resumeSteer) {
+          const rs = resumeSteer;
+          resumeSteer = null;
+          void this._steerWithEvents(rs.text, rs.steerId, 'interrupt', rs.onDelivered);
+        }
         // The turn is over; the task is no longer "running" (a cancel while the
         // loop pauses below takes the queued path and completes at once).
         this._currentTaskId = undefined;
@@ -4241,10 +4408,10 @@ export class TaskLoopRunner implements LoopControl {
    * quarter second) instead of holding the loop for the full backoff (up to
    * 120 s). Returns early the moment the loop is no longer 'running'.
    */
-  private async _backoffSleep(totalMs: number): Promise<void> {
+  private async _backoffSleep(totalMs: number, stop?: () => boolean): Promise<void> {
     const step = 250;
     let waited = 0;
-    while (waited < totalMs && this._state === 'running' && !this._cancel) {
+    while (waited < totalMs && this._state === 'running' && !this._cancel && !stop?.()) {
       await sleep(Math.min(step, totalMs - waited));
       waited += step;
     }
@@ -4699,7 +4866,10 @@ export class TaskLoopRunner implements LoopControl {
             this._taskAttempts.delete(taskKey);
             this._pendingRetry.add(taskKey);
             await todoWriter.markInProgress(todoPath, task).catch(() => {});
-            if (this.isCancelled(task.id)) { return; }
+            // gone(), not isCancelled() (A11): an interrupt finalized during the
+            // await is no longer "cancelled", but this wait was already resolved by
+            // the cancel's abort — nothing below may act on the resumed task.
+            if (gone()) { return; }
             const backoffMs = providerRetryBackoffMs(attempt);
             const backoffSec = Math.round(backoffMs / 1000);
             this._cb?.log(`⟳ Provider turn failed (${reason}) — retry ${attempt}/${maxRetries} in ${backoffSec}s: ${discordLabel(task.text)}`);
@@ -4724,8 +4894,8 @@ export class TaskLoopRunner implements LoopControl {
             this._notifyDiscord(`⟳ **Provider turn failed — retrying (${attempt}/${maxRetries}) in ${backoffSec}s:**\n${discordLabel(task.text)}\n\`${reason}\``);
             // Wait out the backoff (aborts promptly if the loop is stopped), then
             // resolve so the loop re-picks this still-in-progress, non-blocked task.
-            await this._backoffSleep(backoffMs);
-            if (this.isCancelled(task.id)) { return; } // the cancel's abort already resolved the wait
+            await this._backoffSleep(backoffMs, gone);
+            if (gone()) { return; } // a cancel / interrupt's abort already resolved the wait
             cleanup();
             resolve();
             return;
@@ -4746,8 +4916,16 @@ export class TaskLoopRunner implements LoopControl {
           const retries = attempt - 1;
           const retriedNote = retries > 0 ? ` after ${retries} ${retries === 1 ? 'retry' : 'retries'}` : '';
           this._cb?.log(`⛔ Provider hard-failure (${reason})${retriedNote} — NOT marking done; flagging task as blocked/needs-attention: ${discordLabel(task.text)}`);
-          await todoWriter.moveToFailed(todoPath, task, reason).catch(() => false);
-          if (this.isCancelled(task.id)) { return; }
+          // G17: failed is TERMINAL — the line moves to `## Failed`. Pre-1.5
+          // behaviour (the line stays `[~]`, blocked in memory) is kept for
+          // reauth_required (A1 — an expired token is not a task failure: never
+          // moved to `## Failed` / archived as done) and for the
+          // AUTODEV_HARNESS_ENGINE=0 kill switch (A7).
+          const lineWrite: Promise<unknown> = this._harnessOn && reason !== 'reauth_required'
+            ? todoWriter.moveToFailed(todoPath, task, reason).catch(() => false)
+            : todoWriter.markInProgress(todoPath, task).catch(() => {});
+          await lineWrite;
+          if (gone()) { return; }
           const duration = Math.round((Date.now() - taskStartTime) / 1000);
           const errText = `provider hard-failure: ${reason}${retriedNote} (task not completed — needs attention)`;
           this._notifyWebhook('task_fail', {
@@ -4794,7 +4972,7 @@ export class TaskLoopRunner implements LoopControl {
           // resulting task_done is labelled verified:false / reason:forced_done.
           this._forcedDone.add(task.id ?? task.text);
           await todoWriter.markDone(todoPath, task).catch(() => {});
-          if (this.isCancelled(task.id)) { return; }
+          if (gone()) { return; }
           cleanup();
           resolve();
           return;
@@ -4841,7 +5019,7 @@ export class TaskLoopRunner implements LoopControl {
           const reminderFile = writeMessageFile(this._workspaceRoot!, reminder);
           this._beginTurn(task.id);
           await this._cb!.sendToAi(reminder, task.text, false, reminderFile);
-          if (gone()) { return; }
+          if (gone()) { this._recancelAfterSend(task.id); return; }
         } catch { /* ignore */ }
       };
 
@@ -4996,7 +5174,7 @@ export class TaskLoopRunner implements LoopControl {
             const minutes = settings.taskTimeoutMinutes ?? 30;
             if (settings.retryOnTimeout) {
               await todoWriter.resetToTodo(todoPath, task).catch(() => {});
-              if (this.isCancelled(task.id)) { resolve(); return; }
+              if (gone()) { resolve(); return; }
               const msg = `⏱ TODO.md idle for ${minutes}m — retrying: ${discordLabel(task.text)}`;
               this._cb?.log(msg);
               this._notifyDiscord(msg);
@@ -5060,7 +5238,7 @@ export class TaskLoopRunner implements LoopControl {
         try {
           const reminderFile = writeMessageFile(this._workspaceRoot!, reminder);
           await this._cb!.sendToAi(reminder, task.text, false, reminderFile);
-          if (gone()) { return; }
+          if (gone()) { this._recancelAfterSend(task.id); return; }
         } catch { /* ignore */ }
       }, 3_000);
     });

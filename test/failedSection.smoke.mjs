@@ -51,7 +51,11 @@ await ok('markCancelled / insertTaskAtHead are idempotent and parser-compatible'
   const parsed = todo.parseTodo(p);
   assert.equal(parsed.filter((t) => t.id === 'task-2026-12-11-aaaaaa').length, 1);
   assert.equal(todo.pickNextTask(parsed).id, 'task-2026-12-11-aaaaaa');
-  assert.ok(fs.readFileSync(p, 'utf8').includes('  - [ ] [task-2026-12-11-aaaaaa] urgent'), 'indent of the first [ ] line kept');
+  // A15: inserted at TOP level, before the open sub-item's parent — never between a parent and its children.
+  const lines = fs.readFileSync(p, 'utf8').split('\n');
+  assert.equal(lines[1], '- [ ] [task-2026-12-11-aaaaaa] urgent', lines.join('\n'));
+  assert.equal(lines[2], '- [x] 2026-12-01 old');
+  assert.equal(lines[3], `  - [ ] [${A}] indented task`);
   assert.equal(todo.markCancelled(p, { id: B, text: 'second', line: 0 }), true);
   assert.equal(todo.markCancelled(p, { id: B, text: 'second', line: 0 }), true);
   const b = todo.parseTodo(p).find((t) => t.id === B);

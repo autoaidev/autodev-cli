@@ -72,6 +72,9 @@ class LoopApi {
       ...(options.onHarness ? { onHarness: options.onHarness } : {}),
       workspaceRoot: root,
       fileWatcher: new NodeFileWatcher(),
+      // The per-turn CLI launcher: the cancel fallback (`killActive()`) when the
+      // provider has no cancel() or its cancel could not confirm the turn ended.
+      launcher,
       sendToAi: (prompt: string, _label: string, includeProfile?: boolean, messageFile?: string) =>
         sendPromptToAi(provider, prompt, log, launcher, root, includeProfile, messageFile),
       log,

@@ -29,7 +29,17 @@ export function isolateHome() {
   return home;
 }
 
-export async function startFakeLoop({ todo, behavior, settings = {}, files = {}, cancelTimeoutMs = 3000 }) {
+export async function startFakeLoop({
+  todo, behavior, settings = {}, files = {}, cancelTimeoutMs = 3000,
+  /** ms sendToAi takes BEFORE the turn exists (ACP startup / ensureReady). */
+  sendDelayMs = 0,
+  /** What cancelProviderTurn reports. false = the provider could NOT stop the turn (it keeps running). */
+  cancelResult = true,
+  /** Extra / overriding LoopCallbacks (e.g. launcher). */
+  callbacks: extraCallbacks = {},
+  /** Raw TODO.md content (overrides `todo`). */
+  todoRaw,
+}) {
   const { TaskLoopRunner } = await import('../../out/taskLoop.js');
   const { NodeFileWatcher } = await import('../../out/core/adapters.js');
   const { newMessageOutput } = await import('../../out/sessionState.js');
@@ -45,7 +55,7 @@ export async function startFakeLoop({ todo, behavior, settings = {}, files = {},
     fs.writeFileSync(path.join(root, rel), content);
   }
   const todoPath = path.join(root, 'TODO.md');
-  fs.writeFileSync(todoPath, ['# TODO', '', '## Todo', ...todo, ''].join('\n'));
+  fs.writeFileSync(todoPath, todoRaw ?? ['# TODO', '', '## Todo', ...todo, ''].join('\n'));
 
   const runner = new TaskLoopRunner();
   runner.cancelTimeoutMs = cancelTimeoutMs;
@@ -83,6 +93,7 @@ export async function startFakeLoop({ todo, behavior, settings = {}, files = {},
     onStatusChange: () => {},
     getActiveProvider: () => 'dummy',
     sendToAi: async (prompt, label) => {
+      if (sendDelayMs) { await sleep(sendDelayMs); }
       const { exitFile, stdoutFile } = newMessageOutput(root, 'dummy');
       fs.writeFileSync(exitFile, '');
       fs.writeFileSync(stdoutFile, '');
@@ -94,9 +105,11 @@ export async function startFakeLoop({ todo, behavior, settings = {}, files = {},
     cancelProviderTurn: async () => {
       const t = current;
       cancels.push(t?.label ?? null);
+      if (!cancelResult) { return false; } // the turn keeps running
       if (t) { t.aborted = true; try { if (!fs.readFileSync(t.exitFile, 'utf8').trim()) { fs.writeFileSync(t.exitFile, '130\n'); } } catch { /* */ } }
       return true;
     },
+    ...extraCallbacks,
   };
   const started = runner.start(callbacks);
 

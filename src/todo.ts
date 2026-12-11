@@ -307,7 +307,8 @@ function escapeRegex(s: string): string {
  *   lines that belong to them) are removed from `TODO.md`.
  * - `DONE.md` is created if it does not exist; entries are appended
  *   so history is never lost.
- * - Returns the number of top-level `[x]` lines moved.
+ * - Returns the number of top-level COMPLETED `[x]` lines moved: `(cancelled)`
+ *   lines are archived but not counted; `(failed: …)` lines are left in place.
  */
 export function pruneTodoToArchive(todoPath: string, workspaceRoot: string): number {
   if (!fs.existsSync(todoPath)) { return 0; }
@@ -318,16 +319,29 @@ export function pruneTodoToArchive(todoPath: string, workspaceRoot: string): num
   const keptLines: string[] = [];
   const doneLines: string[] = [];
   let doneCount = 0;
+  let archived = 0;
 
   // Walk line-by-line.  A done block = the [x] line itself plus any
   // immediately-following lines that are indented (subtasks / continuations).
+  //
+  // Harness terminal labels (G17 / Q2):
+  //   • `[x] … (failed: <reason>)` lines (the `## Failed` section) are NOT
+  //     completed work — they need attention and stay in TODO.md (the user
+  //     re-queues them by un-checking), so they are never archived;
+  //   • `[x] … (cancelled)` lines are archived (history) but are not counted as
+  //     completed tasks in the return value.
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
     const isDone = /^\s*(?:-\s*)?\[x\]/iu.test(line);
+    const parsedDone = isDone ? parseLine(line, i + 1) : null;
 
-    if (isDone) {
-      doneCount++;
+    if (isDone && parsedDone && isFailedLine(parsedDone)) {
+      keptLines.push(line);
+      i++;
+    } else if (isDone) {
+      archived++;
+      if (!(parsedDone && isCancelledLine(parsedDone))) { doneCount++; }
       doneLines.push(line);
       i++;
       // Collect indented continuation lines that belong to this done task
@@ -349,7 +363,7 @@ export function pruneTodoToArchive(todoPath: string, workspaceRoot: string): num
     }
   }
 
-  if (doneCount === 0) { return 0; }
+  if (archived === 0) { return 0; }
 
   // Re-write TODO.md without the done lines, collapsing consecutive blank lines
   const newTodo = keptLines
@@ -375,18 +389,84 @@ export function pruneTodoToArchive(todoPath: string, workspaceRoot: string): num
 
 // ---------------------------------------------------------------------------
 // Harness / LoopControl helpers (docs/HARNESS-API-PLAN.md §3.3-§3.5, Q2, G15, G17)
+//
+// Every helper below:
+//   • is CRLF-safe — a line's own `\r` is stripped before matching and put back
+//     on write; lines it inserts copy the ending of their neighbour;
+//   • rewrites TODO.md with ONE atomic tmp → rename write (writeFileAtomicSync),
+//     so a reader / hook / agent never sees a half-written file.
 // ---------------------------------------------------------------------------
 
+/** One TODO.md line without its trailing `\r`, plus whether it had one. */
+interface Entry { text: string; cr: boolean }
+
+function splitEntries(content: string): Entry[] {
+  return content.split('\n').map((l) => (l.endsWith('\r') ? { text: l.slice(0, -1), cr: true } : { text: l, cr: false }));
+}
+
+function joinEntries(entries: Entry[]): string {
+  return entries.map((e) => (e.cr ? `${e.text}\r` : e.text)).join('\n');
+}
+
+function readEntries(filePath: string): Entry[] | null {
+  if (!fs.existsSync(filePath)) { return null; }
+  return splitEntries(fs.readFileSync(filePath, 'utf8'));
+}
+
+/** The line ending a newly inserted line should use: its neighbour's, else the file's majority. */
+function crFor(entries: Entry[], near: number): boolean {
+  const n = entries[near] ?? entries[near - 1];
+  if (n && (n.text !== '' || n.cr)) { return n.cr; }
+  let cr = 0;
+  for (const e of entries) { if (e.cr) { cr++; } }
+  return cr * 2 > entries.length;
+}
+
+/**
+ * Replace `filePath` with `content` in ONE atomic step: write a sibling tmp file
+ * (same directory → same filesystem; the target's permission bits copied), then
+ * rename it over the target. A symlinked TODO.md is resolved first so the link
+ * survives. Falls back to a plain write when the rename is refused (e.g. a file
+ * held open by another process on Windows). Throws only when both fail.
+ */
+export function writeFileAtomicSync(filePath: string, content: string): void {
+  let target = filePath;
+  try { target = fs.realpathSync(filePath); } catch { /* new file */ }
+  const tmp = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`);
+  try {
+    let mode: number | undefined;
+    try { mode = fs.statSync(target).mode & 0o777; } catch { mode = undefined; }
+    fs.writeFileSync(tmp, content, 'utf8');
+    if (mode !== undefined) { try { fs.chmodSync(tmp, mode); } catch { /* best effort */ } }
+    fs.renameSync(tmp, target);
+  } catch {
+    try { fs.unlinkSync(tmp); } catch { /* not created */ }
+    fs.writeFileSync(target, content, 'utf8');
+  }
+}
+
+/** Leading whitespace width of a line. */
+function indentOf(ln: string): number {
+  const m = ln.match(/^\s*/u);
+  return m ? m[0].length : 0;
+}
+
 /** Locate the line index of `task` in `lines`: by id, then by line number (text
- *  verified), then by text. Returns -1 when nothing matches. Any marker matches. */
+ *  verified), then by text — preferring a line that is not done, so an older
+ *  `[x]` line with the same text is never picked over the open one. Returns -1
+ *  when nothing matches. Any marker matches. */
 function findTaskLineIndex(lines: string[], task: Pick<Task, 'id' | 'text' | 'line'>): number {
   const parsed = lines.map((ln, i) => parseLine(ln, i + 1));
   if (task.id) {
+    const open = parsed.findIndex(t => !!t && t.id === task.id && t.status !== 'done');
+    if (open >= 0) { return open; }
     const i = parsed.findIndex(t => t?.id === task.id);
     if (i >= 0) { return i; }
   }
   const li = (task.line ?? 0) - 1;
   if (li >= 0 && li < parsed.length && parsed[li] && parsed[li]!.text === task.text) { return li; }
+  const open = parsed.findIndex(t => !!t && t.text === task.text && t.status !== 'done');
+  if (open >= 0) { return open; }
   return parsed.findIndex(t => !!t && t.text === task.text);
 }
 
@@ -396,27 +476,80 @@ function linePrefix(ln: string): string {
   return m ? m[1] : '- ';
 }
 
+// ── stable ids (G15) ────────────────────────────────────────────────────────
+
+/** Per-workspace salt for stable ids (created once, never rotated). */
+export const ID_SALT_FILE = path.join('.autodev', 'harness', 'id-salt');
+const SALT_RE = /^[a-f0-9]{16,64}$/;
+const _saltByRoot = new Map<string, string>();
+
+/**
+ * THE stable-id salt of a workspace — the loop's dispatch backfill and the harness
+ * registry both use it, so their ids agree. Random, created once under
+ * `.autodev/harness/id-salt`, so the same TODO text in two workspaces never maps
+ * to the same id (the id becomes the office's task id — G12 — and the office keys
+ * tasks globally). An unwritable workspace gets a process-lifetime salt.
+ */
+export function stableIdSalt(root: string): string {
+  const key = path.resolve(root);
+  const hit = _saltByRoot.get(key);
+  if (hit !== undefined) { return hit; }
+  const file = path.join(key, ID_SALT_FILE);
+  let salt = '';
+  try { salt = fs.readFileSync(file, 'utf8').trim(); } catch { salt = ''; }
+  if (!SALT_RE.test(salt)) {
+    const fresh = crypto.randomBytes(16).toString('hex');
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      // A concurrent first writer may have won the race: then use theirs.
+      fs.writeFileSync(file, `${fresh}\n`, { encoding: 'utf8', flag: salt ? 'w' : 'wx' });
+      salt = fresh;
+    } catch {
+      let other = '';
+      try { other = fs.readFileSync(file, 'utf8').trim(); } catch { other = ''; }
+      salt = SALT_RE.test(other) ? other : fresh;
+    }
+  }
+  _saltByRoot.set(key, salt);
+  return salt;
+}
+
+/** Options for the stable-id functions. */
+export interface StableIdOptions {
+  /** Workspace salt (stableIdSalt(root)). '' / absent = unsalted (pure function tests). */
+  salt?: string;
+  /** Ids that must not be handed out (e.g. tombstoned/cancelled ids) — bumped past like taken ids. */
+  reserved?: (id: string) => boolean;
+}
+
 /**
  * Stable id for a TODO line that has no `[id]` (G15). 16 hex (matches TASK_ID_RE),
- * derived from the text plus how many identical lines precede it, so two equal
- * lines still get distinct ids. Written back to the line by {@link assignTaskId}.
+ * derived from the workspace salt, the text and how many identical lines precede
+ * it, so two equal lines still get distinct ids. Written back to the line by
+ * {@link assignTaskId} at dispatch.
  */
-export function stableTaskId(text: string, occurrence = 0): string {
-  return crypto.createHash('sha1').update(`${text}\n${occurrence}`).digest('hex').slice(0, 16);
+export function stableTaskId(text: string, occurrence = 0, salt = ''): string {
+  const material = salt ? `${salt}\n${text}\n${occurrence}` : `${text}\n${occurrence}`;
+  return crypto.createHash('sha1').update(material).digest('hex').slice(0, 16);
 }
 
 /**
  * THE id an id-less line of `tasks` gets (the loop's dispatch backfill AND the
  * harness registry's adoption use this one function, so both agree): the
  * occurrence index is the number of identical lines above it, bumped past any
- * id already present in the file. A line that already has an id returns it.
+ * id already present in the file (and any `reserved` id). A line that already
+ * has an id returns it.
  */
-export function stableIdForLine(tasks: ReadonlyArray<Pick<Task, 'id' | 'text' | 'line'>>, task: Pick<Task, 'id' | 'text' | 'line'>): string {
+export function stableIdForLine(
+  tasks: ReadonlyArray<Pick<Task, 'id' | 'text' | 'line'>>, task: Pick<Task, 'id' | 'text' | 'line'>, opts: StableIdOptions = {},
+): string {
   if (task.id) { return task.id; }
+  const salt = opts.salt ?? '';
   let occurrence = tasks.filter(t => t.line < task.line && t.text === task.text).length;
   const taken = new Set(tasks.map(t => t.id).filter((x): x is string => !!x));
-  let id = stableTaskId(task.text, occurrence);
-  while (taken.has(id)) { id = stableTaskId(task.text, ++occurrence); }
+  const busy = (id: string): boolean => taken.has(id) || !!opts.reserved?.(id);
+  let id = stableTaskId(task.text, occurrence, salt);
+  while (busy(id)) { id = stableTaskId(task.text, ++occurrence, salt); }
   return id;
 }
 
@@ -424,8 +557,10 @@ export function stableIdForLine(tasks: ReadonlyArray<Pick<Task, 'id' | 'text' | 
  * `stableIdForLine` for every line of `tasks` in one O(n) pass (same result per
  * line; for watchers / adoption over a whole file). Index-aligned with `tasks`.
  */
-export function stableIdsForLines(tasks: ReadonlyArray<Pick<Task, 'id' | 'text' | 'line'>>): string[] {
+export function stableIdsForLines(tasks: ReadonlyArray<Pick<Task, 'id' | 'text' | 'line'>>, opts: StableIdOptions = {}): string[] {
+  const salt = opts.salt ?? '';
   const taken = new Set(tasks.map(t => t.id).filter((x): x is string => !!x));
+  const busy = (id: string): boolean => taken.has(id) || !!opts.reserved?.(id);
   // Lines sorted by line number give "identical lines above" as a running count.
   const order = tasks.map((t, i) => i).sort((a, b) => tasks[a].line - tasks[b].line);
   const seen = new Map<string, number>();
@@ -440,8 +575,8 @@ export function stableIdsForLines(tasks: ReadonlyArray<Pick<Task, 'id' | 'text' 
       const t = tasks[i];
       if (t.id) { out[i] = t.id; continue; }
       let occurrence = seen.get(t.text) ?? 0;
-      let id = stableTaskId(t.text, occurrence);
-      while (taken.has(id)) { id = stableTaskId(t.text, ++occurrence); }
+      let id = stableTaskId(t.text, occurrence, salt);
+      while (busy(id)) { id = stableTaskId(t.text, ++occurrence, salt); }
       out[i] = id;
     }
     for (const i of group) { seen.set(tasks[i].text, (seen.get(tasks[i].text) ?? 0) + 1); }
@@ -455,9 +590,9 @@ export function stableIdsForLines(tasks: ReadonlyArray<Pick<Task, 'id' | 'text' 
  * left untouched (returns true only if it is this id).
  */
 export function assignTaskId(filePath: string, task: Pick<Task, 'id' | 'text' | 'line'>, id: string): boolean {
-  if (!fs.existsSync(filePath)) { return false; }
-  const content = fs.readFileSync(filePath, 'utf8');
-  const lines = content.split('\n');
+  const entries = readEntries(filePath);
+  if (!entries) { return false; }
+  const lines = entries.map((e) => e.text);
   const idx = findTaskLineIndex(lines, { text: task.text, line: task.line });
   if (idx < 0) { return false; }
   const cur = parseLine(lines[idx], idx + 1);
@@ -465,17 +600,19 @@ export function assignTaskId(filePath: string, task: Pick<Task, 'id' | 'text' | 
   if (cur.id) { return cur.id === id; }
   const m = lines[idx].match(/^(\s*(?:-\s*)?(?:\[x\]\s*(?:\d{4}-\d{2}-\d{2}\s+)?|\[~\]\s*|\[\s+\]\s*))(.+)$/iu);
   if (!m) { return false; }
-  lines[idx] = `${m[1]}[${id}] ${m[2]}`;
-  fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
+  entries[idx] = { text: `${m[1]}[${id}] ${m[2]}`, cr: entries[idx].cr };
+  writeFileAtomicSync(filePath, joinEntries(entries));
   return true;
 }
 
 /**
- * Insert a `- [ ] [id] text` line BEFORE the first `[ ]` line in the file
+ * Insert a `- [ ] [id] text` line ahead of the first `[ ]` line in the file
  * (`priority:"high"`). parseTodo/pickNextTask ignore sections, so the first open
- * line anywhere is what the loop picks next. Idempotent by id: a no-op when a
- * line with this id already exists. Falls back to {@link appendTask} when the file
- * has no `[ ]` line.
+ * line anywhere is what the loop picks next. The new line is TOP-LEVEL: when the
+ * first open line is an indented sub-item, it goes before that item's top-level
+ * parent (never between a parent and its children). Idempotent by id: a no-op
+ * when a line with this id already exists. Falls back to {@link appendTask} when
+ * the file has no `[ ]` line.
  */
 export function insertTaskAtHead(filePath: string, text: string, id: string): string {
   const content = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
@@ -483,68 +620,179 @@ export function insertTaskAtHead(filePath: string, text: string, id: string): st
   if (parsed.some(t => t.id === id)) { return id; }
   const first = parsed.find(t => t.status === 'todo');
   if (!first) { return appendTask(filePath, text, id); }
-  const lines = content.split('\n');
-  const idx = first.line - 1;
-  lines.splice(idx, 0, `${linePrefix(lines[idx])}[ ] [${id}] ${text}`);
-  fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
+  const entries = splitEntries(content);
+  let idx = first.line - 1;
+  let ind = indentOf(entries[idx].text);
+  // Walk up to the nearest top-level ancestor (stop at a heading).
+  for (let j = idx - 1; j >= 0 && ind > 0; j--) {
+    const s = entries[j].text;
+    if (!s.trim()) { continue; }
+    if (/^#{1,6}\s/u.test(s)) { break; }
+    const ji = indentOf(s);
+    if (ji < ind) { idx = j; ind = ji; }
+  }
+  const prefix = linePrefix(entries[idx].text).replace(/^\s+/u, '');
+  entries.splice(idx, 0, { text: `${prefix}[ ] [${id}] ${text}`, cr: crFor(entries, idx) });
+  writeFileAtomicSync(filePath, joinEntries(entries));
   return id;
 }
 
+/** ` (cancelled)` / ` (failed: …)` label at the end of a terminal line's text. */
+const TERMINAL_LABEL_RE = /\s+\((cancelled|failed:[^)]*)\)\s*$/u;
+
 /** Text of a terminal line without a trailing `(cancelled)` / `(failed: …)` label. */
 function baseText(text: string): string {
-  return text.replace(/\s+\((?:cancelled|failed:[^)]*)\)\s*$/u, '');
+  return text.replace(TERMINAL_LABEL_RE, '');
+}
+
+/** True for a `[x] … (failed: <reason>)` line (G17 `## Failed`): needs attention, not completed. */
+export function isFailedLine(t: Pick<Task, 'status' | 'text'>): boolean {
+  return t.status === 'done' && /\s\(failed:[^)]*\)\s*$/u.test(t.text);
+}
+
+/** True for a `[x] … (cancelled)` line (Q2): terminal, but not completed work. */
+export function isCancelledLine(t: Pick<Task, 'status' | 'text'>): boolean {
+  return t.status === 'done' && /\s\(cancelled\)\s*$/u.test(t.text);
 }
 
 /**
  * Rewrite `task`'s line (any marker) to `- [x] <date> [id] text (cancelled)` (Q2).
- * `[x]` keeps the parser unchanged and older loops from re-claiming it. Returns
- * true when a line was rewritten (or already carried the label).
+ * `[x]` keeps the parser unchanged and older loops from re-claiming it. With an
+ * id, EVERY open line carrying that id is rewritten (a provider can restore a
+ * second copy). Returns true when a line was rewritten (or already carried the
+ * label).
  */
 export function markCancelled(filePath: string, task: Pick<Task, 'id' | 'text' | 'line'>): boolean {
-  if (!fs.existsSync(filePath)) { return false; }
-  const lines = fs.readFileSync(filePath, 'utf8').split('\n');
-  const idx = findTaskLineIndex(lines, task);
-  if (idx < 0) { return false; }
-  const cur = parseLine(lines[idx], idx + 1);
-  if (!cur) { return false; }
-  if (cur.status === 'done' && /\(cancelled\)\s*$/u.test(cur.text)) { return true; }
+  const entries = readEntries(filePath);
+  if (!entries) { return false; }
+  const lines = entries.map((e) => e.text);
+  let targets: number[] = [];
+  if (task.id) {
+    lines.forEach((ln, i) => { const p = parseLine(ln, i + 1); if (p && p.id === task.id && p.status !== 'done') { targets.push(i); } });
+  }
+  if (!targets.length) {
+    const idx = findTaskLineIndex(lines, task);
+    if (idx < 0) { return false; }
+    targets = [idx];
+  }
   const date = new Date().toISOString().slice(0, 10);
-  const id = cur.id ?? task.id;
-  lines[idx] = `${linePrefix(lines[idx])}[x] ${date} ${id ? `[${id}] ` : ''}${baseText(cur.text)} (cancelled)`;
-  fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
-  return true;
+  let changed = false;
+  let found = false;
+  for (const idx of targets) {
+    const cur = parseLine(lines[idx], idx + 1);
+    if (!cur) { continue; }
+    found = true;
+    if (cur.status === 'done' && /\(cancelled\)\s*$/u.test(cur.text)) { continue; }
+    const id = cur.id ?? task.id;
+    entries[idx] = { text: `${linePrefix(lines[idx])}[x] ${date} ${id ? `[${id}] ` : ''}${baseText(cur.text)} (cancelled)`, cr: entries[idx].cr };
+    changed = true;
+  }
+  if (changed) { writeFileAtomicSync(filePath, joinEntries(entries)); }
+  return found;
 }
 
 /**
- * Move `task`'s line into a `## Failed` section as
- * `- [x] <date> [id] text (failed: <reason>)` (G17 / Q2). `[x]` means neither
- * pickNextTask, the stranded sweep nor `autoResetPendingTasks` (which only touches
- * `[~]`) can re-claim it. The section is created at the end of the file when
- * absent. Returns true when the line was moved.
+ * Move `task`'s line — with its indented detail lines — into a `## Failed`
+ * section as `- [x] <date> [id] text (failed: <reason>)` (G17 / Q2). `[x]` means
+ * neither pickNextTask, the stranded sweep nor `autoResetPendingTasks` (which only
+ * touches `[~]`) can re-claim it. The section is created at the end of the file
+ * when absent. Returns true when the line was moved (or already was failed).
  */
 export function moveTaskToFailed(filePath: string, task: Pick<Task, 'id' | 'text' | 'line'>, reason: string): boolean {
-  if (!fs.existsSync(filePath)) { return false; }
-  const lines = fs.readFileSync(filePath, 'utf8').split('\n');
+  const entries = readEntries(filePath);
+  if (!entries) { return false; }
+  const lines = entries.map((e) => e.text);
   const idx = findTaskLineIndex(lines, task);
   if (idx < 0) { return false; }
   const cur = parseLine(lines[idx], idx + 1);
   if (!cur) { return false; }
+  if (isFailedLine(cur)) { return true; }
   const date = new Date().toISOString().slice(0, 10);
   const id = cur.id ?? task.id;
   const safeReason = String(reason || 'failed').replace(/[()\n\r]/g, ' ').trim().slice(0, 120);
-  const entry = `- [x] ${date} ${id ? `[${id}] ` : ''}${baseText(cur.text)} (failed: ${safeReason})`;
-  lines.splice(idx, 1);
-  const headIdx = lines.findIndex(l => /^##\s+Failed\s*$/u.test(l.trim()));
+  // Indented continuation lines (details / notes, not sub-tasks) travel with it —
+  // the same block rule pruneTodoToArchive uses.
+  let end = idx + 1;
+  while (end < entries.length) {
+    const s = entries[end].text;
+    if (s.trim() === '' || !/^\s+/u.test(s) || /^\s*(?:-\s*)?\[/u.test(s)) { break; }
+    end++;
+  }
+  const cr = entries[idx].cr;
+  const block: Entry[] = [
+    { text: `- [x] ${date} ${id ? `[${id}] ` : ''}${baseText(cur.text)} (failed: ${safeReason})`, cr },
+    ...entries.slice(idx + 1, end),
+  ];
+  entries.splice(idx, end - idx);
+  const headIdx = entries.findIndex(e => /^##\s+Failed\s*$/u.test(e.text.trim()));
   if (headIdx >= 0) {
     // Insert at the end of the Failed section (before the next heading).
     let at = headIdx + 1;
-    while (at < lines.length && !/^#{1,6}\s+/u.test(lines[at])) { at++; }
-    while (at > headIdx + 1 && lines[at - 1].trim() === '') { at--; }
-    lines.splice(at, 0, entry);
+    while (at < entries.length && !/^#{1,6}\s+/u.test(entries[at].text)) { at++; }
+    while (at > headIdx + 1 && entries[at - 1].text.trim() === '') { at--; }
+    entries.splice(at, 0, ...block);
   } else {
-    while (lines.length && lines[lines.length - 1].trim() === '') { lines.pop(); }
-    lines.push('', '## Failed', entry, '');
+    while (entries.length && entries[entries.length - 1].text.trim() === '') { entries.pop(); }
+    entries.push({ text: '', cr }, { text: '## Failed', cr }, ...block, { text: '', cr: false });
   }
-  fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
+  writeFileAtomicSync(filePath, joinEntries(entries));
   return true;
+}
+
+/** A line the user re-queued by un-checking a cancelled / failed line. */
+export interface RequeuedLine {
+  kind: 'cancelled' | 'failed';
+  /** Id the terminal line carried. */
+  oldId: string;
+  /** Id the re-queued line carries now (fresh for a cancelled task; the same for a failed one). */
+  id: string;
+  text: string;
+}
+
+/**
+ * The documented RE-QUEUE rule for terminal lines (A6 / G17 / Q2):
+ *
+ *   An OPEN line (`[ ]` / `[~]`) that carries a task id AND still ends with the
+ *   ` (cancelled)` / ` (failed: …)` label is a terminal line the user un-checked
+ *   — `- [ ] <date> [id] text (cancelled)` (the date is left over from `[x]`) or
+ *   `- [ ] [id] text (cancelled)`. It is re-queued: rewritten to a clean
+ *   `- [ ] [id] text`. A re-queued CANCELLED task gets a FRESH id (its old id stays
+ *   cancelled everywhere — registry, office, tombstones — and is never resurrected);
+ *   a re-queued FAILED task keeps its id (failed → queued{requeued} is a legal
+ *   transition).
+ *
+ *   An open line with a cancelled (tombstoned) id but WITHOUT the label is what a
+ *   provider writes when it restores its own stale copy of TODO.md (grok), so the
+ *   loop re-cancels it. To re-run a cancelled task, un-check it and keep the label
+ *   (or submit it again).
+ *
+ * One atomic write when anything matched. Returns what was re-queued.
+ */
+export function requeueUncheckedTerminalLines(filePath: string, mintId: () => string = shortId): RequeuedLine[] {
+  const entries = readEntries(filePath);
+  if (!entries) { return []; }
+  const out: RequeuedLine[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const p = parseLine(entries[i].text, i + 1);
+    if (!p || p.status === 'done') { continue; }
+    let id = p.id;
+    let body = p.text;
+    if (!id) {
+      const dm = body.match(/^\d{4}-\d{2}-\d{2}\s+(.+)$/u);
+      if (!dm) { continue; }
+      const ex = extractId(dm[1]);
+      if (!ex.id) { continue; }
+      id = ex.id; body = ex.text;
+    }
+    const lm = body.match(TERMINAL_LABEL_RE);
+    if (!lm) { continue; }
+    const text = baseText(body).trim();
+    if (!text) { continue; }
+    const kind: RequeuedLine['kind'] = lm[1] === 'cancelled' ? 'cancelled' : 'failed';
+    const newId = kind === 'cancelled' ? mintId() : id;
+    entries[i] = { text: `${linePrefix(entries[i].text)}[ ] [${newId}] ${text}`, cr: entries[i].cr };
+    out.push({ kind, oldId: id, id: newId, text });
+  }
+  if (out.length) { writeFileAtomicSync(filePath, joinEntries(entries)); }
+  return out;
 }

@@ -1,6 +1,6 @@
 # AutoDev Harness API: plan
 
-Status: approved 2026-12-11 ("make all"); implementation in progress. Open questions decided in §10.
+Status: approved 2026-12-11 ("make all"). P0 + P1 shipped in CLI 1.5.0. Open questions decided in §10; implementation notes in §11.
 
 **Goal.** Other programs should be able to drive an AutoDev agent and watch it in real time. Driving means submit, cancel, steer and answer. Watching means a typed, resumable event stream.
 
@@ -506,3 +506,21 @@ The user approved the plan with the proposed answers:
 | Q6 | The office forwarder moves to the push bus in P1 behind a flag that defaults OFF. The 10 s poll stays the default until the bus path is validated. |
 | Q7 | The token rotates on every `serve` start. `--token-file` gives a stable token. |
 | Q8 | `hooks-events.jsonl` rotation lands in P4, together with the app tailer fix. |
+
+---
+
+## 11. Implementation notes (deviations from this plan)
+
+Recorded as each phase shipped.
+
+**P0 + P1 (CLI 1.5.0)**
+
+- **Hook-line keys.** `hooks-events.jsonl` lines get `seq`, `_hb`, `_task_id` and `_turn_id`, not a bare `task_id`/`turn_id`. Claude Code's own `TaskCreated`/`TaskCompleted` payloads already carry `task_id`, and pixel-office reads it, so the harness keys are prefixed (`HOOK_LINE_KEYS` in `src/core/hookBus.ts`).
+- **`current-turn.json`** is `{task_id, turn_id, pid, pidStart}`. The bus is its only writer. Readers (hook scripts v3, the opencode plugin, `hookSink`) treat a file from a dead writer as `null`.
+- **Cancel on the office wire** is `task_fail{reason:'cancelled', cancelled:true, cancel_reason}`; there is no new frame. `task_done` carries `verified` and `reason` (`agent_done` or `forced_done`).
+- **`## Failed`.** Lines for `retries_exhausted`, `stranded` and `no_progress` move there as `- [x] <date> [id] text (failed: <reason>)`. They are not archived, and they do not block idle: `all_tasks_done`/`agent_idle` carry an additive `needs_attention: n` instead. To re-queue a task, un-check it and keep the date. `reauth_required` keeps the 1.4.227 behaviour: the line stays `[~]` and blocked.
+- **Stable ids** are salted per workspace (`.autodev/harness/id-salt`), so they never collide across workspaces in the office's global task-id space. Ids are written back only at dispatch, never at startup. Ids that are tombstoned, archived (`DONE.md`) or terminal in the registry are reserved, so they are not reused.
+- **Kill switch.** `AUTODEV_HARNESS_ENGINE=0` turns off the bus, the registry, id write-back, the `## Failed` move and G12 ids.
+- **Ring size.** The ring starts lean (1,000 events / 2 MB). It grows to the §6 caps on `HookBus.enableFullRetention()` or on the first subscriber.
+- **Office forwarder.** `settings.hookForwarder: 'poll' | 'bus'`, default `'poll'` (Q6).
+- **Provider cancel.** Every provider has `cancel?()`, bounded at 33 s, under the loop's 35 s `cancelTimeoutMs`. Per-turn CLIs fall back to `NodeProcessLauncher.killActive()`.

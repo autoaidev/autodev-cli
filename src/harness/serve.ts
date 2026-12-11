@@ -7,7 +7,7 @@
 // `autodev harness stdio` (stdio.ts), which plugs a JSON-RPC transport in
 // place of the HTTP server and publishes no discovery file.
 //
-//   1. root lock: refuse (exit 1) when checkRootLock says another live owner
+//   1. root lock: refuse (exit 75, EX_TEMPFAIL) when another live owner
 //      holds the root, then claim .autodev/harness.lock ATOMICALLY (core/rootLock);
 //   2. token: fresh randomBytes(32) base64url, or `--token-file` (read / create 0600);
 //   3. listen: 127.0.0.1:<port> (default 0 = random) and/or `--socket`
@@ -35,8 +35,8 @@ import {
   rootLockPath, unregisterHarness, writeHarnessDiscovery, type AcquireRootLockResult,
 } from '../core/rootLock';
 import { NO_OFFICE_ENV } from '../core/settingsLoader';
-import { runLoopProcess } from '../commands/start';
-import { HarnessApi, resolveSocketPath } from './api';
+import { EXIT_ROOT_BUSY, runLoopProcess } from '../commands/start';
+import { cleanupStaleSockets, HarnessApi, resolveSocketPath } from './api';
 import { HarnessHttpServer } from './server';
 import { generateToken, loadOrCreateTokenFile } from './auth';
 import type { HarnessDiscovery } from './types';
@@ -62,10 +62,13 @@ export function heartbeatFromEnv(): number | undefined {
   return Number.isFinite(n) && n >= 50 ? Math.floor(n) : undefined;
 }
 
-function fail(msg: string): void {
+function fail(msg: string, code = 1): void {
   log.error(`✖ ${msg}`);
-  process.exitCode = 1;
+  process.exitCode = code;
 }
+
+/** Another loop / harness owns the root: EX_TEMPFAIL (75), same as `autodev start`. */
+function failBusy(msg: string): void { fail(msg, EXIT_ROOT_BUSY); }
 
 /** Validate `--allow-origin` values (`http(s)://host[:port]`). Returns null on a bad one. */
 function parseOrigins(list: string[] | undefined): string[] | null {
@@ -132,7 +135,7 @@ export async function runHarnessHost(cwd: string, opts: HarnessHostOptions, tran
   // listen() or file write, so of N concurrent hosts exactly one proceeds.
   const lock = checkRootLock(cwd);
   if (lock.locked) {
-    fail(lock.by === 'ws-presence'
+    failBusy(lock.by === 'ws-presence'
       ? `Another autodev loop (pid ${lock.pid}) already owns this workspace (office presence lock) — refusing to ${verb}.`
       : lock.by === 'loop'
         ? `Another autodev loop (pid ${lock.pid}) already owns this workspace (.autodev/harness.lock) — refusing to ${verb}.`
@@ -144,13 +147,16 @@ export async function runHarnessHost(cwd: string, opts: HarnessHostOptions, tran
   catch (e) { fail(`could not claim ${rootLockPath(cwd)}: ${(e as Error).message}`); return; }
   if (!claim.ok) {
     const h = claim.holder;
-    fail(h && h.kind === 'loop'
+    failBusy(h && h.kind === 'loop'
       ? `Another autodev loop (pid ${h.pid}) already owns this workspace (.autodev/harness.lock) — refusing to ${verb}.`
       : `A harness server (pid ${h?.pid ?? '?'}) already owns this workspace (.autodev/harness.lock) — refusing to ${verb} a second loop.`);
     return;
   }
   const releaseLock = claim.release;
   process.on('exit', releaseLock);
+  // We hold the lock: a socket (and its private fallback dir) left by a
+  // SIGKILLed previous harness of this root is stale — remove it now.
+  cleanupStaleSockets(cwd);
 
   // `--no-office` reaches every child too (provider CLIs and their
   // `autodev mcp-operate` bridges honour AUTODEV_NO_OFFICE).

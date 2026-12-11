@@ -116,11 +116,19 @@ function pidStartOf(pid: number): string | null {
   } catch { return null; }
 }
 
-/** True when the process named by a discovery record is the live harness. */
+/**
+ * True when the process named by a discovery record is the live harness — the
+ * same rule as core/rootLock isLiveHarness: the pid must be alive; pid 1 (a
+ * harness running as PID 1 in a container) counts only with a MATCHING start
+ * identity; on linux a record without `pidStart` is stale, and a recorded one
+ * must match /proc/<pid>/stat (unreadable /proc → liveness only).
+ */
 export function discoveryAlive(d: Pick<HarnessDiscovery, 'pid' | 'pidStart'>): boolean {
-  if (!Number.isInteger(d.pid) || d.pid <= 1) { return false; }
+  if (!Number.isInteger(d.pid) || d.pid <= 0) { return false; }
   try { process.kill(d.pid, 0); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EPERM') { return false; } }
-  if (!d.pidStart) { return process.platform !== 'linux'; }
+  if (d.pid === 1 && (!d.pidStart || pidStartOf(1) !== d.pidStart)) { return false; }
+  if (process.platform !== 'linux') { return true; }
+  if (!d.pidStart) { return false; }
   const now = pidStartOf(d.pid);
   return now === null || now === d.pidStart;
 }
@@ -286,13 +294,22 @@ export class HarnessClient {
 
   // ── control ───────────────────────────────────────────────────────────────
 
-  /** Unauthenticated liveness probe. */
+  /**
+   * Unauthenticated liveness probe. A non-2xx answer throws its typed error;
+   * a timeout, a connection failure or a non-JSON body (something else on the
+   * port) throws `unavailable`.
+   */
   async health(): Promise<Health> {
-    const { ac, dispose } = linked(undefined, this._timeoutMs);
     try {
-      const r = await this._open('GET', '/v1/health', undefined, {}, ac.signal);
-      return JSON.parse(await r.text()) as Health;
-    } finally { dispose(); }
+      const h = await this._json<Health>('GET', '/v1/health');
+      if (!h || typeof h !== 'object') { throw new HarnessClientError(0, 'unavailable', 'health: unexpected response'); }
+      return h;
+    } catch (e) {
+      if (e instanceof HarnessClientError && e.code === 'bad_response') {
+        throw new HarnessClientError(e.status, 'unavailable', `no harness answered at ${this.endpoint} (${e.message})`);
+      }
+      throw e;
+    }
   }
 
   async agent(): Promise<AgentView> { return (await this._json<{ agent: AgentView }>('GET', '/v1/agent')).agent; }
@@ -370,10 +387,14 @@ export class HarnessClient {
 
   /**
    * The event stream (SSE) as an async iterable. Reconnects with Last-Event-ID
-   * and backoff; events are never repeated (seq de-dupe) and, while the ring
-   * still holds them, never skipped. `stream.reset` (epoch changed / cursor
-   * too old) and `stream.overflow` are yielded so you can re-fetch snapshots.
-   * Heartbeats are swallowed. Ends when `signal` aborts or the loop breaks.
+   * and backoff; events are never repeated (de-dupe key = epoch + seq) and,
+   * while the ring still holds them, never skipped. `stream.reset` (epoch
+   * changed / cursor too old) and `stream.overflow` are yielded so you can
+   * re-fetch snapshots; after a reset the stream reconnects from the oldest
+   * event the server still retains (`<epoch>:<oldest_seq - 1>`), so the new
+   * epoch's early events (e.g. a task finishing right after a restart) are
+   * replayed rather than skipped. Heartbeats are swallowed. Ends when
+   * `signal` aborts or the loop breaks.
    */
   async *watch(q: WatchOptions = {}): AsyncGenerator<HarnessEvent> {
     const maxRetries = q.maxRetries ?? 10;
@@ -381,6 +402,8 @@ export class HarnessClient {
     let cursor: string | null = q.since ?? null;
     let last = parseCursor(cursor);
     let failures = 0;
+    /** A reset was answered with a replay-from-oldest reconnect; a second reset in a row is accepted as-is. */
+    let replayingAfterReset = false;
     const route = q.taskId ? `/v1/tasks/${encodeURIComponent(q.taskId)}/events` : '/v1/events';
     const query = qs({ types: q.types?.join(','), include: q.include?.join(',') });
     while (!q.signal?.aborted) {
@@ -388,6 +411,7 @@ export class HarnessClient {
       let idle: ReturnType<typeof setTimeout> | null = null;
       const touch = (): void => { if (idle) { clearTimeout(idle); } idle = setTimeout(() => ac.abort(), idleMs); };
       let connected = false;
+      let resetReconnect = false;
       try {
         const headers: Record<string, string> = { Accept: 'text/event-stream' };
         if (cursor) { headers['Last-Event-ID'] = cursor; }
@@ -405,11 +429,22 @@ export class HarnessClient {
             let ev: HarnessEvent;
             try { ev = JSON.parse(f.data) as HarnessEvent; } catch { continue; }
             if (ev.type === 'stream.reset') {
+              yield ev;
+              const oldest = Number((ev.data as { oldest_seq?: unknown } | null)?.oldest_seq);
+              if (!replayingAfterReset && Number.isInteger(oldest) && oldest >= 1 && oldest - 1 < ev.seq) {
+                // The server continues live from its head; reconnect instead
+                // from just before the oldest retained event of this epoch.
+                replayingAfterReset = true;
+                last = { epoch: ev.epoch, seq: oldest - 1 };
+                cursor = `${ev.epoch}:${oldest - 1}`;
+                resetReconnect = true;
+                break;
+              }
               last = { epoch: ev.epoch, seq: ev.seq };
               cursor = `${ev.epoch}:${ev.seq}`;
-              yield ev;
               continue;
             }
+            replayingAfterReset = false;
             if (ev.type === 'stream.overflow') { yield ev; break; } // server closes; resume from our cursor
             if (last && (last.epoch === null || last.epoch === ev.epoch) && ev.seq <= last.seq) { continue; }
             last = { epoch: ev.epoch, seq: ev.seq };
@@ -431,7 +466,7 @@ export class HarnessClient {
         dispose();
       }
       if (q.signal?.aborted) { return; }
-      const delay = connected ? 100 : Math.min(10_000, 250 * 2 ** Math.min(failures, 6)) * (0.75 + Math.random() * 0.5);
+      const delay = resetReconnect ? 0 : connected ? 100 : Math.min(10_000, 250 * 2 ** Math.min(failures, 6)) * (0.75 + Math.random() * 0.5);
       await sleep(delay, q.signal);
     }
   }

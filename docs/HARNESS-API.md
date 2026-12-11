@@ -18,6 +18,7 @@ Contents:
 8. [CLI subcommands](#8-cli-subcommands)
 9. [stdio JSON-RPC](#9-stdio-json-rpc)
 10. [Kill switch and limitations](#10-kill-switch-and-limitations)
+11. [Behaviour changes in 1.6.0](#11-behaviour-changes-in-160)
 
 ---
 
@@ -41,7 +42,7 @@ P=$(jq -r .port .autodev/harness.json); T=$(jq -r .token .autodev/harness.json)
 A=(-H "Authorization: Bearer $T" -H 'Content-Type: application/json')
 
 curl -s "${A[@]}" -d '{"text":"Add a /healthz endpoint","idempotency_key":"ci-42"}' localhost:$P/v1/tasks
-# {"task":{"id":"task-2026-12-11-9f2c1a","state":"queued",...}}
+# {"task":{"id":"task-2026-12-11-9f2c1a","state":"queued",...}}   (an idle loop may already report "running")
 
 curl -N "${A[@]}" "localhost:$P/v1/tasks/task-2026-12-11-9f2c1a/events?since=0"
 # id: k3f9a1:43
@@ -80,7 +81,7 @@ console.log(r.task.state, r.final_message);
 | `--token-file <file>` | Use a stable token from this file, or create the file (0600) with a new token |
 | `--allow-origin <origin>` | Allow one browser origin, for example `http://localhost:3000`. Repeatable |
 
-A harness owns its workspace. A second `harness serve` or `autodev start` on the same root is refused while the first one is alive. Stop the harness with Ctrl-C, SIGTERM, `POST /v1/agent/stop` or `autodev harness stop`.
+A harness owns its workspace through the root lock `.autodev/harness.lock` (see [Behaviour changes in 1.6.0](#11-behaviour-changes-in-160)). A second `harness serve`, `harness stdio` or `autodev start` on the same root is refused with exit code **75** while the first one is alive. Stop the harness with Ctrl-C, SIGTERM, `POST /v1/agent/stop` or `autodev harness stop`.
 
 ---
 
@@ -107,7 +108,7 @@ On start, the server writes `<root>/.autodev/harness.json`. It is written atomic
 
 - `port` is null for a socket-only harness; `socket` is null without `--socket`.
 - `pidStart` is the process start time (Linux). With `pid`, it tells a live harness from a stale file left by a crash.
-- The file is deleted on a clean exit. If you find one whose pid is not running, it is stale: ignore it.
+- The file is deleted on a clean exit. If you find one whose pid is not running, it is stale: ignore it. A live harness always holds `.autodev/harness.lock` as well; a `harness.json` whose pid does not hold the lock is a leftover and never blocks a new loop.
 - `epoch` changes on every start. Event cursors include it (see [Events](#4-events)).
 
 ### Finding every harness on the machine
@@ -207,7 +208,7 @@ curl -s "${A[@]}" -d '{"cancel":true}' localhost:$P/v1/agent/stop
 | `priority` | no | `normal` (default) or `high`. High goes to the head of the queue |
 | `metadata` | no | Any JSON object ≤ 16 KB, returned on the task |
 
-Response: 202 `{task}`. The task is durable in `TODO.md` when this returns, and the loop is woken at once. `delivered_at` is set later, when the loop confirms the line survived (see the `task.delivered` event). 429 `queue_full` when 1,000 tasks are not yet terminal.
+Response: 202 `{task}`. The task usually comes back `queued`, but an idle loop may already have picked it, so `running` is possible too. The task is durable in `TODO.md` when this returns, and the loop is woken at once. `delivered_at` is set later, when the loop confirms the line survived (see the `task.delivered` event). 429 `queue_full` when 1,000 tasks are not yet terminal.
 
 The task object:
 
@@ -272,6 +273,13 @@ Send guidance to a task that is queued or running.
 - `mode: "queue"` (default): delivered at the next turn boundary.
 - `mode: "interrupt"`: the current turn is cancelled and the task is dispatched again with your text in front. This is not a cancel, and it does not count as a retry attempt.
 
+What happens depends on the task's state:
+
+- **Running task.** The steer takes the normal steer path: `durable`, `live` or `buffered` (see `delivery` below). A `buffered` steer is written to `TODO.md` at the next turn boundary. If the task then **succeeds** before that boundary, the text still lands in `TODO.md`, as a new task of its own. If the task is cancelled or fails first, the buffered steer is dropped.
+- **Queued task.** The steer is **held** for that task (`delivery: "buffered"`) and put in front of the task's prompt when the loop dispatches it, so it never becomes a separate task. `mode: "interrupt"` on a queued task does the same: there is no turn to interrupt yet.
+- **Dropped steers.** A held steer whose task ends before it is dispatched (cancelled, failed, succeeded, or closed because its `TODO.md` line was removed by hand) is dropped. So is a buffered steer for a running task that is cancelled or fails. Either way you get `steer.delivered` with `{"delivery": "dropped", "reason": "task_cancelled" | "task_failed" | "task_succeeded"}`, and the steer stops counting against the limit.
+- **Held steers are in memory only.** They are lost when the harness restarts. Only `durable` steers survive a restart. At most 100 steers can be held at once; beyond that, steering a queued task fails with 429 `steer_queue_full`.
+
 Response 202:
 
 ```json
@@ -282,7 +290,7 @@ Response 202:
 - `delivery`: `durable` (persisted to `.autodev/pending-steers.jsonl`, survives a restart), `live` (injected into a running session), or `buffered` (held in memory and written to the task at the next boundary).
 - `duplicate: true` means the `idempotency_key` was seen before; you get the first receipt back.
 - `from` is always set by the server. Clients cannot choose it.
-- Events: `steer.accepted`, then `steer.delivered` when the agent has it.
+- Events: `steer.accepted`, then `steer.delivered` when the agent has it, or `steer.delivered{delivery:"dropped", reason}` when it never will.
 - Errors: 409 `invalid_state` for a terminal task; 429 `steer_queue_full` when 100 steers are undelivered.
 
 ### GET /v1/tasks/:id/result
@@ -368,7 +376,7 @@ Every event, on every transport, has the same envelope:
 | `usage` | `{input_tokens, output_tokens, tokens, context_tokens, context_pct, model}` |
 | `prompt.requested` | `{prompt_id, question, options, allow_other, multi_select, steps?}` |
 | `prompt.answered` | `{prompt_id, answers, by}` |
-| `steer.accepted` / `steer.delivered` | `{steer_id, mode, delivery}` |
+| `steer.accepted` / `steer.delivered` | `{steer_id, mode, delivery}`; a dropped steer has `delivery: "dropped"` and `reason` |
 | `error` | `{code, message, retryable, retry_at?}`. `code`: `reauth_required, rate_limit, provider_crash, stop_failure, internal` |
 | `artifact` | `{path, kind}` |
 | `stream.reset` | `{reason: "epoch_changed" \| "cursor_expired", oldest_seq}` |
@@ -411,7 +419,7 @@ data: {"v":1,"epoch":"k3f9a1","seq":1311,"type":"tool.started",...}
 ### Resume and reset
 
 - Reconnect with the last id you saw (`Last-Event-ID` or `since`). If it is in the current epoch and still in the buffer, you get every later event once, in order, and then live events. There is no gap between the replay and live.
-- If the cursor is from another epoch (the harness restarted) or older than the buffer, the first event is `stream.reset` with `reason: epoch_changed` or `cursor_expired`. The stream then continues live from now. Re-read `GET /v1/agent` and `GET /v1/tasks` to rebuild your view; task state lives in the registry and survives restarts.
+- If the cursor is from another epoch (the harness restarted) or older than the buffer, the first event is `stream.reset` with `reason: epoch_changed` or `cursor_expired` and `oldest_seq`, the oldest event still buffered. The stream then continues live from now; to also get the buffered events of the new epoch, reconnect with `since=<epoch>:<oldest_seq - 1>` (the SDK's `watch()` does this for you). Re-read `GET /v1/agent` and `GET /v1/tasks` to rebuild your view; task state lives in the registry and survives restarts.
 - The buffer holds the last 10,000 events or 16 MB, whichever is smaller.
 - A client that does not keep up (2,000 events or 4 MB queued) gets `stream.overflow` and the connection is closed. Reconnect with your last id; the buffer still has the events.
 
@@ -519,7 +527,7 @@ It returns as soon as events arrive, or empty after `wait` seconds. Pass `next` 
 import { HarnessClient, HarnessClientError } from 'autodev-cli/harness';
 ```
 
-`autodev-cli/harness` has no dependencies and no side effects on import. It needs Node 18 or newer (global `fetch`). It also re-exports the contract types: `Task`, `TaskState`, `HarnessEvent`, `AgentSnapshot`, `Prompt`, `SteerAccepted`, `TERMINAL_STATES` and the rest.
+`autodev-cli/harness` has no dependencies and no side effects on import. The module itself needs Node 18 or newer (global `fetch`); the `autodev-cli` package as a whole declares `engines.node >=20`, which its CLI dependencies need. TypeScript resolves `autodev-cli/harness` with `moduleResolution` `node10` (via `typesVersions`), `node16`/`nodenext` and `bundler`. It also re-exports the contract types: `Task`, `TaskState`, `HarnessEvent`, `AgentSnapshot`, `Prompt`, `SteerAccepted`, `TERMINAL_STATES` and the rest.
 
 ### Connecting
 
@@ -584,7 +592,8 @@ for await (const e of c.watch({ taskId, since: cursor, types: ['task', 'tool', '
 
 - It reads SSE over `fetch` streaming, so it can send the `Authorization` header.
 - On a dropped connection it reconnects with `Last-Event-ID` and exponential backoff (250 ms up to 10 s). It throws after `maxRetries` (default 10) failed connects in a row.
-- It never yields the same seq twice, and it yields `stream.reset` and `stream.overflow` so you can resynchronise.
+- It never yields the same event twice (the de-dupe key is epoch + seq), and it yields `stream.reset` and `stream.overflow` so you can resynchronise.
+- After a `stream.reset` (the harness restarted, or your cursor is older than the buffer) it reconnects from the oldest event the server still holds, so the events since the restart are replayed instead of skipped. If that reconnect is reset again, it continues live from now.
 - Heartbeats are hidden. If no bytes arrive for `idleTimeoutMs` (default 45 s) it reconnects.
 - Breaking out of the loop or aborting `signal` closes the connection.
 
@@ -617,7 +626,7 @@ The `autodev harness` client commands are built on the SDK. Each one finds the h
 | `prompts [--state pending\|answered\|expired]` | List prompts |
 | `answer <promptId> <text>` or `answer <promptId> --answers a,b` | Answer a prompt |
 | `result <id>` | Show a terminal task's result |
-| `watch [--task <id>] [--since <cursor>] [--types a,b] [--include thinking,raw] [--follow]` | Stream events. With `--task` it stops when the task is terminal, unless `--follow` |
+| `watch [--task <id>] [--since <cursor>] [--types a,b] [--include thinking,raw] [--follow]` | Stream events. With `--task` it stops when the task is terminal, unless `--follow`. A task that is already terminal ends the watch at once (with `--since`, after replaying the retained events, once the stream has been quiet for 2 s); after a `stream.reset` the task is re-read, so a task that finished across a restart ends it too |
 | `agent` | Show the agent snapshot |
 | `pause [--reason <text>]` / `resume` | Pause or resume the loop |
 | `stop [--cancel] [--reason <text>]` | Stop the harness |
@@ -775,13 +784,13 @@ Read stderr, or redirect it to a file, so a chatty provider cannot fill the pipe
 
 ### Lifecycle
 
-- **Root lock.** `harness stdio` takes the same root lock (`.autodev/harness.lock`) as `serve` and `start`, so it refuses to run on a workspace another loop or harness owns, and they refuse while it runs. It writes **no** `.autodev/harness.json` and no registry entry, because there is nothing another client could connect to. `harness ls --all` therefore does not list it.
+- **Root lock.** `harness stdio` takes the same root lock (`.autodev/harness.lock`) as `serve` and `start`, so it refuses to run on a workspace another loop or harness owns (exit code 75, nothing written to stdout), and they refuse while it runs. It writes **no** `.autodev/harness.json` and no registry entry, because there is nothing another client could connect to. `harness ls --all` therefore does not list it.
 - **Stopping.** Closing stdin (EOF) shuts the agent down gracefully through the same path as Ctrl+C and exits 0. So does `agent.stop` (exit 0) and SIGTERM (exit 143) or SIGINT (exit 130). On the way out the root lock is released, and the agent waits up to 1.5 s for stdout to flush.
 - If stdout breaks (the parent died), the agent shuts down the same way.
 
 ## 10. Kill switch and limitations
 
-**Kill switch.** Set `AUTODEV_HARNESS_ENGINE=0` (or `false`, `off`, `no`) to run the loop without the harness engine. The loop then behaves as it did before the harness existed: no task registry, no event stream, no task id write-back to `TODO.md` and no `## Failed` section. `harness serve` still starts, but every task and event endpoint answers 503 because there is no engine to attach to. Use this only to rule the harness out when you debug the loop.
+**Kill switch.** Set `AUTODEV_HARNESS_ENGINE=0` (or `false`, `off`, `no`) to run the loop without the harness engine. The loop then behaves as it did before the harness existed: no task registry, no event stream, no task id write-back to `TODO.md` and no `## Failed` section. `harness serve` still starts, but every task and event endpoint answers 503 because there is no engine to attach to. Use this only to rule the harness out when you debug the loop. It does not turn off the root lock; `AUTODEV_ROOT_LOCK=0` does that for `autodev start` (see §11).
 
 **Limitations.**
 
@@ -792,3 +801,33 @@ Read stderr, or redirect it to a file, so a chatty provider cannot fill the pipe
 - **One agent per harness.** There is no hub that starts or manages several agents. Run one `harness serve` per workspace and use `ls --all` to find them.
 - **`ask_user` without an office** needs the `mcp-operate --harness` producer, which ships in a later phase.
 - **Thinking is opt-in** (`include=thinking`), and only providers that report reasoning separately produce it.
+
+## 11. Behaviour changes in 1.6.0
+
+These affect `autodev start` for every user, not only harness users.
+
+**`start` takes a root lock.** Every `autodev start` now claims `<root>/.autodev/harness.lock`, the same lock `harness serve` and `harness stdio` take, so only one CLI loop runs per workspace even without an office. The file holds `{v, pid, pidStart, kind, at}` (mode 0600) and is removed on every normal exit.
+
+**It waits, then refuses with exit code 75.** If another live loop or harness holds the lock, `start` waits up to the shutdown budget plus 1.5 s (`AUTODEV_SHUTDOWN_TIMEOUT_MS`, default 3 s, so 4.5 s by default) for it to go away; an app restart spawns the new loop while the old one is still shutting down. If the holder is still there, `start` prints `… already owns this workspace (.autodev/harness.lock)` and exits **75** (`EX_TEMPFAIL`: "already running, try later"), not 1. `harness serve` and `harness stdio` refuse with 75 too. A supervisor should treat 75 as "already running" and not retry it as a crash. The office duplicate guard (`.autodev/ws-presence.lock`) still exits 0, as before.
+
+**When a lock counts as stale.** The holder touches the lock's mtime every 10 s. A lock is stale, and taken over without `--force`, when:
+
+- its pid is gone, or is a zombie (Linux);
+- on Linux, the recorded process start time does not match (a recycled pid);
+- it was not refreshed for 30 s where the start time cannot be checked (Windows, macOS). This covers a holder killed with `taskkill` or TerminateProcess, and a pid reused after a reboot;
+- on Linux, it was not refreshed for 2 min (a holder in another pid namespace or on another host sharing the folder);
+- it is empty or unparsable and older than 2 s.
+
+A lock that exists but cannot be read (permissions) is never removed.
+
+**It fails open.** The lock must never stop a loop from starting because of an unexpected error. On a filesystem without hard links (exFAT/FAT, vboxsf, CIFS/SMB, some FUSE mounts) it falls back to an exclusive create. Any other lock error, or a holder that cannot be identified, only prints a warning, and the loop runs without the lock. `start` refuses only when it has positively identified a live holder.
+
+**Recovering.**
+
+- `autodev start --force` starts anyway, without waiting, even if another loop holds the lock.
+- If you are sure no loop is running, delete `.autodev/harness.lock`.
+- Kill switch: `AUTODEV_ROOT_LOCK=0` (or `false`, `off`, `no`) makes `start` skip the root lock and the `harness.json` check completely, as before 1.6.0. The office presence guard still applies.
+
+**Limitation.** The VS Code extension's in-process loop does not take the root lock yet, so it can still run beside a CLI loop on the same workspace.
+
+**Harness changes in the same release:** held steers for queued tasks and `steer.delivered{delivery:"dropped"}` (§3, steer); the SDK replays a new epoch's events after `stream.reset`; `watch --task` ends on an already-terminal task; the package declares `engines.node >=20` and `typesVersions` for `autodev-cli/harness`.

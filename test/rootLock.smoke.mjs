@@ -4,7 +4,8 @@
 //   1. processIdentity: linux returns /proc/<pid>/stat starttime (stable, differs per
 //      process); dead pid → null.
 //   2. writeHarnessDiscovery: atomic (no leftover tmp files, overwrite replaces) and 0600.
-//   3. checkRootLock: no files → unlocked; harness.json naming a live process → locked
+//   3. checkRootLock: no files → unlocked; harness.json naming a live process that holds
+//      the root lock → locked (harness.json alone is a leftover)
 //      (by:'harness'); dead pid → unlocked; mismatched identity (recycled pid) →
 //      unlocked; own pid → unlocked; fresh ws-presence.lock of a live foreign pid →
 //      locked (by:'ws-presence'); stale ws-presence ts → unlocked.
@@ -86,9 +87,12 @@ try {
     assert.deepEqual(rl.checkRootLock(mkRoot('empty')), { locked: false });
   });
 
-  await ok('checkRootLock: live harness (pid + identity) → locked by harness', async () => {
+  await ok('checkRootLock: live harness (pid + identity, holding the root lock) → locked by harness', async () => {
     const root = mkRoot('live');
     rl.writeHarnessDiscovery(root, disc(child.pid, rl.processIdentity(child.pid)));
+    // harness.json alone is a leftover (a live harness always holds the lock)
+    assert.deepEqual(rl.checkRootLock(root), { locked: false });
+    fs.writeFileSync(rl.rootLockPath(root), JSON.stringify({ v: 1, pid: child.pid, pidStart: rl.processIdentity(child.pid), kind: 'harness', at: '' }));
     assert.deepEqual(rl.checkRootLock(root), { locked: true, by: 'harness', pid: child.pid });
     assert.equal(rl.isLiveHarness(rl.readHarnessDiscovery(root)), true);
   });
@@ -139,6 +143,7 @@ try {
   await ok('checkRootLock: harness.json naming us → unlocked (we own it)', async () => {
     const root = mkRoot('self');
     rl.writeHarnessDiscovery(root, disc(process.pid, rl.processIdentity(process.pid)));
+    fs.writeFileSync(rl.rootLockPath(root), JSON.stringify({ v: 1, pid: process.pid, pidStart: rl.processIdentity(process.pid), kind: 'harness', at: '' }));
     assert.deepEqual(rl.checkRootLock(root), { locked: false });
     assert.deepEqual(rl.checkRootLock(root, { selfPid: 1 }).locked, true);
   });

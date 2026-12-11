@@ -115,6 +115,15 @@ export interface LoopControl {
    * isCancelled.
    */
   isReservedId?(id: string): boolean;
+  /**
+   * A task reached a terminal state outside the loop's own lifecycle frames
+   * (e.g. the harness registry closed a queued task whose TODO.md line was
+   * removed): drop the steers held for it (steer.delivered{delivery:'dropped',
+   * reason}). `reason` is `task_succeeded` | `task_cancelled` | `task_failed`;
+   * for anything but `task_succeeded` turn-boundary steers aimed at the task
+   * are dropped too. Idempotent. Optional for test doubles.
+   */
+  dropSteersFor?(taskId: string, reason: string): void;
   onLifecycle(listener: LifecycleListener): () => void;
   onDelivered(listener: DeliveredListener): () => void;
   onSteerDelivered(listener: SteerDeliveredListener): () => void;

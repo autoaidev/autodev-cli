@@ -139,6 +139,9 @@ const listOpt = (v: unknown): string[] | undefined =>
 
 const TERMINAL = ['succeeded', 'failed', 'cancelled'];
 
+/** `watch --task <terminal task> --since c`: stop once the replay has been quiet this long. */
+const WATCH_REPLAY_QUIET_MS = 2_000;
+
 export function registerHarnessClientCommands(harness: Command): void {
   clientCommand(harness, 'submit <text>', 'Queue a task (prints the task; --wait follows it to the end and prints the result)', async (c, fmt, [text], o) => {
     if (o.priority !== undefined && o.priority !== 'normal' && o.priority !== 'high') { throw new UsageError('--priority must be normal or high'); }
@@ -262,19 +265,56 @@ export function registerHarnessClientCommands(harness: Command): void {
   clientCommand(harness, 'watch', 'Stream events (json: NDJSON envelopes). With --task, stops when the task is terminal unless --follow', async (c, fmt, _a, o) => {
     const intr = interruptible();
     const taskId = o.task ? String(o.task) : undefined;
+    const stopOnTerminal = !!taskId && !o.follow;
+    const userSince = o.since ? String(o.since) : undefined;
+    let since = userSince;
+    /** The task was already terminal: replay what is retained after --since, then stop once the stream goes quiet. */
+    let replayOnly = false;
+    const ac = new AbortController();
+    const onIntr = (): void => { ac.abort(); };
+    intr.signal.addEventListener('abort', onIntr, { once: true });
     try {
-      for await (const e of c.watch({
-        signal: intr.signal,
+      if (stopOnTerminal) {
+        // Pin the cursor BEFORE reading the task, so a task that finishes
+        // between the two is still seen (its task.state is replayed). A task
+        // that is already terminal never gets another event: without --since
+        // the watch ends at once instead of waiting forever.
+        if (!since) { const h = await c.health(); if (h.epoch) { since = `${h.epoch}:${h.seq}`; } }
+        const t = await c.get(taskId!);
+        if (TERMINAL.includes(t.state)) {
+          if (!userSince) {
+            if (fmt === 'text') { process.stderr.write(`task ${t.id} is already ${t.state}\n`); }
+            return;
+          }
+          replayOnly = true;
+        }
+      }
+      const it = c.watch({
+        signal: ac.signal,
         ...(taskId ? { taskId } : {}),
-        ...(o.since ? { since: String(o.since) } : {}),
+        ...(since ? { since } : {}),
         ...(o.types ? { types: listOpt(o.types) } : {}),
         ...(o.include ? { include: listOpt(o.include) as ('thinking' | 'raw')[] } : {}),
-      })) {
+      })[Symbol.asyncIterator]();
+      for (;;) {
+        let quiet: ReturnType<typeof setTimeout> | null = null;
+        const next = await Promise.race([
+          it.next(),
+          ...(replayOnly ? [new Promise<'quiet'>((r) => { quiet = setTimeout(() => r('quiet'), WATCH_REPLAY_QUIET_MS); })] : []),
+        ]);
+        if (quiet) { clearTimeout(quiet); }
+        if (next === 'quiet' || next.done) { break; }
+        const e = next.value;
         process.stdout.write(fmt === 'json' ? `${JSON.stringify(e)}\n` : `${eventLine(e)}\n`);
+        if (!stopOnTerminal) { continue; }
         const to = (e.data as { to?: string } | null)?.to;
-        if (taskId && !o.follow && e.type === 'task.state' && e.task_id === taskId && to && TERMINAL.includes(to)) { break; }
+        if (e.type === 'task.state' && e.task_id === taskId && to && TERMINAL.includes(to)) { break; }
+        // A reset may have hidden the terminal transition (restart / gap): ask.
+        if (e.type === 'stream.reset' && !replayOnly && TERMINAL.includes((await c.get(taskId!)).state)) { break; }
       }
-    } finally { intr.dispose(); }
+      ac.abort();
+      await it.return?.(undefined);
+    } finally { intr.signal.removeEventListener('abort', onIntr); ac.abort(); intr.dispose(); }
     if (intr.interrupted()) { process.exitCode = EXIT_INTERRUPTED; }
   })
     .option('--task <id>', 'Only this task\'s events')

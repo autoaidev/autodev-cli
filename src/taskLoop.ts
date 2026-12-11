@@ -1854,6 +1854,29 @@ export class TaskLoopRunner implements LoopControl {
    * otherwise be flushed into TODO.md as a NEW task. The caller's ack fires so
    * every transport stops counting the steer as pending.
    */
+  /**
+   * LoopControl.dropSteersFor — the harness engine calls this on EVERY terminal
+   * registry transition (including ones the loop never reports itself, e.g. a
+   * queued task closed because its TODO.md line was removed). Idempotent.
+   */
+  dropSteersFor(taskId: string, reason: string): void {
+    if (!taskId) { return; }
+    this._dropSteersFor(taskId, reason, reason !== 'task_succeeded');
+  }
+
+  /** Held steers whose task is already terminal (per the harness registry) can never be delivered. */
+  private _pruneHeldSteers(): void {
+    const reg = this._liveEngine()?.registry;
+    if (!reg || !this._heldSteers.size) { return; }
+    for (const id of [...this._heldSteers.keys()]) {
+      let state: string | undefined;
+      try { state = reg.get(id)?.state; } catch { state = undefined; }
+      if (state === 'succeeded' || state === 'failed' || state === 'cancelled') {
+        this._dropSteersFor(id, state === 'succeeded' ? 'task_succeeded' : state === 'cancelled' ? 'task_cancelled' : 'task_failed', false);
+      }
+    }
+  }
+
   private _dropSteersFor(taskId: string, reason: string, buffered: boolean): void {
     const held = this._heldSteers.get(taskId);
     if (held) {
@@ -2057,9 +2080,12 @@ export class TaskLoopRunner implements LoopControl {
     // A steer aimed at a task that is NOT running is held for that task and
     // prepended when it is dispatched (never flushed as a new TODO task).
     if (opts.taskId && opts.taskId !== running) {
+      this._pruneHeldSteers();
       let held = 0;
       for (const list of this._heldSteers.values()) { held += list.length; }
-      if (held >= HELD_STEERS_MAX) { throw new Error(`too many held steers (${HELD_STEERS_MAX})`); }
+      if (held >= HELD_STEERS_MAX) {
+        throw Object.assign(new Error(`too many held steers (${HELD_STEERS_MAX})`), { code: 'steer_queue_full' });
+      }
       const list = this._heldSteers.get(opts.taskId) ?? [];
       list.push({ id, text: clean, mode, onDelivered: opts.onDelivered });
       this._heldSteers.set(opts.taskId, list);

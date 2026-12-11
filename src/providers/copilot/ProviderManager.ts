@@ -10,7 +10,7 @@ import { CopilotCliProviderState, CopilotSdkProviderState } from './ProviderStat
 import { CopilotProviderNormalizer } from './ProviderNormalizer';
 import { CopilotProviderUsage } from './ProviderUsage';
 import { buildCopilotCliCommand, copilotLaunchOptions, probeCopilotSession } from './cli';
-import { sendCopilotSdkPrompt, setCopilotSettingsToken, copilotCliPersistentEnabled } from './sdk';
+import { sendCopilotSdkPrompt, setCopilotSettingsToken, copilotCliPersistentEnabled, cancelCopilotSdk } from './sdk';
 
 // Test seam: the persistent-sibling sender copilot-cli routes to when persistent.
 // Swappable so a unit test can assert the routing without loading the SDK.
@@ -67,6 +67,12 @@ export class CopilotCliProvider extends ProviderManager {
     }
     return { command: withExitFile(cmd, req.exitFile) };
   }
+
+  /** Persistent path: abort the shared copilot-sdk session's turn. Per-turn path:
+   *  false → the loop kills the launched process tree (launcher.killActive). */
+  async cancel(root: string, log: Logger): Promise<boolean> {
+    return copilotCliPersistentEnabled() ? cancelCopilotSdk(root, log) : false;
+  }
 }
 
 export class CopilotSdkProvider extends ProviderManager {
@@ -87,5 +93,10 @@ export class CopilotSdkProvider extends ProviderManager {
       req.stdoutFile, req.exitFile, ctx.log, ctx.showOutput,
       copilotLaunchOptions(req.root, req.settings));
     return {};
+  }
+
+  /** The SDK's LocalSession.abort() for the current turn; the session stays. */
+  async cancel(root: string, log: Logger): Promise<boolean> {
+    return cancelCopilotSdk(root, log);
   }
 }

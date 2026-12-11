@@ -393,6 +393,12 @@ const EVENT_TYPE_MAP: Record<string, string> = {
   WorktreeCreate: 'worktree_create', WorktreeRemove: 'worktree_remove',
   Notification: 'notification',
   AgentMessage: 'agent_message', TurnStart: 'turn_start', TurnEnd: 'turn_end',
+  // ACP reasoning (agent_thought_chunk), its own kind so it is never confused with
+  // assistant text (`Notification`). Opt-in — see AcpSession.thoughtsEnabled().
+  AgentThought: 'thinking',
+  // An internal provider-side error that is not a turn outcome (e.g. an ACP stdout
+  // line over the 8 MiB cap was dropped). Carries {code, reason, message}.
+  ProviderError: 'provider_error',
 };
 
 /** Canonical event_type for a hook_event_name (falls back to snake_case-ing the name). */

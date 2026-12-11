@@ -15,7 +15,8 @@
 //                   each descendant first (before the parent, so nothing gets
 //                   re-parented and saved), then kill the process GROUP (for
 //                   detached children) and finally the pid itself.
-//   • darwin/other: kill the process GROUP (detached children) + the pid.
+//   • darwin/other: collect descendants from one `ps -A -o pid=,ppid=` snapshot
+//                   (same order: descendants first), then the GROUP + the pid.
 //
 // Every syscall is wrapped in try/catch: this function is best-effort and MUST
 // NEVER throw — callers invoke it from teardown/signal paths.
@@ -74,6 +75,63 @@ function collectDescendantsProc(pid: number): number[] {
 }
 
 /**
+ * Collect every transitive descendant of `pid` from ONE `ps` snapshot (darwin /
+ * other POSIX without /proc). Best-effort: [] when `ps` is unavailable.
+ */
+function collectDescendantsPs(pid: number): number[] {
+  const out: number[] = [];
+  try {
+    const r = child_process.spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+    if (r.status !== 0 || typeof r.stdout !== 'string') { return out; }
+    const childrenByParent = new Map<number, number[]>();
+    for (const line of r.stdout.split('\n')) {
+      const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+      if (!m) { continue; }
+      const c = Number(m[1]);
+      const pp = Number(m[2]);
+      const arr = childrenByParent.get(pp);
+      if (arr) { arr.push(c); } else { childrenByParent.set(pp, [c]); }
+    }
+    const stack = [pid];
+    const seen = new Set<number>();
+    while (stack.length) {
+      const cur = stack.pop() as number;
+      for (const c of childrenByParent.get(cur) ?? []) {
+        if (seen.has(c)) { continue; }
+        seen.add(c);
+        out.push(c);
+        stack.push(c);
+      }
+    }
+  } catch { /* best effort */ }
+  return out;
+}
+
+/** Every transitive descendant pid of `pid` on this platform ([] on win32). */
+export function collectDescendants(pid: number): number[] {
+  if (!Number.isInteger(pid) || pid <= 1 || process.platform === 'win32') { return []; }
+  return process.platform === 'linux' ? collectDescendantsProc(pid) : collectDescendantsPs(pid);
+}
+
+/**
+ * Is `pid` still a live process? A ZOMBIE (exited, not yet reaped by its parent)
+ * counts as dead — it holds no resources and can do no more work. Never throws.
+ */
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) { return false; }
+  try { process.kill(pid, 0); }
+  catch (err) { return (err as NodeJS.ErrnoException)?.code === 'EPERM'; } // EPERM ⇒ exists, not ours
+  if (process.platform === 'linux') {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const state = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0];
+      if (state === 'Z' || state === 'X') { return false; }
+    } catch { return false; } // vanished between the two checks
+  }
+  return true;
+}
+
+/**
  * Force-kill an entire process tree rooted at `pid`, cross-platform.
  * Best-effort and never throws. Default signal is SIGKILL.
  */
@@ -90,10 +148,8 @@ export function killProcessTree(pid: number, opts?: { signal?: NodeJS.Signals })
 
   // POSIX. Kill descendants FIRST so a killed parent can't re-parent live
   // children to init before we reach them (that is the orphan bug).
-  if (process.platform === 'linux') {
-    for (const d of collectDescendantsProc(pid)) {
-      try { process.kill(d, signal); } catch { /* already gone */ }
-    }
+  for (const d of collectDescendants(pid)) {
+    try { process.kill(d, signal); } catch { /* already gone */ }
   }
   // Kill the process GROUP if the child was spawned detached (its own group
   // leader). Harmless no-op / EPERM otherwise.
@@ -107,4 +163,27 @@ export function killProcessTreeByPids(pids: number[]): void {
   for (const pid of pids) {
     try { killProcessTree(pid); } catch { /* best effort */ }
   }
+}
+
+/**
+ * Kill the whole tree rooted at `pid` and resolve once every process of it has
+ * exited (the descendant set is snapshotted BEFORE the kill, so re-parented
+ * grandchildren are still awaited). Resolves true when all are gone, false if
+ * any survived `timeoutMs` (default 5 s). Never throws.
+ */
+export async function killProcessTreeAndWait(
+  pid: number,
+  opts?: { signal?: NodeJS.Signals; timeoutMs?: number },
+): Promise<boolean> {
+  try {
+    if (!Number.isInteger(pid) || pid <= 1) { return true; }
+    const tree = [pid, ...collectDescendants(pid)];
+    killProcessTree(pid, { signal: opts?.signal });
+    const deadline = Date.now() + Math.max(0, opts?.timeoutMs ?? 5000);
+    for (;;) {
+      if (!tree.some(isPidAlive)) { return true; }
+      if (Date.now() >= deadline) { return false; }
+      await new Promise<void>((r) => setTimeout(r, 25));
+    }
+  } catch { return false; }
 }

@@ -11,7 +11,7 @@ import { OpencodeCliProviderState, OpencodeSdkProviderState } from './ProviderSt
 import { OpencodeProviderNormalizer } from './ProviderNormalizer';
 import { OpencodeProviderUsage } from './ProviderUsage';
 import { buildOpenCodeCliCommand, getLatestOpenCodeSessionId } from './cli';
-import { sendOpencodeSdkPrompt, opencodeCliPersistentEnabled } from './sdk';
+import { sendOpencodeSdkPrompt, opencodeCliPersistentEnabled, cancelOpencodeSdk } from './sdk';
 
 // Test seam: the persistent-sibling sender opencode-cli routes to when persistent.
 // Swappable so a unit test can assert the routing without starting a server.
@@ -59,6 +59,12 @@ export class OpenCodeCliProvider extends ProviderManager {
     }
     return { command: withExitFile(cmd, req.exitFile) };
   }
+
+  /** Persistent path: cancel the shared opencode session's turn (ACP or SDK
+   *  abort). Per-turn path: false → the loop kills the launched process tree. */
+  async cancel(root: string, log: Logger): Promise<boolean> {
+    return opencodeCliPersistentEnabled() ? cancelOpencodeSdk(root, log) : false;
+  }
 }
 
 export class OpenCodeSdkProvider extends ProviderManager {
@@ -77,5 +83,10 @@ export class OpenCodeSdkProvider extends ProviderManager {
     sendOpencodeSdkPrompt(req.root, req.combinedFile, req.resolvedSessionId,
       req.stdoutFile, req.exitFile, ctx.log, req.settings.opencodeModel || undefined, ctx.showOutput);
     return {};
+  }
+
+  /** ACP session/cancel or the SDK's session.abort; the session stays. */
+  async cancel(root: string, log: Logger): Promise<boolean> {
+    return cancelOpencodeSdk(root, log);
   }
 }

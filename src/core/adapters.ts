@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { spawn } from 'child_process';
+import { spawn, ChildProcess } from 'child_process';
+import { killProcessTreeAndWait } from './killProcessTree';
 
 // ---------------------------------------------------------------------------
 // Shared abstractions — injected into TaskLoopRunner and sendPromptToAi so that
@@ -27,6 +28,17 @@ export interface IFileWatcher {
  */
 export interface IProcessLauncher {
   launch(cmd: string, name: string, cwd: string): void;
+  /**
+   * Kill every process this launcher started that is still running — the whole
+   * process TREE of each (killProcessTree), not just the shell — and resolve once
+   * they have exited. Resolves true when nothing launched is left running (also
+   * when nothing was running), false when something survived the wait. Never
+   * throws. This is the per-turn-CLI fallback of the harness cancel: the loop
+   * calls `provider.cancel?.(root, log)` first and, if that is absent or resolves
+   * false, `launcher.killActive?.()` (docs/HARNESS-API-PLAN.md §5.1).
+   * Optional: a launcher that cannot track its children (a VS Code terminal) omits it.
+   */
+  killActive?(): Promise<boolean>;
 }
 
 // ---------------------------------------------------------------------------
@@ -59,11 +71,49 @@ export class NodeFileWatcher implements IFileWatcher {
  * On Windows uses `powershell -Command`; on Unix uses `/bin/sh -c`.
  */
 export class NodeProcessLauncher implements IProcessLauncher {
+  /** Live children by pid. An entry is removed on `exit`/`error`, so the map only
+   *  ever holds processes that are still running (bounded by concurrent launches). */
+  private readonly _active = new Map<number, ChildProcess>();
+
   launch(cmd: string, name: string, cwd: string): void {
     const [shell, flag] = process.platform === 'win32'
       ? ['powershell', '-Command']
       : ['/bin/sh', '-c'];
     const proc = spawn(shell, [flag, cmd], { cwd, stdio: 'inherit', detached: false });
-    proc.on('error', (err) => console.error(`[${name}] spawn error:`, err.message));
+    const pid = proc.pid;
+    if (typeof pid === 'number') {
+      this._active.set(pid, proc);
+      proc.once('exit', () => { this._active.delete(pid); });
+    }
+    proc.on('error', (err) => {
+      if (typeof pid === 'number') { this._active.delete(pid); }
+      console.error(`[${name}] spawn error:`, err.message);
+    });
+  }
+
+  /** Pids of launched processes that are still running (test/diagnostic seam). */
+  get activePids(): number[] { return [...this._active.keys()]; }
+
+  async killActive(timeoutMs = 10_000): Promise<boolean> {
+    try {
+      const procs = [...this._active.values()];
+      if (procs.length === 0) { return true; }
+      const results = await Promise.all(procs.map(async (proc) => {
+        const exited = (proc.exitCode !== null || proc.signalCode !== null)
+          ? Promise.resolve(true)
+          : new Promise<boolean>((resolve) => {
+            const t = setTimeout(() => resolve(false), timeoutMs);
+            proc.once('exit', () => { clearTimeout(t); resolve(true); });
+          });
+        const treeGone = typeof proc.pid === 'number'
+          ? killProcessTreeAndWait(proc.pid, { timeoutMs })
+          : Promise.resolve(true);
+        const [a, b] = await Promise.all([exited, treeGone]);
+        return a && b;
+      }));
+      return results.every(Boolean);
+    } catch {
+      return false;
+    }
   }
 }

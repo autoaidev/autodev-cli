@@ -20,6 +20,7 @@ import { LiveNarrationStreamer, appendHookEventLine } from '../../core/liveNarra
 import { extractCopilotUsage } from './ProviderUsage';
 import { setLatestUsage } from '../base/usageRegistry';
 import type { CopilotLaunchOptions } from './cli';
+import { CANCELLED_EXIT_CODE, cancelGraceMs, waitUntil, withTimeout } from '../base/cancel';
 
 // ---------------------------------------------------------------------------
 // Minimal runtime types mirroring @github/copilot sdk/index.d.ts
@@ -36,6 +37,8 @@ interface SdkLocalSession {
   respondToUserInput(requestId: string, response: { kind: string; text?: string }): void;
   /** Switch model on a live session (queued if mid-turn). Optional: older SDKs lack it. */
   setSelectedModel?(model: string): Promise<void>;
+  /** Abort the current turn (the SDK's own cancel; the session stays usable). */
+  abort?(reason?: string): Promise<void>;
 }
 interface SdkCoreServices {
   featureFlagService?: unknown;
@@ -239,6 +242,11 @@ interface CopilotSdkState {
 
 const _sessions  = new Map<string, CopilotSdkState>();
 const _busyRoots = new Set<string>();
+/** Roots whose in-flight turn has a pending CANCEL (cancelCopilotSdk). */
+const _cancelRequested = new Set<string>();
+/** The active turn's completion helper per root (set while a turn runs), so a
+ *  cancel whose abort never yields session.idle can still end the turn. */
+const _completers = new Map<string, (reason: string, exitCode?: number) => void>();
 
 // ---------------------------------------------------------------------------
 // Public interface (same shape as the old PTY-based provider)
@@ -358,6 +366,7 @@ export function sendCopilotSdkPrompt(
   try { fs.writeFileSync(stdoutFile, '', 'utf8'); } catch { /* ignore */ }
   try { fs.writeFileSync(exitFile,   '', 'utf8'); } catch { /* ignore */ }
 
+  _cancelRequested.delete(root); // a new turn starts: any stale cancel is spent
   _busyRoots.add(root);
 
   _sendAsync(root, promptFilePath, stdoutFile, exitFile, log, launch).catch(e => {
@@ -510,6 +519,8 @@ async function _sendAsync(
   const _complete = (reason: string, exitCode = 0) => {
     if (completionFired) { return; }
     completionFired = true;
+    if (_completers.get(root) === _complete) { _completers.delete(root); }
+    if (_cancelRequested.has(root)) { exitCode = CANCELLED_EXIT_CODE; reason = `cancelled (${reason})`; }
     offIdleHandle?.();   offIdleHandle = null;
     offTaskComplete?.(); offTaskComplete = null;
     if (timeoutHandle !== null) { clearTimeout(timeoutHandle); timeoutHandle = null; }
@@ -568,6 +579,8 @@ async function _sendAsync(
   });
   state.offIdle = () => { completionFired = true; offIdleHandle?.(); offIdleHandle = null; offTaskComplete?.(); offTaskComplete = null; };
 
+  _completers.set(root, _complete);
+  if (_cancelRequested.has(root)) { _complete('before the prompt was sent'); return; }
   log('Copilot SDK: sending prompt (' + promptText.length + ' chars)');
   await state.session.send({ prompt: promptText });
   // send() resolves when the prompt is submitted, not when the agent finishes.
@@ -575,6 +588,35 @@ async function _sendAsync(
   // session.idle (or the 3-minute timeout) so the loop doesn't proceed while
   // the agent is still making tool calls and editing TODO.md.
   log('Copilot SDK: send() resolved — waiting for session.idle');
+}
+
+/**
+ * IProvider.cancel for copilot-sdk (and persistent copilot-cli): the SDK's own
+ * `LocalSession.abort()` for the current turn, then wait for session.idle to end
+ * it. If the turn has not ended within the grace, end it here (the session is
+ * kept — the next prompt goes to the same session). Resolves true once the turn
+ * has ended (or none was in flight). Never throws.
+ */
+export async function cancelCopilotSdk(root: string, log: (msg: string) => void, opts: { graceMs?: number } = {}): Promise<boolean> {
+  try {
+    if (!_busyRoots.has(root)) { return true; }
+    const graceMs = opts.graceMs ?? cancelGraceMs();
+    _cancelRequested.add(root);
+    const st = _sessions.get(root);
+    if (st && typeof st.session.abort === 'function') {
+      log('Copilot SDK: aborting the in-flight turn');
+      await withTimeout(st.session.abort('cancelled').then(() => true), 5000, false);
+    }
+    if (await waitUntil(() => !_busyRoots.has(root), graceMs)) { return true; }
+    log(`Copilot SDK: no session.idle ${Math.round(graceMs / 1000)}s after abort — ending the turn`);
+    _completers.get(root)?.('abort-timeout');
+    return await waitUntil(() => !_busyRoots.has(root), 1000);
+  } catch (err) {
+    try { log(`Copilot SDK: cancel failed: ${(err as Error)?.message ?? err}`); } catch { /* ignore */ }
+    return false;
+  } finally {
+    if (!_busyRoots.has(root)) { _cancelRequested.delete(root); }
+  }
 }
 
 // ---------------------------------------------------------------------------

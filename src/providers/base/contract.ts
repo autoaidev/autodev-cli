@@ -83,6 +83,17 @@ export interface IProvider {
    * provider could not confirm it. Never throws. Implementations own their own
    * escalation (e.g. ACP: session/cancel, then SIGKILL + session restart after 30 s).
    * Optional: providers without it fall back to the launcher's process-tree kill.
+   *
+   * Caller protocol: `await provider.cancel?.(root, log)`; when the method is
+   * absent or resolves false, `await ctx.launcher.killActive?.()` (kills the tree
+   * of every process the launcher started for per-turn CLI providers).
+   * A turn ended by a cancel writes CANCELLED_EXIT_CODE (130, providers/base/cancel)
+   * to its exit file and emits `Stop {stop_reason:'cancelled'}` (not StopFailure).
+   * Per provider: ACP (grok-*, opencode acp) session/cancel → SIGKILL + restart;
+   * grok-tui (tmux) Escape; claude-tui / persistent claude-cli stream-json
+   * `interrupt`; copilot-sdk LocalSession.abort(); opencode-sdk session.abort;
+   * headless grok-cli process-tree kill; per-turn claude/copilot/opencode-cli
+   * resolve false (→ launcher.killActive); dummy honours it (test-observable).
    */
   cancel?(root: string, log: Logger): Promise<boolean>;
 }

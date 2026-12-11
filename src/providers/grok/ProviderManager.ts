@@ -9,7 +9,7 @@ import { GrokProviderSessions } from './ProviderSessions';
 import { GrokProviderState } from './ProviderState';
 import { GrokProviderNormalizer } from './ProviderNormalizer';
 import { GrokProviderUsage } from './ProviderUsage';
-import { sendGrokCliPrompt, sendGrokTuiPrompt, sendGrokAcpPrompt } from './tui';
+import { sendGrokCliPrompt, sendGrokTuiPrompt, sendGrokAcpPrompt, cancelGrokTurn } from './tui';
 import { applyMcpStartupEnv } from '../../core/mcpStartupTimeout';
 
 export class GrokCliProvider extends ProviderManager {
@@ -40,6 +40,12 @@ export class GrokCliProvider extends ProviderManager {
       ctx.log, req.settings.grokModel || undefined, ctx.showOutput);
     return {};
   }
+
+  /** ACP session/cancel (SIGKILL + restart after 30 s), tmux Escape, or a
+   *  process-tree kill for a headless turn — see cancelGrokTurn. */
+  async cancel(root: string, log: Logger): Promise<boolean> {
+    return cancelGrokTurn(root, log);
+  }
 }
 
 export class GrokTuiProvider extends ProviderManager {
@@ -66,6 +72,12 @@ export class GrokTuiProvider extends ProviderManager {
     sendGrokTuiPrompt(req.root, req.combinedFile, req.resolvedSessionId, req.stdoutFile, req.exitFile,
       ctx.log, req.settings.grokModel || undefined, ctx.showOutput);
     return {};
+  }
+
+  /** ACP session/cancel (SIGKILL + restart after 30 s), tmux Escape, or a
+   *  process-tree kill for a headless turn — see cancelGrokTurn. */
+  async cancel(root: string, log: Logger): Promise<boolean> {
+    return cancelGrokTurn(root, log);
   }
 }
 
@@ -113,5 +125,11 @@ export class GrokAcpProvider extends ProviderManager {
     sendGrokAcpPrompt(req.root, req.combinedFile, req.resolvedSessionId, req.stdoutFile, req.exitFile,
       ctx.log, 'grok-acp', req.settings.grokModel || undefined, ctx.showOutput);
     return {};
+  }
+
+  /** ACP session/cancel (SIGKILL + restart after 30 s), tmux Escape, or a
+   *  process-tree kill for a headless turn — see cancelGrokTurn. */
+  async cancel(root: string, log: Logger): Promise<boolean> {
+    return cancelGrokTurn(root, log);
   }
 }

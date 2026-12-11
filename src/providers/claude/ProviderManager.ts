@@ -10,7 +10,7 @@ import { ClaudeCliProviderState, ClaudeTuiProviderState } from './ProviderState'
 import { ClaudeProviderNormalizer } from './ProviderNormalizer';
 import { ClaudeProviderUsage } from './ProviderUsage';
 import { buildClaudeCliCommand, probeClaudeSession } from './cli';
-import { sendClaudeTuiPrompt, claudeCliPersistentEnabled } from './tui';
+import { sendClaudeTuiPrompt, claudeCliPersistentEnabled, cancelClaudeTui } from './tui';
 
 // Test seam: the persistent-sibling sender claude-cli routes to when persistent.
 // Swappable so a unit test can assert the routing (args + `{}` outcome) without
@@ -61,6 +61,12 @@ export class ClaudeCliProvider extends ProviderManager {
     cmd = teeCommand(cmd, req.stdoutFile);
     return { command: withExitFile(cmd, req.exitFile) };
   }
+
+  /** Persistent path: interrupt the shared claude-tui client. Per-turn path:
+   *  false → the loop kills the launched process tree (launcher.killActive). */
+  async cancel(root: string, log: Logger): Promise<boolean> {
+    return claudeCliPersistentEnabled() ? cancelClaudeTui(root, log) : false;
+  }
 }
 
 export class ClaudeTuiProvider extends ProviderManager {
@@ -83,5 +89,10 @@ export class ClaudeTuiProvider extends ProviderManager {
     sendClaudeTuiPrompt(req.root, req.combinedFile, req.resolvedSessionId,
       req.stdoutFile, req.exitFile, ctx.log, req.settings.claudeModel || undefined, ctx.showOutput);
     return {};
+  }
+
+  /** stream-json `interrupt` (the Esc of the Claude TUI); the session stays. */
+  async cancel(root: string, log: Logger): Promise<boolean> {
+    return cancelClaudeTui(root, log);
   }
 }

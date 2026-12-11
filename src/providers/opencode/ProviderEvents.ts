@@ -8,7 +8,7 @@ export class OpencodeProviderEvents extends ProviderEvents {
     return [
       'SessionStart', 'SessionEnd', 'UserPromptSubmit',
       'PreToolUse', 'PostToolUse', 'PostToolUseFailure',
-      'AgentMessage', 'Notification', 'Stop', 'StopFailure',
+      'AgentMessage', 'Notification', 'AgentThought', 'ProviderError', 'Stop', 'StopFailure',
       'PermissionReplied', 'PostCompact', 'TaskCreated',
     ];
   }

@@ -8,7 +8,7 @@ export class GrokProviderEvents extends ProviderEvents {
     return [
       'SessionStart', 'SessionEnd', 'UserPromptSubmit',
       'PreToolUse', 'PostToolUse', 'PostToolUseFailure',
-      'Notification', 'Stop', 'StopFailure',
+      'Notification', 'AgentThought', 'ProviderError', 'Stop', 'StopFailure',
     ];
   }
 }

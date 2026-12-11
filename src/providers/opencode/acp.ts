@@ -30,6 +30,7 @@ import type { AcpHostHooks, AcpLaunchSpec, AcpTurnResult } from '../acp/AcpSessi
 import { eventTypeFor } from '../base/ProviderNormalizer';
 import { OpencodeProviderUsage } from './ProviderUsage';
 import { redactSecrets, redactDeep } from '../../core/redactSecrets';
+import { CANCELLED_EXIT_CODE, cancelGraceMs, waitUntil } from '../base/cancel';
 
 const OPENCODE_BIN = 'opencode';
 
@@ -78,6 +79,10 @@ const _acpSessions = new Map<string, AcpSession>();
  *  through full drain — covers the window before AcpSession.runTurn sets busy). */
 const _acpBusyRoots = new Set<string>();
 const _latestSessionIds = new Map<string, string>();
+/** Roots whose dispatched ACP turn has a pending CANCEL (cancelOpencodeAcp). The
+ *  dispatch skips its prompt / reports CANCELLED_EXIT_CODE. Cleared by the next
+ *  turn or once the cancelled turn has ended. */
+const _cancelRequested = new Set<string>();
 
 // --- availability gate ----------------------------------------------------
 let _opencodeAcpSupported: boolean | null = null;
@@ -125,10 +130,12 @@ function _getOrCreate(root: string, model: string | undefined, log: (msg: string
   const seedId = resumeSessionId || _latestSessionIds.get(root) || undefined;
   const hooks: AcpHostHooks = {
     emitHook: (name, e) => {
-      if (name === 'Notification' && typeof e['message'] === 'string') {
-        const msg = redactSecrets(String(e['message'])).slice(0, 1200);
+      if ((name === 'Notification' || name === 'AgentThought') && typeof e['message'] === 'string') {
+        // AgentThought (opt-in reasoning) gets the same redaction; its cap is the
+        // AcpSession force-flush size rather than the narration line cap.
+        const msg = redactSecrets(String(e['message'])).slice(0, name === 'Notification' ? 1200 : 4096);
         if (!msg.trim()) { return; }
-        _emitOpencodeHook(root, 'Notification', { ...e, message: msg });
+        _emitOpencodeHook(root, name, { ...e, message: msg });
       } else {
         _emitOpencodeHook(root, name, redactDeep(e));
       }
@@ -190,6 +197,7 @@ export function sendOpencodeAcpPrompt(
     return;
   }
   const sess = _getOrCreate(root, model, log, resumeSessionId);
+  _cancelRequested.delete(root); // a new turn starts: any stale cancel is spent
   _acpBusyRoots.add(root); // synchronous busy (before runTurn flips its own flag)
   if (showOutput) { try { showOutput(); } catch { /* ignore */ } }
   const sink = (text: string): void => { try { fs.appendFileSync(stdoutFile, text, 'utf8'); } catch { /* ignore */ } };
@@ -200,11 +208,25 @@ export function sendOpencodeAcpPrompt(
       log(`OpenCode ACP: startup failed (${(err as Error)?.message ?? err}); stderr="${sess.stderrSnapshot.slice(0, 200)}" — falling back to createOpencode server`);
       try { sess.close(); } catch { /* ignore */ }
       _acpSessions.delete(root);
+      if (_cancelRequested.has(root)) {
+        // Cancelled while starting: no server fallback, the turn just ends.
+        try { fs.writeFileSync(exitFile, `${CANCELLED_EXIT_CODE}\n`, 'utf8'); } catch { /* ignore */ }
+        _acpBusyRoots.delete(root);
+        return;
+      }
       _acpBusyRoots.delete(root); // hand the busy flag over to the server path
       onAcpUnavailable();
       return;
     }
     if (sess.sessionId) { _latestSessionIds.set(root, sess.sessionId); }
+    if (_cancelRequested.has(root)) {
+      log('OpenCode ACP: turn cancelled before the prompt was sent');
+      _emitOpencodeHook(root, 'Stop', { stop_reason: 'cancelled' });
+      _emitOpencodeHook(root, 'SessionEnd', { reason: 'cancelled' });
+      try { fs.writeFileSync(exitFile, `${CANCELLED_EXIT_CODE}\n`, 'utf8'); } catch { /* ignore */ }
+      _acpBusyRoots.delete(root);
+      return;
+    }
     let res: { clean: boolean; stopReason: string; error?: string; emptyOutput?: boolean };
     try { res = await sess.runTurn(promptText, sink); }
     catch (err) { res = { clean: false, stopReason: 'exception', error: (err as Error)?.message ?? String(err) }; }
@@ -215,9 +237,36 @@ export function sendOpencodeAcpPrompt(
     if (!res.clean && res.error) {
       try { fs.appendFileSync(stdoutFile, `\n[OpenCode ACP: turn ended ${res.stopReason} — ${res.error}]\n`, 'utf8'); } catch { /* ignore */ }
     }
-    try { fs.writeFileSync(exitFile, `${res.clean ? 0 : 1}\n`, 'utf8'); } catch { /* ignore */ }
+    const code = (res.stopReason === 'cancelled' && _cancelRequested.has(root)) ? CANCELLED_EXIT_CODE : (res.clean ? 0 : 1);
+    try { fs.writeFileSync(exitFile, `${code}\n`, 'utf8'); } catch { /* ignore */ }
     _acpBusyRoots.delete(root);
   })();
+}
+
+/**
+ * Cancel the in-flight opencode ACP turn for `root` (IProvider.cancel): sets the
+ * cancel flag (covers a turn still starting), then AcpSession.cancelTurn
+ * (session/cancel; SIGKILL + session restart after the grace). Resolves true once
+ * the dispatched turn has ended (exit file written) or none was in flight.
+ * Never throws.
+ */
+export async function cancelOpencodeAcp(root: string, log: (msg: string) => void, opts: { graceMs?: number } = {}): Promise<boolean> {
+  try {
+    const sess = _acpSessions.get(root);
+    const busy = _acpBusyRoots.has(root) || (!!sess && sess.isBusy());
+    if (!busy) { return true; }
+    const graceMs = opts.graceMs ?? cancelGraceMs();
+    _cancelRequested.add(root);
+    log('OpenCode ACP: cancel requested for the in-flight turn');
+    const ok = sess ? await sess.cancelTurn({ graceMs }) : true;
+    const ended = await waitUntil(() => !_acpBusyRoots.has(root), graceMs + 10_000);
+    return ok && ended;
+  } catch (err) {
+    try { log(`OpenCode ACP: cancel failed: ${(err as Error)?.message ?? err}`); } catch { /* ignore */ }
+    return false;
+  } finally {
+    if (!_acpBusyRoots.has(root)) { _cancelRequested.delete(root); }
+  }
 }
 
 /** Steer the live opencode ACP process mid-turn (a queued session/prompt). */

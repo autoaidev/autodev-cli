@@ -55,3 +55,33 @@ export function parseDummyCommand(text: string): DummyCommand {
   }
   return { kind: 'lifecycle', raw };
 }
+
+// ---------------------------------------------------------------------------
+// Long-running test turns (harness cancel e2e). Markers may appear ANYWHERE in
+// the dispatched prompt (the loop wraps the task text in a long preamble):
+//   [dummy:hang]          — runs until cancelled (safety cap 10 min)
+//   [dummy:hang 5000]     — runs until cancelled, cap 5000 ms
+//   [dummy:sleep 1500]    — completes normally after 1500 ms unless cancelled
+//   [dummy:stubborn 3000] — IGNORES cancel (cancel resolves false), ends after 3000 ms
+// While such a turn runs it appends `tick N` to the stdout file every 50 ms, so a
+// test can assert the turn REALLY stopped (stdout stops growing after cancel).
+// ---------------------------------------------------------------------------
+
+export type DummyLongMode = 'hang' | 'sleep' | 'stubborn';
+
+export interface DummyLongCommand {
+  mode: DummyLongMode;
+  /** Run length (sleep/stubborn) or safety cap (hang), in ms. */
+  ms: number;
+}
+
+const HANG_CAP_MS = 10 * 60 * 1000;
+
+export function parseDummyLongMarker(text: string): DummyLongCommand | null {
+  const m = /\[dummy:(hang|sleep|stubborn)(?:\s+(\d{1,9}))?\]/i.exec(text);
+  if (!m) { return null; }
+  const mode = m[1].toLowerCase() as DummyLongMode;
+  const n = m[2] !== undefined ? Number(m[2]) : NaN;
+  const ms = Number.isFinite(n) ? n : (mode === 'hang' ? HANG_CAP_MS : 1000);
+  return { mode, ms: Math.min(ms, HANG_CAP_MS) };
+}

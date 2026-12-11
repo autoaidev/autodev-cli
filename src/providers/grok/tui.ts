@@ -48,7 +48,8 @@ import { eventTypeFor } from '../../hookEventNormalizer';
 import { RateLimitDetector } from '../../rateLimit';
 import { saveSessionId, getSessionId, clearSessionId } from '../../sessionState';
 import { MCP_STARTUP_TIMEOUT_DEFAULT_SEC } from '../../core/mcpStartupTimeout';
-import { killProcessTree } from '../../core/killProcessTree';
+import { killProcessTree, killProcessTreeAndWait } from '../../core/killProcessTree';
+import { CANCELLED_EXIT_CODE, cancelGraceMs, waitUntil } from '../base/cancel';
 import { classifyGrokTurn, GROK_AUTH_MARKERS, GROK_REAUTH_MESSAGE, isGrokAuthFailure } from './authClassify';
 import { scanGrokTurnEnd, scanGrokFirstToken, scanGrokTurnStart, grokLoopForwardHooks } from '../../core/grokEvents';
 import { newestGrokSessionDir, grokSessionDirFor, getGrokLatestSessionId } from './sessions';
@@ -89,6 +90,15 @@ const _busyRoots = new Set<string>();
 
 /** Active HEADLESS child processes by root — grok-cli + tmux-unavailable fallback. */
 const _activeChildren = new Map<string, child_process.ChildProcess>();
+
+/**
+ * Roots whose in-flight turn has a pending CANCEL (IProvider.cancel → cancelGrokTurn).
+ * Every grok turn path checks it: the ACP host skips its startup/poison/resume
+ * retries, the tmux poll loop sends Escape, the headless close handler reports a
+ * cancelled turn and the resume-hang fallback does NOT relaunch. Cleared when the
+ * next turn starts or once the cancelled turn has ended (bounded by #roots).
+ */
+const _cancelRequested = new Set<string>();
 
 /**
  * CONSECUTIVE headless-`grok --resume` failures per root (probe hang OR an
@@ -888,6 +898,7 @@ function runGrokTmuxTurn(
   try { fs.writeFileSync(stdoutFile, '', 'utf8'); } catch { /* ignore */ }
   try { fs.writeFileSync(exitFile, '', 'utf8'); } catch { /* ignore */ }
 
+  _cancelRequested.delete(root); // a new turn starts: any stale cancel is spent
   _busyRoots.add(root);
 
   const POLL_MS       = envNum('AUTODEV_GROK_TUI_POLL_MS', 700);
@@ -953,6 +964,18 @@ function runGrokTmuxTurn(
     _emitGrokHook(root, code === 0 ? 'Stop' : 'StopFailure', { exit_code: code });
     _emitGrokHook(root, 'SessionEnd', { reason: code === 0 ? 'completed' : reason });
     try { fs.writeFileSync(exitFile, `${code}\n`, 'utf8'); } catch { /* ignore */ }
+  };
+
+  // A turn WE cancelled: not a failure — Stop{stop_reason:'cancelled'} + the
+  // CANCELLED_EXIT_CODE, the tmux session stays alive for the next task.
+  const finishCancelled = (how: string): void => {
+    flushLine();
+    flushActivity();
+    _busyRoots.delete(root);
+    log(`Grok TUI: turn cancelled (${how})`);
+    _emitGrokHook(root, 'Stop', { exit_code: CANCELLED_EXIT_CODE, stop_reason: 'cancelled' });
+    _emitGrokHook(root, 'SessionEnd', { reason: 'cancelled' });
+    try { fs.writeFileSync(exitFile, `${CANCELLED_EXIT_CODE}\n`, 'utf8'); } catch { /* ignore */ }
   };
 
   // Surface a grok AUTH failure (needs re-login) LOUDLY and consistently on both
@@ -1128,6 +1151,9 @@ function runGrokTmuxTurn(
       if (scanGrokTurnEnd(complete.split('\n')) === 'clean') { sawCleanTurnEnd = true; }
     };
 
+    // Cancelled while grok was starting: never submit the prompt.
+    if (_cancelRequested.has(root)) { finishCancelled('before the prompt was sent'); return; }
+
     // Submit the prompt.
     log(`Grok TUI: sending turn (${(() => { try { return fs.statSync(promptFilePath).size; } catch { return 0; } })()} bytes)`);
     pastePrompt(sess, promptFilePath);
@@ -1145,6 +1171,26 @@ function runGrokTmuxTurn(
 
     for (;;) {
       await sleep(POLL_MS);
+
+      // 0) CANCEL (IProvider.cancel): interrupt the turn with Escape — grok's TUI
+      //    cancel key (its footer reads "esc to interrupt"; the watchdog below uses
+      //    the same key). The session is KEPT (context intact) — unlike the watchdog
+      //    we never kill it; a second Escape is sent if the first did not settle.
+      if (_cancelRequested.has(root) && hasSession(sess.name)) {
+        log('Grok TUI: cancel requested — interrupting the turn (Escape)');
+        let settled = false;
+        for (let attempt = 0; attempt < 2 && !settled; attempt++) {
+          tmux(['send-keys', '-t', sess.name, 'Escape']);
+          for (let i = 0; i < 8; i++) {
+            await sleep(500);
+            if (!hasSession(sess.name)) { break; }
+            if (!RUNNING_INDICATOR.test(capturePane(sess.name))) { settled = true; break; }
+          }
+        }
+        toolOffset = scanGrokToolEvents(root, chatPath, toolOffset, pendingTools);
+        finishCancelled(settled ? 'interrupted (Escape)' : 'Escape sent, grok still shows a running indicator');
+        return;
+      }
 
       // Session died mid-turn (grok crashed / was killed).
       if (!hasSession(sess.name)) {
@@ -1911,6 +1957,17 @@ export function sendGrokPrompt(
     rl.close();
     _activeChildren.delete(root);
     _busyRoots.delete(root);
+    // Killed by cancelGrokTurn (IProvider.cancel): a cancelled turn, not a crash —
+    // no reauth / resume diagnostics, Stop{stop_reason:'cancelled'}.
+    if (_cancelRequested.has(root) && _forcedExit === null) {
+      log('Grok: turn cancelled (headless process tree killed)');
+      if (!_endSeen) {
+        _emitGrokHook(root, 'Stop', { exit_code: CANCELLED_EXIT_CODE, stop_reason: 'cancelled' });
+        _emitGrokHook(root, 'SessionEnd', { reason: 'cancelled' });
+      }
+      try { fs.writeFileSync(exitFile, `${CANCELLED_EXIT_CODE}\n`, 'utf8'); } catch { /* ignore */ }
+      return;
+    }
     // A session-log turn_ended already reported the true outcome via _forcedExit;
     // don't let the SIGKILL exit code (1) override a clean finish.
     const exitCode = _forcedExit ?? code ?? 1;
@@ -1977,10 +2034,12 @@ export function sendGrokCliPrompt(
 function makeAcpHooks(root: string, log: (msg: string) => void): AcpHostHooks {
   return {
     emitHook: (name, extra) => {
-      if (name === 'Notification' && typeof extra['message'] === 'string') {
-        const msg = redactSecrets(String(extra['message'])).slice(0, 1200);
+      if ((name === 'Notification' || name === 'AgentThought') && typeof extra['message'] === 'string') {
+        // AgentThought (opt-in reasoning) gets the same redaction; its cap is the
+        // AcpSession force-flush size rather than the narration line cap.
+        const msg = redactSecrets(String(extra['message'])).slice(0, name === 'Notification' ? 1200 : 4096);
         if (!msg.trim()) { return; }
-        _emitGrokHook(root, 'Notification', { ...extra, message: msg });
+        _emitGrokHook(root, name, { ...extra, message: msg });
       } else {
         _emitGrokHook(root, name, redactDeep(extra));
       }
@@ -2091,8 +2150,17 @@ export function sendGrokAcpPrompt(
     try { fs.writeFileSync(exitFile, '1\n', 'utf8'); } catch { /* ignore */ }
     return;
   }
+  _cancelRequested.delete(root); // a new turn starts: any stale cancel is spent
   _busyRoots.add(root);
   if (showOutput) { try { showOutput(); } catch { /* ignore */ } }
+  // A turn WE cancelled (cancelGrokTurn) before it reached the agent.
+  const endCancelled = (why: string): void => {
+    log(`Grok ACP: turn cancelled ${why}`);
+    _emitGrokHook(root, 'Stop', { exit_code: CANCELLED_EXIT_CODE, stop_reason: 'cancelled' });
+    _emitGrokHook(root, 'SessionEnd', { reason: 'cancelled' });
+    try { fs.writeFileSync(exitFile, `${CANCELLED_EXIT_CODE}\n`, 'utf8'); } catch { /* ignore */ }
+    _busyRoots.delete(root);
+  };
   // Bump the per-root activity heartbeat on every streamed chunk so
   // getGrokTuiLastActivity() reflects the ACP turn too. The taskLoop's grok-acp
   // completion wait uses it to reset its inactivity deadline, so a long-but-active
@@ -2114,6 +2182,7 @@ export function sendGrokAcpPrompt(
       log(`Grok ACP: startup failed (${(err as Error)?.message ?? err}); stderr="${stderr.slice(0, 200)}" — falling back to headless one-shot`);
       if (cur) { try { cur.close(); } catch { /* ignore */ } }
       _acpSessions.delete(root);
+      if (_cancelRequested.has(root)) { endCancelled('during ACP startup (no headless fallback)'); return; }
       _busyRoots.delete(root);
       // AUTH failure at ACP startup (grok not signed in): the headless fallback
       // would just re-hit the same logged-out gate, so short-circuit to
@@ -2130,6 +2199,7 @@ export function sendGrokAcpPrompt(
     }
     // Persist the session id so a restart can session/load it (resume-on-restart).
     if (sess.sessionId) { try { saveSessionId(root, providerId, sess.sessionId); } catch { /* ignore */ } }
+    if (_cancelRequested.has(root)) { endCancelled('before the prompt was sent'); return; }
     const runTurnSafe = async (s: GrokAcpSession): Promise<{ clean: boolean; stopReason: string; error?: string }> => {
       try { return await s.runTurn(promptText, sink); }
       catch (err) { return { clean: false, stopReason: 'exception', error: (err as Error)?.message ?? String(err) }; }
@@ -2137,7 +2207,7 @@ export function sendGrokAcpPrompt(
     let res = await runTurnSafe(sess);
     // Leader POISON-ESCAPE: the warm session was rejected (keepalive died / stale
     // id). Reap the leader + session/new on a FRESH leader, then retry ONCE.
-    if (leaderModeEnabled() && sess.attachMode && !res.clean && AcpSession.isUnknownSessionError(res.error)) {
+    if (!_cancelRequested.has(root) && leaderModeEnabled() && sess.attachMode && !res.clean && AcpSession.isUnknownSessionError(res.error)) {
       log('Grok leader: attach rejected (poison) — reaping leader, starting a fresh session, retrying once');
       recoverLeaderPoison(root, providerId, log);
       try {
@@ -2152,7 +2222,7 @@ export function sendGrokAcpPrompt(
     // resume). runTurn already cancelled+closed it. Drop the poisoned session id so
     // we don't resume it again, start a FRESH session/new, and retry the prompt ONCE
     // — recovering in ~90s instead of waiting out the 15-min idle watchdog.
-    if (res.stopReason === 'resume-stall') {
+    if (!_cancelRequested.has(root) && res.stopReason === 'resume-stall') {
       log('Grok ACP: resume stalled (no activity after session/load) — dropping the session id and retrying on a fresh session');
       try { clearSessionId(root, providerId); } catch { /* ignore */ }
       try { _acpSessions.get(root)?.close(); } catch { /* ignore */ }
@@ -2173,9 +2243,49 @@ export function sendGrokAcpPrompt(
         _emitGrokReauthHook(root, stdoutFile, log, `ACP turn ${res.stopReason} (not signed in)`, providerId, res.error);
       }
     }
-    try { fs.writeFileSync(exitFile, `${res.clean ? 0 : 1}\n`, 'utf8'); } catch { /* ignore */ }
+    // A turn WE cancelled (cancelGrokTurn → AcpSession.cancelTurn) reports the
+    // CANCELLED_EXIT_CODE; AcpSession already emitted Stop{stop_reason:'cancelled'}.
+    const code = (res.stopReason === 'cancelled' && _cancelRequested.has(root)) ? CANCELLED_EXIT_CODE : (res.clean ? 0 : 1);
+    try { fs.writeFileSync(exitFile, `${code}\n`, 'utf8'); } catch { /* ignore */ }
     _busyRoots.delete(root);
   })();
+}
+
+/**
+ * IProvider.cancel for the whole grok family (grok-cli / grok-tui / grok-acp):
+ * interrupt the in-flight turn for `root` WITHOUT tearing the session down, and
+ * resolve once it has ended.
+ *   - persistent ACP session → AcpSession.cancelTurn (session/cancel; after the
+ *     grace, SIGKILL + session restart),
+ *   - tmux grok-tui turn     → Escape via tmux (the poll loop handles it),
+ *   - headless per-turn grok → kill its process tree (no in-band cancel exists).
+ * Resolves true when the turn ended (or none was in flight), false otherwise.
+ * Never throws. `graceMs` overrides the 30 s ACP/TUI grace (tests).
+ */
+export async function cancelGrokTurn(root: string, log: (msg: string) => void, opts: { graceMs?: number } = {}): Promise<boolean> {
+  try {
+    const acp = _acpSessions.get(root);
+    const acpBusy = !!acp && acp.isBusy();
+    if (!_busyRoots.has(root) && !acpBusy) { return true; }
+    const graceMs = opts.graceMs ?? cancelGraceMs();
+    _cancelRequested.add(root);
+    log('Grok: cancel requested for the in-flight turn');
+    let ok = true;
+    if (acp && acpBusy) { ok = await acp.cancelTurn({ graceMs }); }
+    const child = _activeChildren.get(root);
+    if (child && typeof child.pid === 'number') {
+      ok = (await killProcessTreeAndWait(child.pid, { timeoutMs: 5000 })) && ok;
+    }
+    // Wait for the turn path to observe the cancel and finish (exit file written,
+    // busy cleared). tmux: up to ~9 s of Escape/settle polling after one poll tick.
+    const ended = await waitUntil(() => !_busyRoots.has(root), graceMs + 15_000);
+    return ok && ended;
+  } catch (err) {
+    try { log(`Grok: cancel failed: ${(err as Error)?.message ?? err}`); } catch { /* ignore */ }
+    return false;
+  } finally {
+    if (!_busyRoots.has(root)) { _cancelRequested.delete(root); }
+  }
 }
 
 /**
@@ -2401,6 +2511,7 @@ function sendGrokPersistentHeadless(
   showOutput?: () => void,
 ): void {
   const label = providerId === 'grok-cli' ? 'Grok CLI' : providerId === 'grok-acp' ? 'Grok ACP' : 'Grok TUI';
+  _cancelRequested.delete(root); // a new turn starts: any stale cancel is spent
   const PROBE_MS = envNum('AUTODEV_GROK_RESUME_PROBE_MS', 90_000);
   // Continuity is decided by whether grok has a session on disk for THIS cwd — the same
   // signal `grok --continue` itself uses — NOT a stored id (a stale/mismatched id was the
@@ -2422,6 +2533,17 @@ function sendGrokPersistentHeadless(
   // same turn stateless so the task completes. The stored id is untouched, so the
   // next turn re-attempts `--resume <storedId>`.
   const onResumeHang = (): void => {
+    if (_cancelRequested.has(root)) {
+      // The turn was CANCELLED: never relaunch it. The abandoned child's close
+      // skips the exit file / busy clear, so end the turn here.
+      log(`${label}: turn cancelled — not relaunching it stateless`);
+      _activeChildren.delete(root);
+      _busyRoots.delete(root);
+      _emitGrokHook(root, 'Stop', { exit_code: CANCELLED_EXIT_CODE, stop_reason: 'cancelled' });
+      _emitGrokHook(root, 'SessionEnd', { reason: 'cancelled' });
+      try { fs.writeFileSync(exitFile, `${CANCELLED_EXIT_CODE}\n`, 'utf8'); } catch { /* ignore */ }
+      return;
+    }
     _noteResumeFailure(root);
     runStateless();
   };

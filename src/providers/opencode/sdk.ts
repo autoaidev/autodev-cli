@@ -23,8 +23,9 @@ import {
   opencodeAcpEnabled, sendOpencodeAcpPrompt, steerOpencodeAcp, isOpencodeAcpBusy,
   getOpencodeAcpActivity, getOpencodeAcpLatestSessionId, hasOpencodeAcpSession,
   compactOpencodeAcp, forceIdleOpencodeAcp, closeOpencodeAcp, closeAllOpencodeAcp,
-  steerOpencodeAcpTracked, ensureOpencodeAcpSteer,
+  steerOpencodeAcpTracked, ensureOpencodeAcpSteer, cancelOpencodeAcp,
 } from './acp';
+import { CANCELLED_EXIT_CODE, cancelGraceMs, waitUntil, withTimeout } from '../base/cancel';
 // Re-export the durable-steer primitives so the task loop can reach them through
 // the same opencodeSdkProvider barrel it already uses.
 export { opencodeAcpEnabled, hasOpencodeAcpSession, steerOpencodeAcpTracked, ensureOpencodeAcpSteer } from './acp';
@@ -79,6 +80,8 @@ const _activity = new Map<string, string>();
 
 /** Roots that currently have an opencode-sdk turn actively running. */
 const _busyRoots = new Set<string>();
+/** Roots whose server-path turn has a pending CANCEL (cancelOpencodeSdk). */
+const _cancelRequested = new Set<string>();
 
 /** True while an opencode turn is running (ACP session OR createOpencode server). */
 export function isOpencodeSdkBusy(root: string): boolean {
@@ -555,11 +558,17 @@ function _sendOpencodeSdkServerPrompt(
   try { fs.writeFileSync(stdoutFile, '', 'utf8'); } catch { /* ignore */ }
   try { fs.writeFileSync(exitFile,   '', 'utf8'); } catch { /* ignore */ }
 
+  _cancelRequested.delete(root); // a new turn starts: any stale cancel is spent
   void (async () => {
     _busyRoots.add(root);
     try {
       const promptText = fs.readFileSync(promptFilePath, 'utf8');
       const { client, sessionId } = await getOrCreate(root, resumeSessionId, log);
+      if (_cancelRequested.has(root)) {
+        log('OpenCode SDK: turn cancelled before the prompt was sent');
+        try { fs.writeFileSync(exitFile, `${CANCELLED_EXIT_CODE}\n`, 'utf8'); } catch { /* ignore */ }
+        return;
+      }
 
       // Parse optional model "providerID/modelID"
       let modelSpec: ModelSpec | undefined;
@@ -652,14 +661,20 @@ function _sendOpencodeSdkServerPrompt(
       try { await promptPromise; } catch { /* errors surfaced via session.error event */ }
 
       _latestSessionIds.set(root, sessionId);
-      log('OpenCode SDK: prompt complete');
-      try { fs.writeFileSync(exitFile, '0\n', 'utf8'); } catch { /* ignore */ }
+      if (_cancelRequested.has(root)) {
+        log('OpenCode SDK: turn cancelled (session aborted)');
+        try { fs.writeFileSync(exitFile, `${CANCELLED_EXIT_CODE}\n`, 'utf8'); } catch { /* ignore */ }
+      } else {
+        log('OpenCode SDK: prompt complete');
+        try { fs.writeFileSync(exitFile, '0\n', 'utf8'); } catch { /* ignore */ }
+      }
 
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       log(`OpenCode SDK: error — ${msg}`);
       try { fs.appendFileSync(stdoutFile, `\n[ERROR] ${msg}\n`, 'utf8'); } catch { /* ignore */ }
-      try { fs.writeFileSync(exitFile, '1\n', 'utf8'); } catch { /* ignore */ }
+      const code = _cancelRequested.has(root) ? CANCELLED_EXIT_CODE : 1;
+      try { fs.writeFileSync(exitFile, `${code}\n`, 'utf8'); } catch { /* ignore */ }
       // Evict the stale state so the next call starts fresh.
       _evictClient(root);
     } finally {
@@ -667,6 +682,40 @@ function _sendOpencodeSdkServerPrompt(
       _activity.delete(root);
     }
   })();
+}
+
+/**
+ * IProvider.cancel for opencode-sdk (and persistent opencode-cli). The native ACP
+ * path delegates to cancelOpencodeAcp. The createOpencode server path uses the
+ * SDK's own abort (`client.session.abort`), then waits for session.idle to end
+ * the turn; if it has not ended within the grace, the server is evicted (its
+ * event stream closes, the turn unwinds) and the next turn starts a fresh server
+ * that resumes the same session id. Never throws.
+ */
+export async function cancelOpencodeSdk(root: string, log: (msg: string) => void, opts: { graceMs?: number } = {}): Promise<boolean> {
+  try {
+    if (hasOpencodeAcpSession(root) || isOpencodeAcpBusy(root)) {
+      const ok = await cancelOpencodeAcp(root, log, opts);
+      if (!_busyRoots.has(root)) { return ok; }
+    }
+    if (!_busyRoots.has(root)) { return true; }
+    const graceMs = opts.graceMs ?? cancelGraceMs();
+    _cancelRequested.add(root);
+    const st = _state.get(root);
+    if (st) {
+      log(`OpenCode SDK: aborting the in-flight turn (session ${st.sessionId})`);
+      await withTimeout(st.client.session.abort({ path: { id: st.sessionId } }).then(() => true), 5000, false);
+    }
+    if (await waitUntil(() => !_busyRoots.has(root), graceMs)) { return true; }
+    log(`OpenCode SDK: turn still running ${Math.round(graceMs / 1000)}s after abort — evicting the server`);
+    _evictClient(root);
+    return await waitUntil(() => !_busyRoots.has(root), 5000);
+  } catch (err) {
+    try { log(`OpenCode SDK: cancel failed: ${(err as Error)?.message ?? err}`); } catch { /* ignore */ }
+    return false;
+  } finally {
+    if (!_busyRoots.has(root)) { _cancelRequested.delete(root); }
+  }
 }
 
 // ---------------------------------------------------------------------------

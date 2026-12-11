@@ -42,11 +42,23 @@
 //     (grok reads the real tool name from `_meta['x.ai/tool']`; opencode uses the
 //      standard ACP `title`) — defaults to the standard-ACP decoder below.
 //   - narrationTitle: the label attached to narration hooks ('grok' / 'opencode').
-//   - narrateReasoning: whether agent_thought_chunk is forwarded as narration
-//     (default false — keeps reasoning out of the office chat).
+//   - narrateReasoning: whether agent_thought_chunk is forwarded (default false —
+//     keeps reasoning out of the office chat). When on, reasoning is emitted as its
+//     OWN hook kind, `AgentThought` (event_type `thinking`), never mixed into the
+//     assistant `Notification` narration.
+//
+// Cancel (harness, docs/HARNESS-API-PLAN.md §5.1): `cancelTurn()` sends
+// session/cancel and waits for the turn to end; if it has not ended within
+// `cancelGraceMs()` (30 s) it SIGKILLs the agent's process tree and restarts the
+// session (session/load of the same id), so the next task gets a usable session.
+//
+// Bounds (G11): narration is force-flushed at 4 KB without a newline, and a single
+// stdout line over `maxLineChars()` (8 MiB) is dropped with a `ProviderError`
+// hook {code:'internal'} instead of growing the buffer forever.
 // ---------------------------------------------------------------------------
 
 import * as child_process from 'child_process';
+import { killProcessTree } from '../../core/killProcessTree';
 import type { UsagePayload } from '../base/types';
 import type { ProviderUsage } from '../base/ProviderUsage';
 import { setLatestUsage } from '../base/usageRegistry';
@@ -67,6 +79,9 @@ export interface AcpTurnResult {
    *  (e.g. an unusable model). Lets the host surface a clear log instead of
    *  silently spinning. */
   emptyOutput?: boolean;
+  /** The turn was ended by `cancelTurn()` escalating to a SIGKILL (the agent
+   *  ignored session/cancel). stopReason is 'cancelled' either way. */
+  forced?: boolean;
 }
 
 /** A decoded session/update notification (pure; unit-tested). */
@@ -87,7 +102,9 @@ export interface AcpLaunchSpec {
   decodeUpdate?: (msg: unknown) => AcpUpdate;
   /** Title attached to narration (Notification) hooks. */
   narrationTitle: string;
-  /** Forward agent_thought_chunk as narration too (default false). */
+  /** Forward agent_thought_chunk (default false). Emitted as the separate
+   *  `AgentThought` hook kind, never as `Notification`. The env switch
+   *  AUTODEV_ACP_THOUGHTS=1 turns it on for every spec (harness `include=thinking`). */
   narrateReasoning?: boolean;
   /** Provider usage extractor. When set, a decoded `usage_update` notification is
    *  packed into the compact {@link UsagePayload} (via this provider's context
@@ -247,8 +264,20 @@ export class AcpSession {
   private _sink: ((text: string) => void) | null = null;
   /** Tool-call names by id, so a tool_result can carry the originating name. */
   private readonly _toolNames = new Map<string, string>();
-  /** Accumulates assistant chunks so Notification hooks are line-granular. */
+  /** Accumulates assistant chunks so Notification hooks are line-granular.
+   *  Force-flushed at NARRATION_FLUSH_CHARS (G11) so it can never grow unbounded. */
   private _narrationBuf = '';
+  /** Same for reasoning (agent_thought_chunk) → `AgentThought` hooks. Separate
+   *  from `_narrationBuf` so thoughts and assistant text are never interleaved. */
+  private _thoughtBuf = '';
+  /** True while discarding the rest of an over-long stdout line (G11). */
+  private _droppingLine = false;
+  /** Chars discarded so far for the line being dropped. */
+  private _droppedChars = 0;
+  /** Set by cancelTurn() when it had to SIGKILL the agent; read at the end of the
+   *  interrupted runTurn so the turn reports 'cancelled' (not a crash). Reset at
+   *  the start of every runTurn. */
+  private _cancelKilled = false;
   /** The current tool activity label (set on tool_call, cleared on result). */
   private _activity: string | undefined;
   /** Did the active turn produce ANY assistant text or tool call? (empty-turn guard) */
@@ -402,6 +431,33 @@ export class AcpSession {
     return 600;
   }
 
+  /** Narration / thought buffers are force-flushed at this many chars even
+   *  without a newline (G11, plan §6). */
+  static readonly NARRATION_FLUSH_CHARS = 4096;
+
+  /** Max chars of ONE stdout line (JSON-RPC message). Longer lines are dropped
+   *  with a ProviderError{code:'internal'} hook instead of buffering forever (G11).
+   *  Env AUTODEV_ACP_MAX_LINE_CHARS; default 8 MiB. */
+  static maxLineChars(): number {
+    const n = Number.parseInt(String(process.env['AUTODEV_ACP_MAX_LINE_CHARS'] ?? ''), 10);
+    return Number.isFinite(n) && n > 0 ? n : 8 * 1024 * 1024;
+  }
+
+  /** How long cancelTurn() waits after session/cancel for the turn to end before
+   *  it SIGKILLs the agent and restarts the session. Env AUTODEV_ACP_CANCEL_GRACE_MS
+   *  (0 = escalate immediately); default 30 s (grok's urgent-cancel pattern). */
+  static cancelGraceMs(): number {
+    const raw = String(process.env['AUTODEV_ACP_CANCEL_GRACE_MS'] ?? '').trim();
+    const n = Number.parseInt(raw, 10);
+    if (Number.isFinite(n) && n >= 0 && raw !== '') { return n; }
+    return 30 * 1000;
+  }
+
+  /** Global opt-in for reasoning (`AgentThought`) hooks: AUTODEV_ACP_THOUGHTS=1|true|on|yes. */
+  static thoughtsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+    return /^(1|true|on|yes)$/i.test(String(env['AUTODEV_ACP_THOUGHTS'] ?? '').trim());
+  }
+
   get pid(): number | undefined { return this.child?.pid; }
   get sessionId(): string | undefined { return this._sessionId; }
   get activity(): string | undefined { return this._activity; }
@@ -453,6 +509,7 @@ export class AcpSession {
       } finally {
         this._loading = false;
         this._narrationBuf = '';   // drop any partial replayed narration
+        this._thoughtBuf = '';
         this._toolNames.clear();   // drop replayed open tool ids (never emitted)
       }
     }
@@ -558,6 +615,8 @@ export class AcpSession {
     });
     this.child = child;
     this.buf = '';
+    this._droppingLine = false;
+    this._droppedChars = 0;
     this.earlyStderr = '';
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk: string) => this._onStdout(chunk));
@@ -565,11 +624,17 @@ export class AcpSession {
       const s = chunk.toString();
       if (this.earlyStderr.length < 4000) { this.earlyStderr += s; }
     });
-    child.on('exit', (code, sig) => this._onExit(code, sig));
+    child.on('exit', (code, sig) => this._onExit(code, sig, child));
     child.on('error', (err) => this.hooks.log(`ACP: child error: ${err.message}`));
   }
 
-  private _onExit(code: number | null, sig: NodeJS.Signals | null): void {
+  private _onExit(code: number | null, sig: NodeJS.Signals | null, which?: child_process.ChildProcess): void {
+    // A STALE exit: this process was already replaced (close() + respawn, e.g. the
+    // cancel SIGKILL+restart path) — its late exit must not tear down the new child.
+    if (which && this.child && this.child !== which) {
+      this.hooks.log(`ACP: previous agent process exited (code=${code} sig=${sig}) — already replaced, ignoring`);
+      return;
+    }
     this.hooks.log(`ACP: agent process exited (code=${code} sig=${sig})`);
     this.child = null;
     this._ready = null;
@@ -585,16 +650,58 @@ export class AcpSession {
   }
 
   private _onStdout(chunk: string): void {
+    const max = AcpSession.maxLineChars();
+    if (this._droppingLine) {
+      // Discard the remainder of an over-long line up to (and including) its newline.
+      const end = chunk.indexOf('\n');
+      if (end < 0) { this._droppedChars += chunk.length; return; }
+      this._droppedChars += end;
+      this.hooks.log(`ACP: dropped an over-long stdout line (${this._droppedChars} chars > ${max})`);
+      this._droppingLine = false;
+      this._droppedChars = 0;
+      chunk = chunk.slice(end + 1);
+    }
+    // Fast path for a long line arriving in many chunks: only rescan when this
+    // chunk actually carries a newline (avoids O(n²) indexOf over the buffer).
+    if (chunk.indexOf('\n') < 0) {
+      this.buf += chunk;
+      if (this.buf.length > max) { this._startLineDrop(this.buf.length, max); }
+      return;
+    }
     this.buf += chunk;
     let nl: number;
     while ((nl = this.buf.indexOf('\n')) >= 0) {
-      const line = this.buf.slice(0, nl).trim();
+      const raw = this.buf.slice(0, nl);
       this.buf = this.buf.slice(nl + 1);
+      if (raw.length > max) {
+        this._reportDroppedLine(raw.length, max);
+        continue;
+      }
+      const line = raw.trim();
       if (!line) { continue; }
       let msg: Record<string, unknown>;
       try { msg = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
       this._handle(msg);
     }
+    if (this.buf.length > max) { this._startLineDrop(this.buf.length, max); }
+  }
+
+  /** The partial line in `buf` exceeded the cap: discard it and keep discarding
+   *  until its newline arrives. Reported once, as it starts. */
+  private _startLineDrop(chars: number, max: number): void {
+    this.buf = '';
+    this._droppingLine = true;
+    this._droppedChars = chars;
+    this._reportDroppedLine(chars, max);
+  }
+
+  /** Surface a dropped over-long line as an internal error hook (G11). */
+  private _reportDroppedLine(chars: number, max: number): void {
+    const message = `ACP stdout line exceeded ${max} chars (${chars}+) — dropped`;
+    this.hooks.log(`ACP: ${message}`);
+    try {
+      this.hooks.emitHook('ProviderError', { code: 'internal', reason: 'acp_line_too_long', message, retryable: false });
+    } catch { /* ignore */ }
   }
 
   private _handle(msg: Record<string, unknown>): void {
@@ -635,9 +742,12 @@ export class AcpSession {
       return;
     }
     if (u.kind === 'reasoning') {
-      if (!this.spec.narrateReasoning) { return; } // reasoning kept out of the feed by default
-      this._narrationBuf += u.text;
-      this._flushNarration(false);
+      // Reasoning is kept out of the feed by default (the office never showed it).
+      // When opted in it gets its OWN hook kind, AgentThought, so consumers can tell
+      // it apart from assistant text (plan §4.4 `thinking`).
+      if (!(this.spec.narrateReasoning || AcpSession.thoughtsEnabled())) { return; }
+      this._thoughtBuf += u.text;
+      this._flushThoughts(false);
       return;
     }
     if (u.kind === 'tool_call') {
@@ -690,18 +800,37 @@ export class AcpSession {
   }
 
   /** Emit completed narration lines as Notification hooks. `final` flushes the
-   *  trailing partial line (turn end). Keeps the office feed line-granular. */
+   *  trailing partial line (turn end). Keeps the office feed line-granular. A
+   *  partial line that reaches NARRATION_FLUSH_CHARS is force-flushed (G11). At a
+   *  turn end the pending reasoning is flushed too. */
   private _flushNarration(final: boolean): void {
+    this._narrationBuf = this._drainLines(this._narrationBuf, 'Notification', final);
+    if (final) { this._flushThoughts(true); }
+  }
+
+  /** Same as _flushNarration for reasoning → `AgentThought` hooks. */
+  private _flushThoughts(final: boolean): void {
+    this._thoughtBuf = this._drainLines(this._thoughtBuf, 'AgentThought', final);
+  }
+
+  /** Emit every complete line of `buf` as a `hook` event; emit the partial tail
+   *  too when `final` or when it has reached the force-flush size. Returns what
+   *  is left to buffer. */
+  private _drainLines(buf: string, hook: 'Notification' | 'AgentThought', final: boolean): string {
+    const emit = (text: string): void => {
+      if (text.trim()) { this.hooks.emitHook(hook, { message: text, title: this.spec.narrationTitle, tool_name: this.spec.narrationTitle }); }
+    };
     let nl: number;
-    while ((nl = this._narrationBuf.indexOf('\n')) >= 0) {
-      const line = this._narrationBuf.slice(0, nl);
-      this._narrationBuf = this._narrationBuf.slice(nl + 1);
-      if (line.trim()) { this.hooks.emitHook('Notification', { message: line, title: this.spec.narrationTitle, tool_name: this.spec.narrationTitle }); }
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      emit(buf.slice(0, nl));
+      buf = buf.slice(nl + 1);
     }
-    if (final && this._narrationBuf.trim()) {
-      this.hooks.emitHook('Notification', { message: this._narrationBuf, title: this.spec.narrationTitle, tool_name: this.spec.narrationTitle });
+    while (!final && buf.length >= AcpSession.NARRATION_FLUSH_CHARS) {
+      emit(buf.slice(0, AcpSession.NARRATION_FLUSH_CHARS));
+      buf = buf.slice(AcpSession.NARRATION_FLUSH_CHARS);
     }
-    if (final) { this._narrationBuf = ''; }
+    if (final) { emit(buf); return ''; }
+    return buf;
   }
 
   /**
@@ -713,6 +842,7 @@ export class AcpSession {
     this._busy = true;
     this._sink = sink;
     this._turnHadOutput = false;
+    this._cancelKilled = false;
     // Layer A.3 (1.4.195): ACTIVITY-BASED per-turn watchdog. A wedged always-open
     // turn must never hang the loop forever — BUT a legitimately LONG, actively-
     // WORKING turn (dozens of tool calls over 20+ min) must never be cancelled
@@ -791,6 +921,12 @@ export class AcpSession {
       if (timer) { clearTimeout(timer); }
       if (resumeTimer) { clearTimeout(resumeTimer); }
     }
+    // cancelTurn() had to SIGKILL the agent: the prompt resolved with an "agent
+    // exited" error, but the turn was CANCELLED on purpose, not crashed.
+    if (this._cancelKilled && !res.clean) {
+      res = { clean: true, stopReason: 'cancelled', forced: true };
+    }
+    const cancelled = res.stopReason === 'cancelled';
     // gpt-oss:20b empty-turn race: a clean end_turn can be followed a beat later
     // by the model's FINAL agent_message_chunk. If the turn ended clean but no
     // output has landed yet, briefly wait (bounded, polling the flag) for a
@@ -798,7 +934,7 @@ export class AcpSession {
     // the sink + narration and flips _turnHadOutput. Minimal + safe for all
     // providers: skipped entirely when the turn already produced output, did not
     // end clean, or the grace is disabled.
-    if (res.clean && !this._turnHadOutput) {
+    if (res.clean && !cancelled && !this._turnHadOutput) {
       const graceMs = AcpSession.trailingChunkGraceMs();
       const stepMs = 50;
       let waited = 0;
@@ -812,8 +948,11 @@ export class AcpSession {
     this._sink = null;
     this._busy = false;
     this._activity = undefined;
-    res.emptyOutput = res.clean && !this._turnHadOutput;
-    if (res.clean) {
+    res.emptyOutput = res.clean && !cancelled && !this._turnHadOutput;
+    if (cancelled) {
+      this.hooks.emitHook('Stop', { stop_reason: 'cancelled' });
+      this.hooks.emitHook('SessionEnd', { reason: 'cancelled' });
+    } else if (res.clean) {
       this.hooks.emitHook('Stop', {});
       this.hooks.emitHook('SessionEnd', { reason: 'completed' });
     } else {
@@ -856,7 +995,10 @@ export class AcpSession {
   /** Send a tracked session/prompt (primary or steer) and register it in
    *  `_inflight` until it resolves. */
   private _promptRequest(text: string): Promise<{ result?: Record<string, unknown>; error?: { message?: string } }> {
-    const p = this._request('session/prompt', { sessionId: this._sessionId, prompt: [{ type: 'text', text }] });
+    // timeoutMs 0: a prompt TURN must NOT inherit the 120 s control-request timeout
+    // (that silently failed every turn longer than 2 min). Turns are bounded by the
+    // activity watchdog in runTurn and by cancelTurn().
+    const p = this._request('session/prompt', { sessionId: this._sessionId, prompt: [{ type: 'text', text }] }, 0);
     this._inflight.add(p);
     void p.then(() => { this._inflight.delete(p); }, () => { this._inflight.delete(p); });
     return p;
@@ -881,11 +1023,86 @@ export class AcpSession {
     catch { /* ignore */ }
   }
 
-  /** Cancel the running turn (process stays alive). */
+  /** Cancel the running turn (process stays alive). Fire-and-forget: sends
+   *  session/cancel and returns. Use {@link cancelTurn} to also wait for the turn
+   *  to end (with the SIGKILL + restart escalation). */
   cancel(): void {
     if (!this.isAlive() || !this._sessionId) { return; }
     this._send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: this._sessionId } });
     this._flushOpenTools('cancelled'); // Bug B: close any tools open at cancel
+  }
+
+  /**
+   * Cancel the in-flight turn AND wait for it to end (harness cancel, plan §5.1).
+   *
+   * 1. session/cancel, re-sent every 500 ms and whenever a queued (steered) prompt
+   *    starts, so queued continuations are cancelled too.
+   * 2. If the turn has not ended within `graceMs` (default {@link cancelGraceMs},
+   *    30 s): SIGKILL the agent's whole process tree, let runTurn unwind (it then
+   *    reports stopReason 'cancelled', `forced: true`), and restart the session in
+   *    the background (`restart: false` skips that) — spawn + session/load of the
+   *    same session id — so the next task gets a usable session.
+   *
+   * Resolves true once nothing is in flight (also when nothing was), false when
+   * the turn could not be confirmed ended. Never throws.
+   */
+  async cancelTurn(opts: { graceMs?: number; restart?: boolean } = {}): Promise<boolean> {
+    try {
+      if (!this.isBusy()) { return true; }
+      const graceMs = Math.max(0, opts.graceMs ?? AcpSession.cancelGraceMs());
+      this.hooks.log('ACP: cancelling the in-flight turn (session/cancel)');
+      this.cancel();
+      let inflightSeen = this._inflight.size;
+      let lastSend = Date.now();
+      const ended = await this._waitUntil(() => !this.isBusy(), graceMs, () => {
+        const n = this._inflight.size;
+        if ((n !== inflightSeen && n > 0) || Date.now() - lastSend >= 500) {
+          this.cancel();
+          lastSend = Date.now();
+        }
+        inflightSeen = n;
+      });
+      if (ended) {
+        this.hooks.log('ACP: turn cancelled — agent process kept alive');
+        return true;
+      }
+      // Escalate: the agent ignored session/cancel.
+      this.hooks.log(`ACP: turn still running ${Math.round(graceMs / 1000)}s after session/cancel — SIGKILL the agent and restart the session`);
+      this._cancelKilled = true;
+      const victim = this.child;
+      if (victim) {
+        if (typeof victim.pid === 'number') { try { killProcessTree(victim.pid); } catch { /* ignore */ } }
+        try { victim.kill('SIGKILL'); } catch { /* ignore */ }
+        // The exit event resolves every pending request (runTurn unwinds) and resets
+        // _ready, so ensureReady() really respawns. If it never comes, force it.
+        const exited = await this._waitUntil(() => this.child !== victim, 5000);
+        if (!exited) { this.close(); }
+      } else {
+        this.close();
+      }
+      const idle = await this._waitUntil(() => !this.isBusy(), 5000);
+      if (opts.restart !== false) {
+        void this.ensureReady().then(
+          () => this.hooks.log('ACP: session restarted after the forced cancel'),
+          (err) => this.hooks.log(`ACP: session restart after the forced cancel failed (${(err as Error)?.message ?? err}) — the next turn retries`),
+        );
+      }
+      return idle;
+    } catch (err) {
+      try { this.hooks.log(`ACP: cancelTurn error: ${(err as Error)?.message ?? err}`); } catch { /* ignore */ }
+      return false;
+    }
+  }
+
+  /** Poll `cond` every 25 ms (running `onTick` each time) until true or `ms` elapse. */
+  private async _waitUntil(cond: () => boolean, ms: number, onTick?: () => void): Promise<boolean> {
+    const deadline = Date.now() + ms;
+    for (;;) {
+      if (cond()) { return true; }
+      if (Date.now() >= deadline) { return false; }
+      await new Promise<void>((r) => setTimeout(r, 25));
+      try { onTick?.(); } catch { /* ignore */ }
+    }
   }
 
   /** Kill the persistent process. Preserves the known session id for a later load. */

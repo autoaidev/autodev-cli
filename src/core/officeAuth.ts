@@ -3,43 +3,69 @@ import * as https from 'https';
 import { URL } from 'url';
 
 // ---------------------------------------------------------------------------
-// Shared pixel-office admin-API helpers (no deps): an authed GET and a cheap
-// green/red preflight used by both `autodev login` and `autodev office`.
+// Shared pixel-office admin-API helpers (no deps): an authed GET / POST and a
+// cheap green/red preflight used by both `autodev login` and `autodev office`.
+// The Bearer token only ever travels in the Authorization header — it is never
+// logged or put into an error message.
 // ---------------------------------------------------------------------------
 
-/** GET JSON with a `pat_` Bearer token (built-in http/https, no deps). */
-export function fetchJsonAuth<T>(url: string, token: string, timeoutMs = 15_000): Promise<T> {
+/** A non-2xx response. `status` lets callers branch on 403/404 without regexing messages. */
+export class HttpError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = 'HttpError';
+  }
+}
+
+/** One authed JSON request (built-in http/https, no deps). Shared by GET and POST. */
+function requestJsonAuth<T>(method: 'GET' | 'POST', url: string, token: string, body: unknown, timeoutMs: number): Promise<T> {
   return new Promise((resolve, reject) => {
     let parsed: URL;
     try { parsed = new URL(url); }
     catch { reject(new Error(`Invalid URL: ${url}`)); return; }
     const lib = parsed.protocol === 'http:' ? http : https;
-    const req = lib.request(url, {
-      method: 'GET',
-      headers: {
-        'Accept': 'application/json',
-        'Authorization': `Bearer ${token}`,
-        'User-Agent': 'autodev-cli',
-      },
-    }, (res) => {
+    const headers: Record<string, string | number> = {
+      'Accept': 'application/json',
+      'Authorization': `Bearer ${token}`,
+      'User-Agent': 'autodev-cli',
+    };
+    let payload: string | undefined;
+    if (method !== 'GET') {
+      payload = JSON.stringify(body ?? {});
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(payload);
+    }
+    const req = lib.request(url, { method, headers }, (res) => {
       const chunks: Buffer[] = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
-        const body = Buffer.concat(chunks).toString('utf8');
-        if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-          try { resolve(JSON.parse(body) as T); }
+        const text = Buffer.concat(chunks).toString('utf8');
+        const status = res.statusCode ?? 0;
+        if (status >= 200 && status < 300) {
+          try { resolve(JSON.parse(text) as T); }
           catch (e) { reject(new Error(`Invalid JSON from ${url}: ${(e as Error).message}`)); }
-        } else if (res.statusCode === 401 || res.statusCode === 403) {
-          reject(new Error(`Auth failed (HTTP ${res.statusCode}) — token invalid or expired. ${body.slice(0, 200)}`));
+        } else if (status === 401 || status === 403) {
+          reject(new HttpError(`Auth failed (HTTP ${status}) — token invalid or expired. ${text.slice(0, 200)}`, status));
         } else {
-          reject(new Error(`HTTP ${res.statusCode} from ${url}: ${body.slice(0, 300)}`));
+          reject(new HttpError(`HTTP ${status} from ${url}: ${text.slice(0, 300)}`, status));
         }
       });
     });
     req.setTimeout(timeoutMs, () => { req.destroy(new Error(`Timed out after ${timeoutMs}ms fetching ${url}`)); });
     req.on('error', reject);
+    if (payload !== undefined) { req.write(payload); }
     req.end();
   });
+}
+
+/** GET JSON with a `pat_` Bearer token (built-in http/https, no deps). */
+export function fetchJsonAuth<T>(url: string, token: string, timeoutMs = 15_000): Promise<T> {
+  return requestJsonAuth<T>('GET', url, token, undefined, timeoutMs);
+}
+
+/** POST a JSON body with a `pat_` Bearer token; resolves the parsed JSON response. Non-2xx rejects with HttpError. */
+export function postJsonAuth<T>(url: string, token: string, body: unknown, timeoutMs = 15_000): Promise<T> {
+  return requestJsonAuth<T>('POST', url, token, body, timeoutMs);
 }
 
 /** Count offices from the assorted shapes /api/offices can return. */

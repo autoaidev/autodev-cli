@@ -6,6 +6,7 @@ import { Command } from 'commander';
 import { log } from '../logger';
 import { applyWsUrl } from '../connect';
 import { fetchJsonAuth, preflight } from '../core/officeAuth';
+import { applyLeaderFlag } from '../core/officeLeader';
 import { DEFAULT_BASE_URL, loadUserConfig } from '../core/userConfig';
 import { isUserStopped } from '../core/stopMarker';
 import { prepareOfficeDir, resolveOfficeLocation, safeSeg } from '../core/officeRoot';
@@ -65,6 +66,8 @@ interface RosterAgent {
   isConnected: boolean;
   provider?: string;
   model?: string;
+  /** Server-flagged team leader (GET /agents rows carry `isLeader`). */
+  isLeader?: boolean;
 }
 
 interface CredentialsData {
@@ -88,6 +91,10 @@ function normalizeRoster(json: unknown): RosterAgent[] {
     isConnected: Boolean(a.isConnected ?? (a as { online?: unknown }).online),
     provider: a.provider != null ? String(a.provider) : undefined,
     model: typeof a.model === 'string' && a.model.trim() ? a.model.trim() : undefined,
+    // undefined when the server doesn't send the flag at all (older pixel-office),
+    // so the ★ can fall back to the leader id the leader step reported.
+    isLeader: typeof a.isLeader === 'boolean' ? a.isLeader
+      : typeof a.is_leader === 'boolean' ? a.is_leader : undefined,
   }));
 }
 
@@ -117,8 +124,13 @@ export function officeCommand(program: Command): void {
     .option('-m, --model <model>', 'Force this model for every character (default: each agent\'s model, else your `autodev defaults` model, else the runner\'s own)')
     .option('--interval <seconds>', 'Watcher poll interval for new characters (default 15; 0 disables the watcher)', '15')
     .option('--no-watch', 'Do not keep watching for new characters after the initial launch')
+    // Both defined → commander leaves opts.leader UNDEFINED unless one is passed,
+    // so "no flag" can fall through to the office's stored preference.
+    .option('--leader', 'Ensure the office has a team leader before spawning: keeps an existing one, else the server picks the best-suited agent or adds a dedicated Lead')
+    .option('--no-leader', 'Don\'t add a team leader (an existing one is kept)')
     .action(async (slug: string, opts: {
       url?: string; token?: string; baseDir?: string; provider?: string; model?: string; interval: string; watch: boolean;
+      leader?: boolean;
     }) => {
       // Flags (and their env defaults) win; otherwise fall back to the stored
       // `autodev login` config (~/.autodev/config.json), then the prod default URL.
@@ -174,6 +186,19 @@ export function officeCommand(program: Command): void {
       const who = pf.who ? `as ${pf.who} ` : '';
       const nOffices = typeof pf.offices === 'number' ? `· ${pf.offices} office${pf.offices === 1 ? '' : 's'}` : '';
       log.success(`✓ connected ${who}${nOffices}`.trim());
+
+      // Team leader (optional) — BEFORE the first roster fetch, so a Lead the
+      // server creates here is listed and spawned like every other character.
+      // Never aborts the launch; an existing leader is always kept.
+      const leaderStep = await applyLeaderFlag({
+        base, token, slug, flag: opts.leader,
+        log: { success: (m) => log.success(m), warn: (m) => log.warn(m), gray: (m) => log.gray(m) },
+      });
+      // The roster's own `isLeader` wins (it follows leader changes made in the web
+      // while we watch); the id from the leader step is only a fallback for an
+      // older server whose rows carry no flag.
+      const leaderId = leaderStep.leaderAgentId;
+      const star = (a: RosterAgent): string => ((a.isLeader ?? (leaderId !== null && a.id === leaderId)) ? '★ ' : '');
       log.plain('');
 
       // agentId → running child loop. Presence in this map means "we started it";
@@ -267,7 +292,7 @@ export function officeCommand(program: Command): void {
             stdio: ['ignore', 'pipe', 'pipe'],
           });
           children.set(a.id, { child, name: a.name });
-          log.success(`  ▶ ${a.name} (${provider}) → ${dir}`);
+          log.success(`  ▶ ${star(a)}${a.name} (${provider}) → ${dir}`);
           pipePrefixed(child.stdout, a.name, (line) => log.plain(line));
           pipePrefixed(child.stderr, a.name, (line) => log.gray(line));
           child.on('exit', (code, sig) => {
@@ -308,7 +333,7 @@ export function officeCommand(program: Command): void {
           if (children.has(a.id) || starting.has(a.id)) { continue; } // running / in flight
           if (a.isConnected) {                           // online elsewhere — don't flap its WS
             if (!notedOnline.has(a.id)) {
-              log.gray(`  • ${a.name} already online elsewhere — skipping.`);
+              log.gray(`  • ${star(a)}${a.name} already online elsewhere — skipping.`);
               notedOnline.add(a.id);
             }
             continue;
@@ -321,7 +346,7 @@ export function officeCommand(program: Command): void {
           const dir = path.join(root, safeSeg(a.slug));
           if (isUserStopped(dir)) {
             if (!notedStopped.has(a.id)) {
-              log.gray(`  • ${a.name} was stopped by the user — not restarting (start it to resume).`);
+              log.gray(`  • ${star(a)}${a.name} was stopped by the user — not restarting (start it to resume).`);
               notedStopped.add(a.id);
             }
             continue;

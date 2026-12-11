@@ -223,6 +223,14 @@ child per character, and keep polling for new characters.
 | `-m, --model <model>` | each character's model, else your default, else the runner's | Force one model for all |
 | `--interval <seconds>` | `15` | Poll interval for new characters; `0` disables the watcher |
 | `--no-watch` | | Don't watch for new characters after the first launch |
+| `--leader` | | Before spawning, make sure the office has a team leader: an existing one is kept, else the server picks the best-suited character or adds a dedicated **Lead** (which is then started like the rest). Remembered on the office. Owner-only |
+| `--no-leader` | | Don't add a team leader. An existing leader is kept (change or clear it in the web UI) |
+
+With neither `--leader` nor `--no-leader`, the office's saved preference decides: a leader
+is ensured only when the office has `withLeader` set to true, otherwise nothing happens.
+The leader step never stops the launch; a failure (not the owner, an older server) prints a
+warning and the office runs without one. The leader is marked with `★` in the output. See
+[office.md](office.md#the-leader-agent).
 
 Ctrl+C sends SIGINT to every loop and exits after 2 seconds; a second Ctrl+C exits
 immediately (code 130).
@@ -231,6 +239,7 @@ immediately (code 130).
 autodev office my-team
 autodev office my-team -p grok-acp --interval 30
 autodev office my-team --base-dir /srv/agents/my-team --no-watch
+autodev office my-team --leader
 ```
 
 ### `autodev connect [path]`

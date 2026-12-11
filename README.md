@@ -56,6 +56,7 @@ web UI, then:
 ```bash
 autodev login               # once; stores a pat_ token in ~/.autodev/config.json
 autodev office <slug>       # one loop per character, new characters start automatically
+autodev office <slug> --leader   # …and make sure the team has a leader (★) first
 ```
 
 To run a single character in a folder of your choice, copy its setup URL from the office:

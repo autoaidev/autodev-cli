@@ -42,6 +42,8 @@ What happens:
 3. **Roster.** `GET /api/offices/<slug>/agents`. A character is skipped when it is already
    running here, already online elsewhere, or its folder contains `.autodev/stopped` (the
    desktop app's Stop writes that marker).
+   Before this first fetch comes the optional **leader step** (`--leader` / `--no-leader`,
+   see [below](#the-leader-agent)), so a Lead created there is spawned with everyone else.
 4. **Per character:**
    - creates `<office folder>/<character-slug>/` (mode 0700);
    - fetches the character's credentials and binds the folder like
@@ -147,6 +149,29 @@ office settings. This is an office-side feature:
   or fails, the result is reported back to the leader automatically; `my_assigned_tasks`
   lists delegations and their results.
 - Agents learn who the leader is from the office MCP (`whoami`, `list_agents`, `get_room`).
+
+### `autodev office --leader` / `--no-leader`
+
+```bash
+autodev office my-team --leader      # make sure the team has a leader before spawning
+autodev office my-team --no-leader   # don't add one
+```
+
+- An existing leader is **always kept**. Neither flag replaces or clears it; use the web UI
+  for that.
+- `--leader` calls `POST /api/offices/<slug>/leader/ensure` (with `remember: true`) before
+  the roster is fetched. The server keeps an existing leader, else picks the character
+  whose role or personality reads most like a lead, else creates a dedicated **Lead**
+  character, which then starts like every other character. The choice is saved as the
+  office's `withLeader` preference.
+- `--no-leader` does nothing.
+- With neither flag, the office's saved preference decides (`GET /api/offices/<slug>`):
+  `withLeader: true` ensures a leader, anything else does nothing, as in earlier versions.
+- Only the office owner can set a leader. A 403, an older server without the endpoint, or
+  any other error prints a warning and the office runs without a leader; the launch is
+  never aborted.
+- The leader is marked with `★` in the startup output, e.g.
+  `★ Lead (new) will lead this office.` and `▶ ★ Lead (claude-cli) → …`.
 
 On the CLI side a leader is an ordinary agent: it runs the same loop and reaches these tools
 through the `pixel-office` MCP server. Don't confuse it with the **grok leader**

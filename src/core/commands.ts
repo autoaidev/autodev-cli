@@ -12,6 +12,9 @@ export const KNOWN_SLASH_COMMANDS: ReadonlySet<string> = new Set([
   '/clear',
   '/retry',
   '/resume',
+  // Cancel the CURRENT task (provider turn stopped, line rewritten
+  // `[x] … (cancelled)`, task_fail{reason:'cancelled'}); the loop keeps running.
+  '/cancel',
 ]);
 
 /** True only when `text` is exactly one of the known control commands. */

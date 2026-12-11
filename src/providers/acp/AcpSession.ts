@@ -59,6 +59,7 @@
 
 import * as child_process from 'child_process';
 import { killProcessTree } from '../../core/killProcessTree';
+import { cancelBudget } from '../base/cancel';
 import type { UsagePayload } from '../base/types';
 import type { ProviderUsage } from '../base/ProviderUsage';
 import { setLatestUsage } from '../base/usageRegistry';
@@ -302,6 +303,15 @@ export class AcpSession {
    *  the loop keeps the agent WORKING through steers instead of going idle while
    *  the agent runs an untracked queued turn (Bug A). */
   private readonly _inflight = new Set<Promise<{ result?: Record<string, unknown>; error?: { message?: string } }>>();
+  /** Idle watchdog for prompts in flight OUTSIDE a runTurn (a steer / durable
+   *  steer delivered at a turn boundary). Prompts carry no request timeout, so
+   *  without this a hung steer would keep isBusy() true forever. Armed by
+   *  `_promptRequest`, a no-op while runTurn's own watchdog is active. */
+  private _bgWatchdog: NodeJS.Timeout | undefined;
+  /** Generation of the primary turn: bumped at every runTurn start. A turn only
+   *  resets the shared busy/sink state when it is still the current one, and a
+   *  cancel only escalates (SIGKILL) against the turn it was started for. */
+  private _turnGen = 0;
 
   constructor(opts: {
     root: string; model?: string; bin: string; hooks: AcpHostHooks;
@@ -839,6 +849,7 @@ export class AcpSession {
    */
   async runTurn(promptText: string, sink: (text: string) => void): Promise<AcpTurnResult> {
     await this.ensureReady();
+    const gen = ++this._turnGen;
     this._busy = true;
     this._sink = sink;
     this._turnHadOutput = false;
@@ -945,9 +956,13 @@ export class AcpSession {
     }
     this._flushNarration(true);
     if (!timedOut) { this._flushOpenTools('interrupted'); } // Bug B (close() already flushed on timeout)
-    this._sink = null;
-    this._busy = false;
-    this._activity = undefined;
+    if (gen === this._turnGen) {
+      // Only the CURRENT turn owns the shared state: a turn that unwinds late
+      // (after a forced cancel) must never clear the next turn's busy/sink.
+      this._sink = null;
+      this._busy = false;
+      this._activity = undefined;
+    }
     res.emptyOutput = res.clean && !cancelled && !this._turnHadOutput;
     if (cancelled) {
       this.hooks.emitHook('Stop', { stop_reason: 'cancelled' });
@@ -1001,7 +1016,44 @@ export class AcpSession {
     const p = this._request('session/prompt', { sessionId: this._sessionId, prompt: [{ type: 'text', text }] }, 0);
     this._inflight.add(p);
     void p.then(() => { this._inflight.delete(p); }, () => { this._inflight.delete(p); });
+    if (!this._busy) {
+      // A prompt sent between turns (steer / durable steer at a boundary) has no
+      // runTurn watchdog: its delivery counts as activity and the background idle
+      // watchdog bounds it (A8).
+      this._bumpActivity();
+      this._armBackgroundWatchdog();
+    }
     return p;
+  }
+
+  /** Arm the between-turns idle watchdog (A8). While `_inflight.size > 0 &&
+   *  !_busy`, TOTAL SILENCE for the idle window cancels + closes the session
+   *  (every pending prompt resolves with an error, so isBusy() goes false and the
+   *  next turn respawns + session/loads). While a runTurn is active its own
+   *  watchdog is the guard and this one only re-checks periodically. */
+  private _armBackgroundWatchdog(): void {
+    if (this._bgWatchdog) { return; }
+    const idleMs = AcpSession.idleMs();
+    if (!(idleMs > 0) || idleMs >= 2147483647) { return; } // disabled
+    const schedule = (ms: number): void => {
+      this._bgWatchdog = setTimeout(tick, Math.max(50, Math.min(ms, 2147483647)));
+      try { this._bgWatchdog.unref?.(); } catch { /* ignore */ }
+    };
+    const tick = (): void => {
+      this._bgWatchdog = undefined;
+      if (this._inflight.size === 0) { return; } // nothing left to guard
+      if (this._busy) { schedule(Math.min(idleMs, 5000)); return; } // runTurn's watchdog owns it
+      const now = Date.now();
+      const idleFor = now - this._lastActivityAt;
+      if (idleFor >= idleMs) {
+        this.hooks.log(`ACP: steered prompt idle/stalled — no agent activity for ${Math.round(idleFor / 1000)}s outside a turn — cancelling + reconnecting`);
+        try { this.cancel(); } catch { /* ignore */ }
+        try { this.close(); } catch { /* ignore */ }
+        return;
+      }
+      schedule((this._lastActivityAt + idleMs) - now);
+    };
+    schedule(idleMs);
   }
 
   /** Wait until every in-flight/queued prompt has resolved. */
@@ -1050,6 +1102,8 @@ export class AcpSession {
     try {
       if (!this.isBusy()) { return true; }
       const graceMs = Math.max(0, opts.graceMs ?? AcpSession.cancelGraceMs());
+      const gen = this._turnGen; // the turn THIS cancel is for (A13)
+      const budget = cancelBudget(graceMs);
       this.hooks.log('ACP: cancelling the in-flight turn (session/cancel)');
       this.cancel();
       let inflightSeen = this._inflight.size;
@@ -1066,7 +1120,14 @@ export class AcpSession {
         this.hooks.log('ACP: turn cancelled — agent process kept alive');
         return true;
       }
-      // Escalate: the agent ignored session/cancel.
+      if (this._turnGen !== gen) {
+        // A NEW primary turn started meanwhile: the one we were cancelling ended.
+        // Never SIGKILL the agent under the next turn.
+        this.hooks.log('ACP: the cancelled turn already ended (a new turn started) — not escalating');
+        return true;
+      }
+      // Escalate: the agent ignored session/cancel. Bounded by CANCEL_ESCALATION_MS
+      // so the whole cancel stays below the loop's cancel timeout.
       this.hooks.log(`ACP: turn still running ${Math.round(graceMs / 1000)}s after session/cancel — SIGKILL the agent and restart the session`);
       this._cancelKilled = true;
       const victim = this.child;
@@ -1075,12 +1136,12 @@ export class AcpSession {
         try { victim.kill('SIGKILL'); } catch { /* ignore */ }
         // The exit event resolves every pending request (runTurn unwinds) and resets
         // _ready, so ensureReady() really respawns. If it never comes, force it.
-        const exited = await this._waitUntil(() => this.child !== victim, 5000);
+        const exited = await this._waitUntil(() => this.child !== victim, Math.min(2000, budget.left(250)));
         if (!exited) { this.close(); }
       } else {
         this.close();
       }
-      const idle = await this._waitUntil(() => !this.isBusy(), 5000);
+      const idle = await this._waitUntil(() => !this.isBusy(), budget.left(250));
       if (opts.restart !== false) {
         void this.ensureReady().then(
           () => this.hooks.log('ACP: session restarted after the forced cancel'),
@@ -1115,6 +1176,7 @@ export class AcpSession {
     this._activity = undefined;
     this._flushOpenTools('interrupted'); // Bug B: close any tools open at teardown
     this._loading = false; // never strand the session/load replay guard on teardown
+    if (this._bgWatchdog) { clearTimeout(this._bgWatchdog); this._bgWatchdog = undefined; }
     for (const p of [...this.pending.values()]) { try { p.resolve({ error: { message: 'closed' } }); } catch { /* ignore */ } }
     this.pending.clear();
     this._inflight.clear();

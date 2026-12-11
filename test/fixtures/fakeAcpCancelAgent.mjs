@@ -9,6 +9,7 @@
 //   FAKE_ACP_LOG = path: append every received method name.
 // Prompts (text contains):
 //   WORK     — stream an agent_message_chunk "tick" every 30 ms; never ends on its own.
+//   HANG     — total silence: no update, no reply, ever (unless cancelled in 'honour' mode).
 //   THINK    — agent_thought_chunk "pondering\n" + agent_message_chunk "answer\n", end_turn.
 //   NARR4K   — ONE agent_message_chunk of 10 000 'x' with NO newline, end_turn.
 //   BIGLINE  — first a stdout line of FAKE_ACP_BIGLINE_CHARS (default 9 MiB) chars,
@@ -72,6 +73,7 @@ function pump() {
   if (!job) return;
   current = { id: job.id, timer: null };
   const t = job.text;
+  if (t.includes('HANG')) { return; } // stays `current`, never replies
   if (t.includes('WORK')) {
     let n = 0;
     current.timer = setInterval(() => chunk(`tick ${++n}\n`), 30);

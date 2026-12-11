@@ -150,23 +150,69 @@ export function ownProcessGroup(): number {
 }
 
 /**
+ * This process and its ancestor chain (parent, grandparent, … up to init), so a
+ * tree kill can never take out ourselves or whoever spawned us (B6). Linux walks
+ * /proc; darwin/other uses one `ps` snapshot; win32 knows only self + parent.
+ * Always contains process.pid (and process.ppid when > 0). Never throws.
+ */
+export function selfAndAncestors(): Set<number> {
+  const out = new Set<number>([process.pid]);
+  if (process.ppid > 0) { out.add(process.ppid); }
+  if (process.platform === 'win32') { return out; }
+  try {
+    let parentOf: (p: number) => number;
+    if (process.platform === 'linux') {
+      parentOf = (p) => {
+        try {
+          const stat = fs.readFileSync(`/proc/${p}/stat`, 'utf8');
+          return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+        } catch { return 0; }
+      };
+    } else {
+      const map = new Map<number, number>();
+      const r = child_process.spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+      for (const line of String(r.stdout ?? '').split('\n')) {
+        const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+        if (m) { map.set(Number(m[1]), Number(m[2])); }
+      }
+      parentOf = (p) => map.get(p) ?? 0;
+    }
+    let cur = process.ppid;
+    for (let i = 0; i < 256 && Number.isInteger(cur) && cur > 1; i++) {
+      out.add(cur);
+      cur = parentOf(cur);
+    }
+  } catch { /* best effort: self + parent */ }
+  return out;
+}
+
+/**
  * Force-kill an entire process tree rooted at `pid`, cross-platform.
  * Best-effort and never throws. Default signal is SIGKILL.
+ *
+ * Refuses (no-op) when `pid` is THIS process or one of its ANCESTORS: the
+ * descendant walk would otherwise signal us and our siblings, and `kill(-pid)`
+ * on an ancestor's group would take out whoever spawned us. Self + ancestors are
+ * also never signalled as "descendants". Returns false when refused.
  */
-export function killProcessTree(pid: number, opts?: { signal?: NodeJS.Signals }): void {
+export function killProcessTree(pid: number, opts?: { signal?: NodeJS.Signals }): boolean {
   const signal = opts?.signal ?? 'SIGKILL';
-  if (!Number.isInteger(pid) || pid <= 1) { return; }
+  if (!Number.isInteger(pid) || pid <= 1) { return false; }
+  let protectedPids: Set<number>;
+  try { protectedPids = selfAndAncestors(); } catch { protectedPids = new Set([process.pid, process.ppid]); }
+  if (protectedPids.has(pid)) { return false; }
 
   if (process.platform === 'win32') {
     try {
       child_process.spawnSync('taskkill', taskkillArgs(pid), { stdio: 'ignore', windowsHide: true });
     } catch { /* best effort */ }
-    return;
+    return true;
   }
 
   // POSIX. Kill descendants FIRST so a killed parent can't re-parent live
   // children to init before we reach them (that is the orphan bug).
   for (const d of collectDescendants(pid)) {
+    if (protectedPids.has(d)) { continue; }
     try { process.kill(d, signal); } catch { /* already gone */ }
   }
   // Kill the process GROUP if the child was spawned detached (its own group
@@ -179,6 +225,7 @@ export function killProcessTree(pid: number, opts?: { signal?: NodeJS.Signals })
   }
   // Finally the pid itself.
   try { process.kill(pid, signal); } catch { /* already gone */ }
+  return true;
 }
 
 /** Convenience: reap several process trees, best-effort. */
@@ -200,7 +247,9 @@ export async function killProcessTreeAndWait(
 ): Promise<boolean> {
   try {
     if (!Number.isInteger(pid) || pid <= 1) { return true; }
-    const tree = [pid, ...collectDescendants(pid)];
+    const protectedPids = selfAndAncestors();
+    if (protectedPids.has(pid)) { return false; } // refused: never kill ourselves / our ancestors
+    const tree = [pid, ...collectDescendants(pid)].filter((p) => !protectedPids.has(p));
     killProcessTree(pid, { signal: opts?.signal });
     const deadline = Date.now() + Math.max(0, opts?.timeoutMs ?? 5000);
     for (;;) {

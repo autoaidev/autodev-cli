@@ -33,6 +33,39 @@ export const MAX_OPEN_CALLS = 512;
 export const TODO_MAX_ITEMS = 200;
 export const TODO_TEXT_MAX = 500;
 
+/** Strings above 2 × this many UTF-8 bytes are head/tail-cut by `preTruncateStrings`
+ *  (64 KB each side: larger than every downstream cap, so the cut point itself is
+ *  always dropped by the normalizer and never reaches an envelope). */
+export const PRE_TRUNCATE_HALF_BYTES = 64 * 1024;
+
+/**
+ * Copy of `v` with every over-long string cut to head + tail (B10). The bus runs
+ * this on TAILED lines before redaction so an 8 MB PostToolUse line is not
+ * regex-scanned in full just to be truncated to 16 KB by the normalizer. Arrays
+ * / objects are copied only along changed paths; depth-bounded.
+ */
+export function preTruncateStrings<T>(v: T, half: number = PRE_TRUNCATE_HALF_BYTES, depth = 0): T {
+  if (typeof v === 'string') {
+    if (v.length <= (2 * half) / 3 || utf8Bytes(v) <= 2 * half) { return v; }
+    return truncateHeadTail(v, half, half).text as unknown as T;
+  }
+  if (!v || typeof v !== 'object' || depth > 64) { return v; }
+  if (Array.isArray(v)) {
+    let out: unknown[] | null = null;
+    for (let i = 0; i < v.length; i++) {
+      const n = preTruncateStrings(v[i], half, depth + 1);
+      if (n !== v[i]) { out ??= v.slice(); out[i] = n; }
+    }
+    return (out ?? v) as unknown as T;
+  }
+  let out: Record<string, unknown> | null = null;
+  for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+    const n = preTruncateStrings(x, half, depth + 1);
+    if (n !== x) { out ??= { ...(v as Record<string, unknown>) }; out[k] = n; }
+  }
+  return (out ?? v) as T;
+}
+
 /** Keys the HookBus adds to a hooks-events.jsonl line; never part of a payload. */
 export const BUS_LINE_KEYS: readonly string[] = ['seq', '_hb', '_task_id', '_turn_id'];
 
@@ -148,6 +181,13 @@ const TURN_END = new Set(['Stop', 'SessionEnd']);
 const USAGE = new Set(['StepEnded', 'Usage', 'UsageUpdate', 'usage_update']);
 const CRASH = new Set(['ErrorOccurred', 'SessionError', 'Error']);
 
+const ERROR_CODES: ReadonlySet<string> = new Set<ErrorCode>(['reauth_required', 'rate_limit', 'provider_crash', 'stop_failure', 'internal']);
+
+/** A ProviderError payload's `code` when it is one of the envelope codes, else `internal`. */
+function providerErrorCode(v: unknown): ErrorCode {
+  return typeof v === 'string' && ERROR_CODES.has(v) ? v as ErrorCode : 'internal';
+}
+
 /** Pure classification of one raw hook line (no state). */
 export function classifyHook(raw: Record<string, unknown>): HookClass {
   const name = hookNameOf(raw);
@@ -170,6 +210,11 @@ export function classifyHook(raw: Record<string, unknown>): HookClass {
   if (name === 'reauth_required' || et === 'reauth_required') { return { kind: 'error', name, native, errorCode: 'reauth_required' }; }
   if (name === 'rate_limit' || et === 'rate_limit') { return { kind: 'error', name, native, errorCode: 'rate_limit' }; }
   if (CRASH.has(name) || et === 'error_occurred' || et === 'session_error') { return { kind: 'error', name, native, errorCode: 'provider_crash' }; }
+  // The CLI's own provider-side error report (e.g. ACP line over the cap): an
+  // `error` envelope with the payload's code (§6/G11 → `internal`), never raw.
+  if (name === 'ProviderError' || et === 'provider_error') {
+    return { kind: 'error', name, native, errorCode: providerErrorCode(raw['code']) };
+  }
   if (TURN_END.has(name) || et === 'session_end') { return { kind: 'turn.ended', name, native }; }
   if (USAGE.has(name) || et === 'usage' || et === 'step_ended') { return { kind: 'usage', name, native }; }
   return { kind: 'provider.raw', name, native };
@@ -496,7 +541,8 @@ export class EnvelopeNormalizer {
         const data: Record<string, unknown> = {
           code,
           message: truncateHeadTail(message, 2048, 2048).text,
-          retryable: code !== 'reauth_required',
+          retryable: (cls.name === 'ProviderError' || raw['event_type'] === 'provider_error') && typeof raw['retryable'] === 'boolean'
+            ? raw['retryable'] : code !== 'reauth_required',
         };
         const retryAt = str(raw['resumeAt']) ?? str(raw['retry_at']);
         if (retryAt) { data['retry_at'] = retryAt; }

@@ -38,7 +38,7 @@ console.log('eviction by count');
 console.log('eviction by bytes');
 {
   const r = new EventRing({ epoch: 'e1', maxEvents: 10_000, maxBytes: 4096 });
-  const big = 'x'.repeat(1000);
+  const big = 'x'.repeat(300);
   for (let i = 1; i <= 20; i++) { r.append(draft(i, { big })); }
   ok(r.bytes <= 4096, `bytes within cap (${r.bytes})`);
   ok(r.length < 20 && r.length >= 3, `evicted by bytes (kept ${r.length})`);
@@ -48,6 +48,24 @@ console.log('eviction by bytes');
   ok(huge.length === 1 && huge.at(2), 'a single oversize event is kept (newest always retained)');
   const sizeOk = r.at(r.lastSeq).bytes === Buffer.byteLength(r.at(r.lastSeq).json);
   ok(sizeOk, 'entry bytes = serialized UTF-8 size');
+  // B5: the cap counts the JSON AND the envelope object (2 × JSON bytes).
+  let sum = 0;
+  for (let s = r.oldestSeq; s <= r.lastSeq; s++) { sum += r.at(s).bytes; }
+  ok(r.bytes === sum * 2, `accounted bytes = 2 × JSON bytes (${r.bytes} = 2 × ${sum})`);
+}
+
+// ── resize (B5: lean ring until a transport attaches) ─────────────────────
+console.log('resize');
+{
+  const r = new EventRing({ epoch: 'e1', maxEvents: 3, maxBytes: 1 << 20 });
+  for (let i = 1; i <= 5; i++) { r.append(draft(i)); }
+  ok(r.length === 3 && r.oldestSeq === 3, 'lean ring keeps 3');
+  r.resize(10, 1 << 20);
+  for (let i = 6; i <= 12; i++) { r.append(draft(i)); }
+  ok(r.maxEvents === 10 && r.length === 10 && r.oldestSeq === 3 && r.lastSeq === 12, 'grown in place: seqs/order kept, now holds 10');
+  ok([...Array(10).keys()].every((k) => r.at(3 + k)?.ev.seq === 3 + k), 'every retained seq addressable after resize');
+  r.resize(4, 1 << 20);
+  ok(r.length === 4 && r.oldestSeq === 9 && r.at(12)?.ev.seq === 12, 'shrink evicts the oldest');
 }
 
 // ── since + reset detection ───────────────────────────────────────────────

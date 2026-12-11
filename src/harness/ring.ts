@@ -5,9 +5,15 @@
 // * The ring is the ONE seq authority: `append()` assigns the next seq of the
 //   epoch. Nothing else mints seqs, so seqs inside the ring are contiguous and
 //   `at(seq)` is O(1).
-// * Bounded by count AND serialized bytes (10,000 events / 16 MB by default);
-//   the oldest entries are evicted first. Each entry keeps its serialized JSON
-//   so transports (SSE/stdio) never re-stringify and the byte cap is exact.
+// * Bounded by count AND bytes (10,000 events / 16 MB by default); the oldest
+//   entries are evicted first. Each entry keeps its serialized JSON (transports
+//   — SSE/stdio — never re-stringify) AND the envelope object (filters / taps),
+//   so the byte cap counts BOTH: an entry costs 2 × its JSON's UTF-8 size (the
+//   object's strings are the same data again). 16 MB therefore really bounds
+//   the heap at ~16 MB instead of ~34 MB.
+// * Resizable (`resize`): the HookBus starts every loop with a small ring and
+//   raises it to the full caps only when a transport attaches (§6 applies to a
+//   process that actually serves the stream).
 // * `since(cursor)` replays everything after a cursor and reports a reset when
 //   the cursor belongs to another epoch or points before the oldest retained
 //   event (the client then re-fetches snapshots and continues live).
@@ -17,6 +23,8 @@ import type { EventType, HarnessEvent } from './types';
 
 export const RING_MAX_EVENTS = 10_000;
 export const RING_MAX_BYTES = 16 * 1024 * 1024;
+/** Accounted cost of one entry per JSON byte: the JSON string + the envelope object. */
+export const RING_BYTES_PER_JSON_BYTE = 2;
 
 /** Everything about an event except what the ring assigns (`v`, `epoch`, `seq`). */
 export interface EventDraft {
@@ -93,10 +101,10 @@ export interface EventRingOptions {
 
 export class EventRing {
   readonly epoch: string;
-  readonly maxEvents: number;
-  readonly maxBytes: number;
+  private _maxEvents: number;
+  private _maxBytes: number;
   private readonly _clock: () => number;
-  private readonly _buf: Array<RingEntry | undefined>;
+  private _buf: Array<RingEntry | undefined>;
   private _head = 0;   // index of the oldest entry
   private _count = 0;
   private _bytes = 0;
@@ -104,11 +112,34 @@ export class EventRing {
 
   constructor(opts: EventRingOptions) {
     this.epoch = opts.epoch;
-    this.maxEvents = Math.max(1, Math.floor(opts.maxEvents ?? RING_MAX_EVENTS));
-    this.maxBytes = Math.max(1, Math.floor(opts.maxBytes ?? RING_MAX_BYTES));
+    this._maxEvents = Math.max(1, Math.floor(opts.maxEvents ?? RING_MAX_EVENTS));
+    this._maxBytes = Math.max(1, Math.floor(opts.maxBytes ?? RING_MAX_BYTES));
     this._clock = opts.clock ?? Date.now;
     this._lastSeq = Math.max(0, Math.floor(opts.startSeq ?? 0));
-    this._buf = new Array(this.maxEvents);
+    this._buf = new Array(this._maxEvents);
+  }
+
+  get maxEvents(): number { return this._maxEvents; }
+  get maxBytes(): number { return this._maxBytes; }
+
+  /** Accounted cost of an entry (JSON + envelope object). */
+  static cost(e: RingEntry): number { return e.bytes * RING_BYTES_PER_JSON_BYTE; }
+
+  /**
+   * Change the caps in place. Seqs and retained order are kept; shrinking
+   * evicts the oldest entries (always keeping the newest one).
+   */
+  resize(maxEvents: number, maxBytes: number): void {
+    const me = Math.max(1, Math.floor(maxEvents));
+    const mb = Math.max(1, Math.floor(maxBytes));
+    while (this._count > me) { this._evictOldest(); }
+    const next: Array<RingEntry | undefined> = new Array(me);
+    for (let i = 0; i < this._count; i++) { next[i] = this._buf[(this._head + i) % this._maxEvents]; }
+    this._buf = next;
+    this._head = 0;
+    this._maxEvents = me;
+    this._maxBytes = mb;
+    while (this._bytes > this._maxBytes && this._count > 1) { this._evictOldest(); }
   }
 
   /** Highest seq assigned so far (0 before the first event of a fresh epoch). */
@@ -116,6 +147,7 @@ export class EventRing {
   /** Oldest retained seq; `lastSeq + 1` when the ring is empty. */
   get oldestSeq(): number { return this._lastSeq - this._count + 1; }
   get length(): number { return this._count; }
+  /** Accounted bytes retained (JSON + envelope objects; see RING_BYTES_PER_JSON_BYTE). */
   get bytes(): number { return this._bytes; }
 
   /** Assign the next seq, store the envelope, evict as needed. */
@@ -135,27 +167,27 @@ export class EventRing {
     const entry: RingEntry = { ev, json, bytes: Buffer.byteLength(json, 'utf8') };
     this._lastSeq = ev.seq;
     // Evict before inserting when full by count.
-    if (this._count === this.maxEvents) { this._evictOldest(); }
-    this._buf[(this._head + this._count) % this.maxEvents] = entry;
+    if (this._count === this._maxEvents) { this._evictOldest(); }
+    this._buf[(this._head + this._count) % this._maxEvents] = entry;
     this._count++;
-    this._bytes += entry.bytes;
+    this._bytes += EventRing.cost(entry);
     // Byte cap: evict oldest, but always keep the newest entry.
-    while (this._bytes > this.maxBytes && this._count > 1) { this._evictOldest(); }
+    while (this._bytes > this._maxBytes && this._count > 1) { this._evictOldest(); }
     return entry;
   }
 
   private _evictOldest(): void {
     const e = this._buf[this._head];
     this._buf[this._head] = undefined;
-    this._head = (this._head + 1) % this.maxEvents;
+    this._head = (this._head + 1) % this._maxEvents;
     this._count--;
-    if (e) { this._bytes -= e.bytes; }
+    if (e) { this._bytes -= EventRing.cost(e); }
   }
 
   /** The entry for `seq`, or undefined when evicted / not yet assigned. */
   at(seq: number): RingEntry | undefined {
     if (seq < this.oldestSeq || seq > this._lastSeq) { return undefined; }
-    return this._buf[(this._head + (seq - this.oldestSeq)) % this.maxEvents];
+    return this._buf[(this._head + (seq - this.oldestSeq)) % this._maxEvents];
   }
 
   /**

@@ -31,7 +31,7 @@ import { eventTypeFor } from '../base/ProviderNormalizer';
 import { recordHookEvent } from '../../core/hookSink';
 import { OpencodeProviderUsage } from './ProviderUsage';
 import { redactSecrets, redactDeep } from '../../core/redactSecrets';
-import { CANCELLED_EXIT_CODE, cancelGraceMs, waitUntil } from '../base/cancel';
+import { CANCELLED_EXIT_CODE, cancelBudget, cancelGraceMs, waitUntil } from '../base/cancel';
 
 const OPENCODE_BIN = 'opencode';
 
@@ -256,10 +256,11 @@ export async function cancelOpencodeAcp(root: string, log: (msg: string) => void
     const busy = _acpBusyRoots.has(root) || (!!sess && sess.isBusy());
     if (!busy) { return true; }
     const graceMs = opts.graceMs ?? cancelGraceMs();
+    const budget = cancelBudget(graceMs); // whole cancel < the loop's cancel timeout (A13)
     _cancelRequested.add(root);
     log('OpenCode ACP: cancel requested for the in-flight turn');
     const ok = sess ? await sess.cancelTurn({ graceMs }) : true;
-    const ended = await waitUntil(() => !_acpBusyRoots.has(root), graceMs + 10_000);
+    const ended = await waitUntil(() => !_acpBusyRoots.has(root), budget.left(1000));
     return ok && ended;
   } catch (err) {
     try { log(`OpenCode ACP: cancel failed: ${(err as Error)?.message ?? err}`); } catch { /* ignore */ }

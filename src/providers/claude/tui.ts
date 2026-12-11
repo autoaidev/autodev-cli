@@ -12,7 +12,7 @@ import * as fs from 'fs';
 import { RateLimitDetector } from '../../rateLimit';
 import { buildTaskProtocolBlock } from '../../messageBuilder';
 import { killProcessTree } from '../../core/killProcessTree';
-import { CANCELLED_EXIT_CODE, cancelGraceMs, waitUntil, withTimeout } from '../base/cancel';
+import { CANCELLED_EXIT_CODE, cancelBudget, cancelGraceMs, waitUntil, withTimeout } from '../base/cancel';
 
 // ---------------------------------------------------------------------------
 // Minimal TypeScript interfaces for the parts of the library we use.
@@ -71,6 +71,20 @@ const _busyRoots = new Set<string>();
 
 /** Roots whose in-flight turn has a pending CANCEL (cancelClaudeTui). */
 const _cancelRequested = new Set<string>();
+
+/** Per-root turn generation (A13): bumped when a turn starts and when a forced
+ *  cancel ABANDONS a hung turn. A turn only touches the shared per-root state
+ *  (busy flag, exit file, client eviction) while it is still the current
+ *  generation, so a turn that unwinds late can never end or evict the next one. */
+const _turnGen = new Map<string, number>();
+/** The current turn's force-end (writes the cancelled exit code + clears busy),
+ *  used by a cancel whose escalation could not make the turn unwind. */
+const _forceEnd = new Map<string, () => void>();
+
+/** Test-only: install a fake persistent client for a root (or remove it with null). */
+export function __setClaudeTuiClientForTest(root: string, client: unknown): void {
+  if (client) { _clients.set(root, client as StructuredClient); } else { _clients.delete(root); }
+}
 
 /** Timestamp (ms) of the most recent streaming update received per root. */
 const _lastActivityMs = new Map<string, number>();
@@ -283,6 +297,20 @@ export function sendClaudeTuiPrompt(
   try { fs.writeFileSync(exitFile,   '', 'utf8'); } catch { /* ignore */ }
 
   _cancelRequested.delete(root); // a new turn starts: any stale cancel is spent
+  const gen = (_turnGen.get(root) ?? 0) + 1;
+  _turnGen.set(root, gen);
+  const current = (): boolean => _turnGen.get(root) === gen;
+  const writeExit = (code: number): void => {
+    if (!current()) { return; } // abandoned turn: the exit file belongs to the next one
+    try { fs.writeFileSync(exitFile, `${code}\n`, 'utf8'); } catch { /* ignore */ }
+  };
+  _forceEnd.set(root, () => {
+    if (!current()) { return; }
+    writeExit(CANCELLED_EXIT_CODE);
+    _turnGen.set(root, gen + 1); // abandon: the hung turn's late unwind is now inert
+    _busyRoots.delete(root);
+    _forceEnd.delete(root);
+  });
   void (async () => {
     _busyRoots.add(root);
     try {
@@ -291,9 +319,9 @@ export function sendClaudeTuiPrompt(
       // Get (or start) the persistent client for this workspace.
       const client = await getOrCreateClient(root, resolvedSessionId, log, model);
       if (client.sessionId) { _latestSessionIds.set(root, client.sessionId); }
-      if (_cancelRequested.has(root)) {
+      if (_cancelRequested.has(root) || !current()) {
         log('Claude TUI: turn cancelled before the prompt was sent');
-        try { fs.writeFileSync(exitFile, `${CANCELLED_EXIT_CODE}\n`, 'utf8'); } catch { /* ignore */ }
+        writeExit(CANCELLED_EXIT_CODE);
         return;
       }
 
@@ -343,23 +371,29 @@ export function sendClaudeTuiPrompt(
 
       // Capture session after turn completes.
       if (client.sessionId) { _latestSessionIds.set(root, client.sessionId); }
-      if (_cancelRequested.has(root)) {
+      if (!current()) {
+        log('Claude TUI: an abandoned (force-cancelled) turn ended late — ignored');
+      } else if (_cancelRequested.has(root)) {
         log('Claude TUI: turn cancelled (interrupted)');
-        try { fs.writeFileSync(exitFile, `${CANCELLED_EXIT_CODE}\n`, 'utf8'); } catch { /* ignore */ }
+        writeExit(CANCELLED_EXIT_CODE);
       } else {
         log(`Claude TUI: turn complete`);
-        try { fs.writeFileSync(exitFile, '0\n', 'utf8'); } catch { /* ignore */ }
+        writeExit(0);
       }
 
     } catch (err) {
       const msg = (err as Error)?.message ?? String(err);
       log(`Claude TUI error: ${msg}`);
-      _evictClient(root);  // kill stale process; next task gets a fresh client
-      try { fs.appendFileSync(stdoutFile, `\n[Error: ${msg}]\n`, 'utf8'); } catch { /* ignore */ }
-      const code = _cancelRequested.has(root) ? CANCELLED_EXIT_CODE : 1;
-      try { fs.writeFileSync(exitFile, `${code}\n`, 'utf8'); } catch { /* ignore */ }
+      if (current()) {
+        _evictClient(root);  // kill stale process; next task gets a fresh client
+        try { fs.appendFileSync(stdoutFile, `\n[Error: ${msg}]\n`, 'utf8'); } catch { /* ignore */ }
+        writeExit(_cancelRequested.has(root) ? CANCELLED_EXIT_CODE : 1);
+      }
     } finally {
-      _busyRoots.delete(root);
+      if (current()) {
+        _busyRoots.delete(root);
+        _forceEnd.delete(root);
+      }
     }
   })();
 }
@@ -378,19 +412,35 @@ export async function cancelClaudeTui(root: string, log: (msg: string) => void, 
   try {
     if (!_busyRoots.has(root)) { return true; }
     const graceMs = opts.graceMs ?? cancelGraceMs();
+    // Everything below is bounded by graceMs + CANCEL_ESCALATION_MS (< the loop's
+    // cancel timeout) and scoped to THIS turn's generation (A13).
+    const budget = cancelBudget(graceMs);
+    const gen = _turnGen.get(root);
+    const sameTurn = (): boolean => _turnGen.get(root) === gen;
+    const ended = (): boolean => !_busyRoots.has(root) || !sameTurn();
     _cancelRequested.add(root);
     const client = _clients.get(root);
     if (client && typeof client.interruptTurn === 'function') {
       log('Claude TUI: interrupting the in-flight turn (stream-json interrupt)');
-      await withTimeout(client.interruptTurn().then(() => true), 5000, false);
+      await withTimeout(client.interruptTurn().then(() => true), Math.min(5000, budget.graceLeft()), false);
     }
-    if (await waitUntil(() => !_busyRoots.has(root), graceMs)) { return true; }
+    if (await waitUntil(ended, budget.graceLeft())) { return true; }
     log(`Claude TUI: turn still running ${Math.round(graceMs / 1000)}s after the interrupt — killing the client (session id kept for resume)`);
     const c = _clients.get(root);
-    const proc = c?.raw.process as { pid?: number } | undefined;
-    if (proc && typeof proc.pid === 'number') { try { killProcessTree(proc.pid); } catch { /* ignore */ } }
-    _evictClient(root);
-    return await waitUntil(() => !_busyRoots.has(root), 5000);
+    if (c && c === client) {
+      const proc = c.raw.process as { pid?: number } | undefined;
+      if (proc && typeof proc.pid === 'number') { try { killProcessTree(proc.pid); } catch { /* ignore */ } }
+      _evictClient(root);
+    }
+    if (await waitUntil(ended, Math.min(1500, budget.left()))) { return true; }
+    // The killed client's update stream never closed: the turn would stay "busy"
+    // until some inactivity timeout. End THIS turn here (cancelled exit code,
+    // busy cleared) and abandon it, so its late unwind cannot touch the next turn.
+    if (sameTurn()) {
+      log('Claude TUI: the killed turn did not unwind — ending it as cancelled');
+      try { _forceEnd.get(root)?.(); } catch { /* ignore */ }
+    }
+    return ended();
   } catch (err) {
     try { log(`Claude TUI: cancel failed: ${(err as Error)?.message ?? err}`); } catch { /* ignore */ }
     return false;

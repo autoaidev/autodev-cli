@@ -105,7 +105,32 @@ try {
     rl.writeHarnessDiscovery(root, disc(child.pid, '1'));
     assert.deepEqual(rl.checkRootLock(root), { locked: false });
     assert.equal(rl.isLiveHarness({ pid: child.pid, pidStart: '1' }), false);
-    assert.equal(rl.isLiveHarness({ pid: child.pid, pidStart: null }), true, 'no recorded identity → liveness only');
+    assert.equal(rl.isLiveHarness({ pid: child.pid, pidStart: null }), false, 'linux: no recorded identity → stale (B7)');
+    assert.equal(rl.isLiveHarness({ pid: child.pid, pidStart: rl.processIdentity(child.pid) }), true, 'matching identity → live');
+  });
+
+  await ok('B7: pid ≤ 1 is never a live owner; identity-less harness.json does not lock a linux root', async () => {
+    assert.equal(rl.isLiveHarness({ pid: 1, pidStart: null }), false, 'pid 1 (init, EPERM-alive) is not an owner');
+    assert.equal(rl.isLiveHarness({ pid: 1, pidStart: rl.processIdentity(1) }), false, 'pid 1 even with its identity');
+    assert.equal(rl.isLiveHarness({ pid: 0 }), false);
+    const root = mkRoot('pid1');
+    fs.mkdirSync(path.join(root, '.autodev'), { recursive: true });
+    fs.writeFileSync(rl.harnessDiscoveryPath(root), JSON.stringify({ v: 1, pid: 1 }));
+    assert.deepEqual(rl.checkRootLock(root), { locked: false }, '{"v":1,"pid":1} does not lock the root');
+    if (process.platform === 'linux') {
+      const r2 = mkRoot('noident');
+      fs.mkdirSync(path.join(r2, '.autodev'), { recursive: true });
+      fs.writeFileSync(rl.harnessDiscoveryPath(r2), JSON.stringify({ v: 1, pid: child.pid }));
+      assert.deepEqual(rl.checkRootLock(r2), { locked: false }, 'live pid without pidStart → stale on linux');
+    }
+  });
+
+  await ok('B7: registerHarness fills a missing pidStart from the live process', async () => {
+    rl.registerHarness({ root: path.join(TMP, 'autoident'), pid: process.pid, pidStart: null, port: 5, socket: null });
+    const e = rl.listLiveHarnesses().find((x) => x.root === path.resolve(path.join(TMP, 'autoident')));
+    assert.ok(e, 'entry kept (not pruned as identity-less)');
+    if (process.platform === 'linux') { assert.equal(e.pidStart, rl.processIdentity(process.pid)); }
+    rl.unregisterHarness(path.join(TMP, 'autoident'), process.pid);
   });
 
   await ok('checkRootLock: harness.json naming us → unlocked (we own it)', async () => {

@@ -298,7 +298,8 @@ await ok('hook line stamped by a child during A, tailed after B started → task
     await waitFor(() => h.bus.currentTurn?.task_id === B, 15000, 'B turn open');
     assert.strictEqual(fs.readFileSync(path.join(L.root, 'child-ready'), 'utf8'), A, 'child stamped task A');
     const ct = JSON.parse(fs.readFileSync(path.join(L.root, '.autodev', 'current-turn.json'), 'utf8'));
-    assert.deepStrictEqual(ct, { task_id: B, turn_id: 't-1' }, 'one writer, loop format');
+    assert.deepStrictEqual({ task_id: ct.task_id, turn_id: ct.turn_id }, { task_id: B, turn_id: 't-1' }, 'one writer, loop format');
+    assert.strictEqual(ct.pid, process.pid, 'current-turn.json names its writer (B3)');
     fs.writeFileSync(path.join(L.root, 'child-go'), '1');
     await waitFor(() => events.some((e) => e.type === 'tool.started' && e.data.call_id === 'child-call-1'), 5000, 'tailed line');
     const ev = events.find((e) => e.type === 'tool.started' && e.data.call_id === 'child-call-1');

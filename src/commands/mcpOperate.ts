@@ -1120,8 +1120,8 @@ export function mcpOperateCommand(program: Command): void {
                 // busy — the exact noise operate.sh avoids. The high-value signal
                 // is the session's NATIVE tools (Edit/Bash/Read/Write/…), which a
                 // free-form VS Code session uses and the office otherwise never sees.
-                const toolName = (ev['tool_name'] as string) || '';
-                if (toolName.startsWith('mcp__')) { continue; }
+                // (and reasoning lines — see isOperateForwardableHook).
+                if (!isOperateForwardableHook(ev)) { continue; }
                 ev._session_name = sessionNameForHooks;   // so the office can label it
                 // Redact secrets from the whole hook object (tool_input.command,
                 // tool_response, file contents, …) before it leaves the machine.
@@ -1768,4 +1768,22 @@ export function mcpOperateCommand(program: Command): void {
         rl.on('close', () => { closed = true; maybeExit(); });
       }
     });
+}
+
+/**
+ * Should the mcp-operate bridge forward this hooks-events.jsonl line to the
+ * office? Not for:
+ *   - MCP tool calls (`mcp__*`): the office already logs the office-MCP tools it
+ *     serves, and poll tools would spam the Events tab;
+ *   - reasoning (`AgentThought` / event_type `thinking`, emitted only with
+ *     AUTODEV_ACP_THOUGHTS=1): the office has never shown model reasoning, and
+ *     the opt-in is for harness clients (Q4), not the office feed (B8).
+ */
+export function isOperateForwardableHook(ev: Record<string, unknown>): boolean {
+  const toolName = typeof ev['tool_name'] === 'string' ? ev['tool_name'] : '';
+  if (toolName.startsWith('mcp__')) { return false; }
+  const name = (typeof ev['hook_event_name'] === 'string' && ev['hook_event_name'])
+    || (typeof ev['hook'] === 'string' && ev['hook']) || '';
+  if (name === 'AgentThought' || ev['event_type'] === 'thinking') { return false; }
+  return true;
 }

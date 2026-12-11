@@ -205,3 +205,38 @@ export interface HarnessDiscovery {
   provider: string;
   root: string;
 }
+
+/** ask_user prompt lifecycle (§3.3 `/v1/prompts`, §4.4 `prompt.*`). */
+export type PromptState = 'pending' | 'answered' | 'expired';
+
+/** Who answered a prompt / sent a steer. Always set by the server, never by a client. */
+export type ActorOrigin = 'harness' | 'office' | 'todo';
+
+/** §3.3 — an ask_user request awaiting (or holding) an answer. */
+export interface Prompt {
+  id: string;
+  /** The task it was asked from (null when no task was running). */
+  task_id: string | null;
+  question: string;
+  options: string[];
+  allow_other: boolean;
+  multi_select: boolean;
+  /** Optional multi-step wizard payload (passed through, bounded). */
+  steps?: unknown[];
+  state: PromptState;
+  answers: string[] | null;
+  /** Who answered (server-set). */
+  by: ActorOrigin | null;
+  created_at: string;
+  answered_at: string | null;
+}
+
+/** `/v1/tasks/:id/steer` response body (`steer`). */
+export interface SteerAccepted extends SteerReceipt {
+  mode: 'queue' | 'interrupt';
+  task_id: string;
+  /** Server-set origin of the steer. */
+  from: ActorOrigin;
+  /** True when an idempotency_key repeat returned the earlier receipt. */
+  duplicate: boolean;
+}

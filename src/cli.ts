@@ -21,6 +21,7 @@ import { mcpCommand } from './commands/mcp';
 import { killTreeCommand } from './commands/killTree';
 import { leaderStopCommand } from './commands/leaderStop';
 import { grokKeepaliveCommand } from './commands/grokKeepalive';
+import { harnessCommand } from './commands/harness';
 import { applyWsUrl, applySetupUrl } from './connect';
 import { log } from './logger';
 
@@ -115,6 +116,7 @@ mcpCommand(program);
 killTreeCommand(program);
 leaderStopCommand(program);
 grokKeepaliveCommand(program);
+harnessCommand(program);
 
 program.parseAsync(process.argv).catch((err: unknown) => {
   console.error((err as Error).message);

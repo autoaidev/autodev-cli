@@ -48,6 +48,8 @@ export interface LoopStartOptions {
    * Not called when the engine is disabled (AUTODEV_HARNESS_ENGINE=0).
    */
   onHarness?: (h: HarnessHandle) => void;
+  /** Run without any office binding (in memory; settings.json untouched). `harness serve --no-office`. */
+  noOffice?: boolean;
 }
 
 class LoopApi {
@@ -70,6 +72,7 @@ class LoopApi {
     const callbacks: LoopCallbacks = {
       ...(options.todoPath ? { todoPath: options.todoPath } : {}),
       ...(options.onHarness ? { onHarness: options.onHarness } : {}),
+      ...(options.noOffice ? { noOffice: true } : {}),
       workspaceRoot: root,
       fileWatcher: new NodeFileWatcher(),
       // The per-turn CLI launcher: the cancel fallback (`killActive()`) when the
@@ -114,6 +117,15 @@ class LoopApi {
 
   /** Notified each time a start() creates the harness engine. Returns an unsubscribe fn. */
   onHarness(listener: (h: HarnessHandle) => void): () => void { return this._runner.onHarness(listener); }
+
+  /** Stop picking new tasks at the next turn boundary (harness pause). */
+  pause(reason?: string): void { this._runner.pause(reason); }
+
+  /** Undo pause() (also resumes a rate-limit / reauth pause). */
+  resume(): void { this._runner.resume(); }
+
+  /** True while a pause is requested or in effect. */
+  get pauseRequested(): boolean { return this._runner.pauseRequested; }
 
   stop(): void {
     this._runner.stop();

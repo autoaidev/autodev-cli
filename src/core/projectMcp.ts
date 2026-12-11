@@ -12,10 +12,13 @@ import { writeFileSecure } from './secureFile';
 //
 // To distinguish user-managed from autodev-managed (built-in) entries we tag
 // them with `_meta.kind`:
-//   - "user"    — added through the sidebar form; survives user edits
-//   - "builtin" — pushed by ConfigManager.syncProjectMcpServers (defaults)
+//   - "user"    — added through the sidebar form / `autodev mcp add`; survives syncs
+//   - "builtin" — pushed by ConfigManager.syncProjectMcpServers (the core defaults
+//                 + pixel-office); replaced wholesale on every sync
 // Untagged entries are treated as user entries (they pre-existed in .mcp.json
-// before this refactor).
+// before this refactor). A user entry can't take a built-in's name: the sync
+// drops user-tagged core names and overwrites pixel-office, so `autodev mcp add`
+// refuses those names.
 // ---------------------------------------------------------------------------
 
 export interface McpJsonEntry {
@@ -23,7 +26,7 @@ export interface McpJsonEntry {
   command?: string;
   args?: string[];
   env?: Record<string, string>;
-  /** Remote MCP transport. Present for HTTP/SSE servers (e.g. the pixel-office A2A server). */
+  /** Remote MCP transport. Present for HTTP/SSE servers (e.g. SyntheticMem). pixel-office is stdio (`autodev mcp-operate`). */
   type?: 'stdio' | 'http' | 'sse';
   /** Remote MCP endpoint URL (when type is http/sse). */
   url?: string;
@@ -198,8 +201,8 @@ function _writeAll(root: string, entries: McpJsonEntries): void {
   cfg.mcpServers = enabled;
   const dir = path.dirname(f);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  // .mcp.json carries the pixel-office A2A bearer token (remote MCP
-  // Authorization header) — write owner-only.
+  // .mcp.json can carry credentials of user entries (remote MCP Authorization
+  // headers, stdio env) — write owner-only.
   writeFileSecure(f, JSON.stringify(cfg, null, 2) + '\n');
 
   const df = _disabledFile(root);
@@ -291,7 +294,7 @@ export function removeProjectUserMcp(root: string, name: string): boolean {
  * regress: after it runs, `.mcp.json` ⊇ the grok/effective set, all enabled.
  *
  * MERGE, never clobber: an existing entry keeps its command/url/headers/env/_meta
- * (so A2A bearer tokens and credentials survive) — we only ADD a missing server or
+ * (so bearer tokens, env and other credentials survive) — we only ADD a missing server or
  * FLIP a present-but-disabled one back to enabled (it is in the enabled/effective
  * set). `builtinNames` decides the `_meta.kind` tag for a freshly-added entry so the
  * sidebar can still tell builtin from user.

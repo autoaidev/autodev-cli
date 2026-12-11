@@ -1,5 +1,6 @@
 import { Command } from 'commander';
 import { runHarnessServe, type HarnessServeOptions } from '../harness/serve';
+import { registerHarnessClientCommands } from './harnessClient';
 
 // ---------------------------------------------------------------------------
 // `autodev harness …` — the harness API (docs/HARNESS-API-PLAN.md §3.1).
@@ -29,4 +30,6 @@ export function harnessCommand(program: Command): void {
     .action(async (workspacePath: string | undefined, opts: HarnessServeOptions) => {
       await runHarnessServe(workspacePath, opts);
     });
+
+  registerHarnessClientCommands(harness);
 }

@@ -178,21 +178,15 @@ const EMITTED_TOOL_IDS_CAP = 8000;
 // the loop, so killing the loop (app Stop, `autodev stop`, SIGTERM) would otherwise
 // ORPHAN grok — it keeps running/burning tokens, its stale office presence makes the
 // agent look stuck ("Stopping…" forever), and orphans accumulate across restarts.
-// closeAllGrokTuiSessions() (defined below, hoisted) reaps every session this process
-// launched; it was previously only wired to SDK/extension shutdown, not the standalone
-// `autodev start` loop. A signal handler suppresses Node's default terminate, so we
-// re-exit after the sync cleanup; 'exit' is a backstop for other exit paths. No other
-// SIGTERM/SIGINT handler exists in the CLI, so taking the signal here is safe.
-let _grokShuttingDown = false;
-function _grokReapOnSignal(sig: NodeJS.Signals): void {
-  if (_grokShuttingDown) { return; }
-  _grokShuttingDown = true;
-  try { closeAllGrokTuiSessions(); } catch { /* best effort */ }
-  process.exit(sig === 'SIGINT' ? 130 : 143);
-}
+//
+// SIGINT/SIGTERM are NOT handled here. This module is imported by every CLI command,
+// and an import-time handler that called process.exit() pre-empted the loop's own
+// shutdown (no office offline notice, non-grok persistent sessions left open) and
+// `autodev office`'s child reaping. Signals now go through core/shutdown.ts, whose
+// loop step calls AutoDev.loop.closePersistent() → closeAllGrokTuiSessions(). The
+// 'exit' hook below stays as a synchronous backstop for any other exit path. It
+// reaps only what this process launched — never the detached leader/keepalive.
 try {
-  process.on('SIGTERM', () => _grokReapOnSignal('SIGTERM'));
-  process.on('SIGINT', () => _grokReapOnSignal('SIGINT'));
   process.on('exit', () => { try { closeAllGrokTuiSessions(); } catch { /* best effort */ } });
 } catch { /* handlers restricted in this env */ }
 

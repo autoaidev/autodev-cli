@@ -90,6 +90,23 @@ class LoopApi {
     this.closePersistent();
   }
 
+  /**
+   * Graceful, bounded shutdown — what `autodev start` runs on SIGINT/SIGTERM,
+   * office removal and parent death (via core/shutdown.ts). Stops the loop,
+   * closes every persistent provider session BEFORE the office connection goes
+   * away, flushes buffered steers, sends the offline notice and waits for it to
+   * flush. Only sessions this process holds are closed: a grok always-open
+   * leader/keepalive is detached and survives (the app reaps it with
+   * `autodev leader-stop` on a full teardown, never on a restart).
+   */
+  async shutdown(opts: { timeoutMs: number }): Promise<void> {
+    await this._runner.stopGracefully({
+      timeoutMs: opts.timeoutMs,
+      beforeDisconnect: () => this.closePersistent(),
+    });
+    this.closePersistent(); // idempotent — covers a loop that was never running
+  }
+
   /** Tear down every persistent provider server/session across all roots. */
   closePersistent(): void {
     try { closeAllOpencodeSdkClients(); } catch { /* ignore */ }

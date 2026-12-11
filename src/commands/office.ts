@@ -14,6 +14,7 @@ import { prepareOfficeDir, resolveOfficeLocation, safeSeg } from '../core/office
 import { mergeSettingsForRoot } from '../core/settingsLoader';
 import { redactSecrets, redactUrl } from '../core/redactSecrets';
 import { modelKeyForProvider, resolveRunnerProvider, runnerDefaultsFromConfig } from '../core/runnerDefaults';
+import { installShutdownSignals, onShutdown, shutdownTimeoutMs } from '../core/shutdown';
 
 // ---------------------------------------------------------------------------
 // `autodev office <slug>` — run a WHOLE office with one command.
@@ -397,18 +398,36 @@ export function officeCommand(program: Command): void {
         }
       };
 
-      // Graceful shutdown: SIGINT stops every spawned loop, then exits.
-      const shutdown = (): void => {
-        if (stopping) { process.exit(130); }
+      // Graceful shutdown (core/shutdown.ts): SIGINT every spawned loop BY PID so
+      // each runs its own graceful teardown (offline notice + provider close),
+      // wait for them to exit within the budget, then exit 130/143. Children
+      // still alive at the end are SIGKILLed so none is left orphaned. A second
+      // Ctrl+C force-exits immediately.
+      installShutdownSignals({
+        timeoutMs: shutdownTimeoutMs() + 2000, // each child has shutdownTimeoutMs() of its own
+        log: (m) => log.gray(m),
+      });
+      onShutdown('office loops', async (_reason, remainingMs) => {
         stopping = true;
-        log.warn(`\n⏹  Stopping ${children.size} office loop(s)…`);
-        for (const { child } of children.values()) {
+        const live = [...children.values()];
+        log.warn(`\n⏹  Stopping ${live.length} office loop(s)…`);
+        for (const { child } of live) {
           try { child.kill('SIGINT'); } catch { /* ignore */ }
         }
-        setTimeout(() => process.exit(0), 2000).unref();
-      };
-      process.on('SIGINT', shutdown);
-      process.on('SIGTERM', shutdown);
+        const exited = (c: ChildProcess): Promise<void> => (c.exitCode !== null || c.signalCode !== null)
+          ? Promise.resolve()
+          : new Promise((r) => c.once('exit', () => r()));
+        await Promise.race([
+          Promise.all(live.map(({ child }) => exited(child))),
+          new Promise((r) => setTimeout(r, Math.max(0, remainingMs - 250)).unref?.()),
+        ]);
+        for (const { child, name } of live) {
+          if (child.exitCode === null && child.signalCode === null) {
+            log.warn(`  ⏹ ${name} did not exit in time — killing it.`);
+            try { child.kill('SIGKILL'); } catch { /* ignore */ }
+          }
+        }
+      });
 
       await poll(true);
       if (children.size === 0 && !watch) {

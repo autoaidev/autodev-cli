@@ -84,6 +84,11 @@ export class WebhookPoller {
     }
   }
 
+  /** Resolves once a destroy()ed WebSocket has flushed its last frames and closed. */
+  whenClosed(): Promise<void> {
+    return this._impl instanceof WebSocketPoller ? this._impl.whenClosed() : Promise.resolve();
+  }
+
   /**
    * Poll once for the next pending task and append it to TODO.md.
    * For WebSocket mode: always returns false (tasks arrive via push).

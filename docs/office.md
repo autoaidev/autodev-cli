@@ -67,8 +67,9 @@ What happens:
 Runner per character: `-p` > the character's provider > your `defaultProvider` >
 `claude-cli`. Model: `-m` > the character's model > your default model > the runner's own.
 
-Ctrl+C sends SIGINT to every loop and exits after 2 seconds; press it again to exit at
-once.
+Ctrl+C sends SIGINT to every loop, waits for each one's graceful shutdown (loops still
+running after `AUTODEV_SHUTDOWN_TIMEOUT_MS` + 2 s are killed), then exits; press it again
+to exit at once.
 
 ## Bind one workspace
 

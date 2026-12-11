@@ -184,6 +184,7 @@ without the marker is refused.
 | Var | Default | Meaning |
 |---|---|---|
 | `AUTODEV_EXIT_WITH_PARENT` | unset | Exit when the parent process dies (set by `office` and the desktop app) |
+| `AUTODEV_SHUTDOWN_TIMEOUT_MS` | `3000` | Budget for the graceful shutdown on Ctrl+C / SIGTERM / office removal (offline notice, provider sessions closed) before the process exits anyway |
 | `AUTODEV_MAX_NOPROGRESS_TURNS` | `3` | Consecutive turns with no TODO/workspace change before the task is flagged blocked (never marked done) |
 | `AUTODEV_DEBUG` | unset | Print the IDE launch command |
 

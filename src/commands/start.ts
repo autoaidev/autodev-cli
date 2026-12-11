@@ -11,6 +11,7 @@ import { clearUserStopped } from '../core/stopMarker';
 import { hasExplicitSetting, loadSettingsForRoot } from '../core/settingsLoader';
 import { loadUserConfig } from '../core/userConfig';
 import { modelKeyForProvider, registerRuntimeModel, resolveRunnerModel, resolveRunnerProvider, runnerDefaultsFromConfig } from '../core/runnerDefaults';
+import { installShutdownSignals, onShutdown, requestShutdown, shutdownTimeoutMs } from '../core/shutdown';
 
 const PROVIDERS = ['claude-cli', 'claude-tui', 'copilot-cli', 'copilot-sdk', 'opencode-cli', 'opencode-sdk', 'grok-cli', 'grok-tui', 'grok-acp', 'dummy'] as const;
 
@@ -57,12 +58,31 @@ export function startCommand(program: Command): void {
       // manual/app start.)
       clearUserStopped(cwd);
 
+      // ONE shutdown path for this process (core/shutdown.ts): Ctrl+C, SIGTERM,
+      // office removal, parent death and --once completion all run the same
+      // bounded teardown — stop the loop, close persistent provider sessions,
+      // flush buffered steers, send the office offline notice and let it flush —
+      // then exit. Signals exit 130/143; a second Ctrl+C force-exits at once.
+      // Budget: AUTODEV_SHUTDOWN_TIMEOUT_MS (default 3s, under the app's 4s kill).
+      const shutdownBudget = shutdownTimeoutMs();
+      installShutdownSignals({
+        timeoutMs: shutdownBudget,
+        log: (m) => log.gray(m),
+      });
+      onShutdown('task loop', async (reason, remainingMs) => {
+        log.warn(`\n⏹  Stopping task loop (${reason})…`);
+        await AutoDev.loop.shutdown({ timeoutMs: remainingMs });
+      });
+      // Backstop for any other exit path (e.g. a fatal error): close the
+      // persistent provider sessions synchronously. Idempotent.
+      process.on('exit', () => { try { AutoDev.loop.closePersistent(); } catch { /* best effort */ } });
+
       // Parent-death watchdog: when a manager spawns this loop and sets
       // AUTODEV_EXIT_WITH_PARENT=1 (the desktop app does), exit if that parent
       // process disappears — so closing, crashing, or force-quitting the app never
       // leaves an orphaned loop (and its provider subprocess) running as a stale
-      // session. SIGINT first for a graceful provider-cleanup shutdown, hard-exit
-      // as a fallback. Not armed for a plain terminal `autodev start`.
+      // session. Uses the shared graceful shutdown (bounded, then exit). Not armed
+      // for a plain terminal `autodev start`.
       if (process.env.AUTODEV_EXIT_WITH_PARENT) {
         const parentPid = process.ppid;
         const wd = setInterval(() => {
@@ -71,8 +91,7 @@ export function startCommand(program: Command): void {
           if (gone) {
             clearInterval(wd);
             process.stderr.write('\n[autodev] parent (app) exited — shutting the loop down to avoid a stale session.\n');
-            try { process.kill(process.pid, 'SIGINT'); } catch { /* ignore */ }
-            setTimeout(() => process.exit(0), 8000).unref?.();
+            void requestShutdown('parent exited', 0);
           }
         }, 4000);
         wd.unref?.();
@@ -153,19 +172,6 @@ export function startCommand(program: Command): void {
       log.plain('');
       log.gray('Press Ctrl+C to stop the loop gracefully.\n');
 
-      // Graceful shutdown on Ctrl+C. stop() closes the persistent SDK servers,
-      // but give cleanup a brief grace window to flush (webhook offline, file
-      // handles) then force-exit — otherwise a lingering timer/handle can keep
-      // the process alive. A second Ctrl+C exits immediately.
-      let stopping = false;
-      process.on('SIGINT', () => {
-        if (stopping) { process.exit(130); }
-        stopping = true;
-        log.warn('\n⏹  Stopping task loop…');
-        AutoDev.loop.stop();
-        setTimeout(() => process.exit(0), 1500).unref();
-      });
-
       // Backstop: an unexpected throw or rejection anywhere in the loop (a
       // hostile WS frame, an I/O error) must not take the whole agent offline
       // requiring a manual respawn. Log and keep the process alive so it stays
@@ -186,18 +192,16 @@ export function startCommand(program: Command): void {
           log: log.auto,
           // The office deleted this character (agent_removed frame). The loop has
           // already written .autodev/stopped (so no supervisor/app resurrects it)
-          // and stopped reconnecting — now shut down EXACTLY like Ctrl+C / the
-          // parent-death watchdog: SIGINT ourselves (loop.stop + persistent
-          // provider reap + grok-tui reap), hard-exit as a fallback.
+          // and stopped reconnecting — now run the SAME graceful shutdown as
+          // Ctrl+C (loop stop + persistent provider close + flush), exit 0.
           onRemovedFromOffice: (reason: string) => {
             log.warn(`\n⏹  This character was removed from the office (${reason}) — shutting the loop down (workspace kept).`);
-            try { process.kill(process.pid, 'SIGINT'); } catch { /* ignore */ }
-            setTimeout(() => process.exit(0), 8000).unref?.();
+            void requestShutdown('removed from office', 0);
           },
         };
         await AutoDev.loop.start(options);
         log.success('\n✅ Task loop finished.');
-        if (opts.once) { process.exit(0); }
+        if (opts.once) { await requestShutdown('--once complete', 0); }
       } catch (err: unknown) {
         log.error(`Loop error: ${(err as Error).message}`);
         process.exit(1);

@@ -69,7 +69,22 @@ export class WebhookClient {
       'User-Agent': 'AutoDev-VSCode/1.0',
     };
     if (this.apiKey) { headers['Authorization'] = `Bearer ${this.apiKey}`; }
-    postJson(httpUrl, body, headers).catch(() => {});
+    const p: Promise<void> = postJson(httpUrl, body, headers).catch(() => {}).finally(() => { this._inflight.delete(p); });
+    this._inflight.add(p);
+  }
+
+  /** HTTP-fallback POSTs still in flight (the WS path has its own flush). */
+  private readonly _inflight = new Set<Promise<void>>();
+
+  /** Wait (bounded) for in-flight HTTP-fallback POSTs — e.g. agent_offline on shutdown. */
+  async flush(timeoutMs: number): Promise<void> {
+    if (!this._inflight.size) { return; }
+    let t: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.all([...this._inflight]),
+      new Promise<void>((r) => { t = setTimeout(r, Math.max(0, timeoutMs)); t.unref?.(); }),
+    ]);
+    if (t) { clearTimeout(t); }
   }
 
   private toStreamResponse(event: WebhookEvent, payload: Record<string, unknown>): unknown {

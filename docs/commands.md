@@ -90,7 +90,12 @@ autodev init . --git --file-browser
 ### `autodev start [path]`
 
 Run the autonomous task loop: take the first `- [ ]` task under `## Todo` in `TODO.md`,
-drive the provider until the task is checked off, repeat. Ctrl+C stops it.
+drive the provider until the task is checked off, repeat. Ctrl+C (or SIGTERM) stops it
+gracefully: the loop stops, persistent provider sessions close, steers waiting for the next
+turn are written to `TODO.md`, and the office gets the offline notice, all within
+`AUTODEV_SHUTDOWN_TIMEOUT_MS` (default 3 s). It then exits with code 130 (SIGINT) or
+143 (SIGTERM). A second Ctrl+C exits immediately. Being removed from the office runs
+the same shutdown and exits 0.
 
 | Flag | Default | Effect |
 |---|---|---|
@@ -232,8 +237,9 @@ The leader step never stops the launch; a failure (not the owner, an older serve
 warning and the office runs without one. The leader is marked with `★` in the output. See
 [office.md](office.md#the-leader-agent).
 
-Ctrl+C sends SIGINT to every loop and exits after 2 seconds; a second Ctrl+C exits
-immediately (code 130).
+Ctrl+C sends SIGINT to every loop, waits for each one's graceful shutdown (loops
+still running after `AUTODEV_SHUTDOWN_TIMEOUT_MS` + 2 s are killed), then exits; a second
+Ctrl+C exits immediately (code 130).
 
 ```bash
 autodev office my-team

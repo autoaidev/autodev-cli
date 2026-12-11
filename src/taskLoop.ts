@@ -994,6 +994,11 @@ export class TaskLoopRunner {
       callbacks.log(`Task loop error: ${msg}`);
     }
 
+    // A graceful shutdown (stopGracefully) is still closing providers and flushing
+    // buffered steers over the live WS — hold the network teardown below until it
+    // is done (it always releases the gate, bounded by its own deadline).
+    if (this._shutdownGate) { await this._shutdownGate; }
+
     const elapsed = Math.round((Date.now() - this._loopStartTime) / 1000);
     this._notifyWebhook('loop_complete', {
       total:     this._completedCount + this._failedCount,
@@ -1052,7 +1057,72 @@ export class TaskLoopRunner {
   get removedFromOffice(): boolean { return this._removedFromOffice; }
 
   stop(): void {
-    if (this._state !== 'running' && this._state !== 'paused') { return; }
+    if (!this._beginStop()) { return; }
+    this._disconnectOnStop();
+  }
+
+  /** Released by stopGracefully once providers are closed and steers flushed. */
+  private _shutdownGate: Promise<void> | null = null;
+  /** Close-flush of the most recently torn-down office socket. */
+  private _pollerClosed: Promise<void> = Promise.resolve();
+
+  /**
+   * The ONE graceful shutdown (Ctrl+C, SIGTERM, office removal, parent death):
+   *   1. stop the loop (no new turns; abort the in-progress wait),
+   *   2. `beforeDisconnect` — the host closes persistent provider sessions, so
+   *      nothing is still rewriting TODO.md,
+   *   3. flush steers buffered for the next turn boundary into TODO.md and ack
+   *      them over the still-open socket,
+   *   4. let the run loop finish its own cleanup (loop_complete + agent_offline,
+   *      then a graceful WS close that flushes those frames),
+   *   5. wait — bounded by `timeoutMs` — for the socket and any HTTP webhook POSTs.
+   * Durable ACP steers need nothing here: they are on disk before they are acked
+   * and a torn-down turn leaves them queued (.autodev/pending-steers.jsonl).
+   */
+  async stopGracefully(opts: { timeoutMs: number; beforeDisconnect?: () => void | Promise<void> }): Promise<void> {
+    const deadline = Date.now() + Math.max(0, opts.timeoutMs);
+    const left = (): number => Math.max(0, deadline - Date.now());
+    const bounded = async (p: Promise<unknown>, ms: number): Promise<void> => {
+      let t: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([p.catch(() => {}), new Promise<void>((r) => { t = setTimeout(r, ms); t.unref?.(); })]);
+      if (t) { clearTimeout(t); }
+    };
+    let release: () => void = () => {};
+    const active = this._state === 'running' || this._state === 'paused';
+    if (active) { this._shutdownGate = new Promise<void>((r) => { release = r; }); }
+    try {
+      if (active) { this._beginStop(); }
+      try { await bounded(Promise.resolve().then(() => opts.beforeDisconnect?.()), left()); }
+      catch (e) { this._cb?.log(`Shutdown: closing provider sessions failed: ${e instanceof Error ? e.message : String(e)}`); }
+      if (active) {
+        const todoPath = this._settings?.todoPath || (this._workspaceRoot ? path.join(this._workspaceRoot, 'TODO.md') : '');
+        if (todoPath && this._pendingSteers.length) {
+          const n = this._pendingSteers.length;
+          await bounded(this._drainPendingSteers(todoPath), left());
+          this._cb?.log(`Shutdown: flushed ${n} buffered steer(s) into TODO.md`);
+        }
+      }
+    } finally {
+      this._shutdownGate = null;
+      release();
+    }
+    if (!active) {
+      await bounded(this._pollerClosed, left());
+      return;
+    }
+    // Let the run loop's tail send loop_complete + agent_offline and close the
+    // socket itself; if it is wedged, do the network part here so the office
+    // still hears we went offline. Keep a slice of the budget for the flush.
+    const reserve = Math.min(1000, Math.floor(opts.timeoutMs / 3));
+    const webhook = this._webhook;
+    while (this._state !== 'idle' && left() > reserve) { await new Promise((r) => setTimeout(r, 25)); }
+    if (this._state !== 'idle') { this._disconnectOnStop(); }
+    await bounded(Promise.all([this._pollerClosed, webhook?.flush(left()) ?? Promise.resolve()]), left());
+  }
+
+  /** Phase 1 of a stop: no more turns, unblock every wait. False when not running. */
+  private _beginStop(): boolean {
+    if (this._state !== 'running' && this._state !== 'paused') { return false; }
     this._setState('stopping');
     this._retryScheduler.clear();
     this._resumeAt = undefined;
@@ -1068,12 +1138,19 @@ export class TaskLoopRunner {
     this._idleSleepWake = null;
     w?.();
     this._disposeWatcher();
-    this._stopPollers();
     // Abort any in-progress task wait immediately
     this._taskCompletionAbort?.();
     this._taskCompletionAbort = null;
+    this._cb?.log('Task loop stop requested…');
+    return true;
+  }
+
+  /** Phase 2 of a stop: tell the office we're offline, THEN drop the connection. */
+  private _disconnectOnStop(): void {
     // Notify Pixel Office / webhook immediately — don't wait for the _runLoop
     // finally block which may never fire if the WS disconnects before cleanup.
+    // This MUST precede _stopPollers(): once the socket is torn down, frames are
+    // only queued for a reconnect that never comes (the notice used to be lost).
     this._notifyWebhook('agent_offline', {
       workDir:   this._workspaceRoot,
       gitRepo:   this._gitRepo,
@@ -1081,7 +1158,7 @@ export class TaskLoopRunner {
     });
     // Send discord goodbye right now (don't wait for cleanup path)
     this._notifyDiscord('⛔ AutoDev loop stopped');
-    this._cb?.log('Task loop stop requested…');
+    this._stopPollers();
   }
 
   /**
@@ -1955,8 +2032,11 @@ export class TaskLoopRunner {
   private _stopPollers(): void {
     for (const id of this._pollerIntervals) { clearInterval(id); }
     this._pollerIntervals = [];
-    // Tear down any persistent WebSocket connection
-    if (this._webhookPoller) { this._webhookPoller.destroy(); }
+    // Tear down any persistent WebSocket connection (graceful: queued frames flush)
+    if (this._webhookPoller) {
+      this._webhookPoller.destroy();
+      this._pollerClosed = this._webhookPoller.whenClosed();
+    }
   }
 
   private async _runLoop(todoPath: string, settings: AutodevSettings): Promise<void> {

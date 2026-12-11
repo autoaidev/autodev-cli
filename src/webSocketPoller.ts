@@ -241,6 +241,14 @@ export class WebSocketPoller {
     this._rdpManager.stopAll();
     if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
     this._closeSocket();
+    // Release the duplicate-loop guard lock if it is ours, so a restart (or the
+    // MCP bridge) never has to wait out a lock left by a loop that exited cleanly.
+    try {
+      if (this._presenceLockPath && fs.existsSync(this._presenceLockPath)) {
+        const lock = JSON.parse(fs.readFileSync(this._presenceLockPath, 'utf8')) as { pid?: number };
+        if (lock?.pid === process.pid) { this._clearPresenceLock(); }
+      }
+    } catch { /* unreadable lock → leave it; the guard ignores stale/dead-pid locks */ }
   }
 
   /**
@@ -365,15 +373,41 @@ export class WebSocketPoller {
   }
 
   private _closeSocket(): void {
-    if (this._socket) {
-      try {
-        // Send WebSocket close frame (opcode 0x8, masked, zero-length payload)
-        const mask = crypto.randomBytes(4);
-        this._socket.write(Buffer.from([0x88, 0x80, mask[0], mask[1], mask[2], mask[3]]));
-      } catch { /* ignore */ }
-      this._socket.destroy();
-      this._socket = null;
-    }
+    const sock = this._socket;
+    if (!sock) { return; }
+    this._socket = null;
+    this._connected = false;
+    // Detach the reconnect listeners — this is a deliberate close.
+    sock.removeAllListeners('data');
+    sock.removeAllListeners('close');
+    sock.removeAllListeners('error');
+    sock.on('error', () => { /* closing anyway */ });
+    try {
+      // Send WebSocket close frame (opcode 0x8, masked, zero-length payload)
+      const mask = crypto.randomBytes(4);
+      sock.write(Buffer.from([0x88, 0x80, mask[0], mask[1], mask[2], mask[3]]));
+    } catch { /* ignore */ }
+    // end() (not destroy()) so frames written just before — the agent_offline
+    // notice on shutdown — are flushed to the kernel before the socket goes away.
+    // destroy() discarded anything still buffered. Bounded: a peer that never
+    // drains can't keep the process alive.
+    this._closing = new Promise<void>((resolve) => {
+      let done = false;
+      const finish = (): void => { if (done) { return; } done = true; clearTimeout(t); try { sock.destroy(); } catch { /* ignore */ } resolve(); };
+      const t = setTimeout(finish, WebSocketPoller.CLOSE_FLUSH_MS);
+      t.unref?.();
+      sock.once('close', finish);
+      try { sock.end(finish); } catch { finish(); }
+    });
+  }
+
+  /** Max time a deliberate close waits for queued frames to flush. */
+  private static readonly CLOSE_FLUSH_MS = 1500;
+  private _closing: Promise<void> | null = null;
+
+  /** Resolves once a deliberate close has flushed and released the socket. */
+  whenClosed(): Promise<void> {
+    return this._closing ?? Promise.resolve();
   }
 
   private _scheduleReconnect(): void {

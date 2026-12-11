@@ -1,5 +1,5 @@
 import { appendTask, appendTaskIfAbsent, resetToTodo, resetAllInProgress, markDone, markInProgress, Task,
-    insertTaskAtHead, markCancelled, moveTaskToFailed, assignTaskId, requeueUncheckedTerminalLines, RequeuedLine } from './todo';
+    insertTaskAtHead, markCancelled, moveTaskToFailed, assignTaskId, requeueUncheckedTerminalLines, RequeuedLine, RequeueOptions } from './todo';
 
 /**
  * Serialises all mutating TODO.md operations so concurrent callers
@@ -75,8 +75,8 @@ class TodoWriteManager {
     }
 
     /** Re-queue cancelled / failed lines the user un-checked (todo.ts documents the rule). */
-    requeueUnchecked(filePath: string): Promise<RequeuedLine[]> {
-        return this._enqueue(filePath, () => requeueUncheckedTerminalLines(filePath));
+    requeueUnchecked(filePath: string, opts: RequeueOptions = {}): Promise<RequeuedLine[]> {
+        return this._enqueue(filePath, () => requeueUncheckedTerminalLines(filePath, opts));
     }
 
     /** Move a [ ] task to [~] in-progress (used to flag a provider hard-failure

@@ -259,9 +259,21 @@ await ok('A5: a failed id write-back dispatches the task WITHOUT an id (no in-me
   const r = new TaskLoopRunner();
   r._workspaceRoot = tmpDir();
   r._cb = { log: () => {} };
+  // The line is gone (closed under us) → null: skip it this iteration.
   const t = { status: 'todo', text: 'x', line: 1 };
-  const out = await r._ensureTaskId(path.join(r._workspaceRoot, 'missing-TODO.md'), t, [t]);
-  assert.equal(out.id, undefined);
+  assert.equal(await r._ensureTaskId(path.join(r._workspaceRoot, 'missing-TODO.md'), t, [t]), null);
+  // The line is still open but the write fails (locked file) → dispatched WITHOUT an id.
+  const p = path.join(r._workspaceRoot, 'TODO.md');
+  fs.writeFileSync(p, '- [ ] x\n');
+  const { todoWriter } = require('../out/todoWriteManager.js');
+  const orig = todoWriter.assignId;
+  todoWriter.assignId = async () => false;
+  try {
+    const [line] = todo.parseTodo(p);
+    const out = await r._ensureTaskId(p, line, [line]);
+    assert.equal(out.id, undefined);
+    assert.equal(out.text, 'x');
+  } finally { todoWriter.assignId = orig; }
 });
 
 // ── A6 ────────────────────────────────────────────────────────────────────────
@@ -274,7 +286,9 @@ await ok('A6: re-queue rule — an un-checked (cancelled) line gets a fresh id, 
     `- [x] 2026-12-01 [${W}] stays cancelled (cancelled)`,
     '',
   ].join('\n'));
-  const res = todo.requeueUncheckedTerminalLines(p, () => 'task-2026-12-11-ffffff');
+  // Evidence: the dated form always; for the undated failed line the caller says it knows Y failed.
+  const accept = (c) => c.dated || (c.kind === 'failed' && c.id === Y);
+  const res = todo.requeueUncheckedTerminalLines(p, { mintId: () => 'task-2026-12-11-ffffff', accept });
   assert.deepEqual(res.map((r) => [r.kind, r.oldId, r.id, r.text]), [
     ['cancelled', X, 'task-2026-12-11-ffffff', 'redo this'],
     ['failed', Y, Y, 'fix it'],
@@ -286,7 +300,7 @@ await ok('A6: re-queue rule — an un-checked (cancelled) line gets a fresh id, 
     [undefined, 'todo', 'no id here (cancelled)'],
     [W, 'done', 'stays cancelled (cancelled)'],
   ]);
-  assert.deepEqual(todo.requeueUncheckedTerminalLines(p), [], 'idempotent');
+  assert.deepEqual(todo.requeueUncheckedTerminalLines(p, { accept }), [], 'idempotent');
 });
 
 await ok('A6: loop — un-checking a cancelled line re-queues it (fresh id) and runs it', async () => {
@@ -360,7 +374,7 @@ await ok('A9: prune keeps ## Failed lines, archives cancelled ones without count
   assert.ok(done.includes('really done') && done.includes('dropped (cancelled)') && !done.includes('broke'));
 });
 
-await ok('A9: a task in ## Failed keeps all_tasks_done from firing', async () => {
+await ok('A9 / round 2 #2: a task in ## Failed never blocks idle — all_tasks_done + agent_idle carry needs_attention', async () => {
   const F = ID(9901);
   const L = await startFakeLoop({
     todo: [`- [ ] [${F}] only task breaks`], settings: { maxProviderRetries: 0 }, behavior: (t) => t.hardFail(),
@@ -368,8 +382,22 @@ await ok('A9: a task in ## Failed keeps all_tasks_done from firing', async () =>
   try {
     await L.waitFor(() => L.events('task_fail', F).length === 1, 20000, 'failed');
     assert.ok(L.todoText().includes('## Failed'));
+    await L.waitFor(() => L.events('all_tasks_done').length === 1, 10000, 'all_tasks_done fires');
+    assert.equal(L.events('all_tasks_done')[0].p.needs_attention, 1);
+    assert.equal(L.events('agent_idle')[0].p.needs_attention, 1);
     await sleep(2500);
-    assert.equal(L.events('all_tasks_done').length, 0);
+    assert.equal(L.events('all_tasks_done').length, 1, 'once, not every interval');
+    assert.ok(!L.logs.some((l) => l.includes('No pending tasks — waiting')), 'no idle-poll spam');
+    assert.ok(L.todoText().includes(`[${F}] only task breaks (failed:`), 'still not archived');
+  } finally { await L.stop(); }
+});
+
+await ok('round 2 #2: a clean all-done frame carries no needs_attention field (unchanged frame)', async () => {
+  const L = await startFakeLoop({ todo: [`- [ ] [${ID(9902)}] fine`], behavior: (t) => t.done() });
+  try {
+    await L.waitFor(() => L.events('all_tasks_done').length === 1, 15000, 'all done');
+    assert.ok(!('needs_attention' in L.events('all_tasks_done')[0].p));
+    assert.ok(!('needs_attention' in L.events('agent_idle')[0].p));
   } finally { await L.stop(); }
 });
 
@@ -428,8 +456,9 @@ await ok('A12: interrupt whose cancel was not confirmed → steer delivered thro
   try {
     await L.waitFor(() => L.runner.currentTaskId === A && L.dispatches('stuck turn') === 1, 10000, 'A running');
     await L.runner.steer('please pivot', { mode: 'interrupt', onDelivered: () => { delivered = true; } });
-    await L.waitFor(() => accepted.some((e) => e.delivery === 'buffered'), 10000, 'queued instead of a skipped re-dispatch');
+    await L.waitFor(() => L.logs.some((l) => l.includes('delivering the steer as a queued steer instead')), 10000, 'queued instead of a skipped re-dispatch');
     assert.equal(L.dispatches('stuck turn'), 1, 'no re-dispatch onto the still-running CLI');
+    assert.equal(accepted.length, 1, 'round 2 #9: steer.accepted emitted once (by steer()), not again by the fallback');
     // The old turn finally finishes the task → turn boundary → the steer lands in TODO.md.
     const turn = L.turns[0];
     turn.done();
@@ -554,6 +583,175 @@ await ok('B2: one message copy at terminal, 8 KB persisted cap, usage does not a
   }
   assert.ok(Buffer.byteLength(r3.get(ids[0]).final_message) <= 8192, 'oldest trimmed');
   assert.equal(r3.get(ids[59]).final_message, big, 'newest full');
+});
+
+// ══ round 2 ══════════════════════════════════════════════════════════════════
+
+await ok('R2 #1: no evidence → a line whose text ends in "(cancelled)" is never rewritten; id-less dated line re-queued clean', async () => {
+  const X = ID(2101);
+  const p = tmpTodo([`- [ ] [${X}] Report on what got (cancelled)`, '- [ ] 2026-12-11 old idea (cancelled)', ''].join('\n'));
+  const res = todo.requeueUncheckedTerminalLines(p); // default: dated evidence only
+  assert.deepEqual(res.map((r) => [r.kind, r.oldId, r.id, r.text]), [['cancelled', undefined, undefined, 'old idea']]);
+  assert.deepEqual(todo.parseTodo(p).map((t) => [t.id, t.text]), [[X, 'Report on what got (cancelled)'], [undefined, 'old idea']]);
+});
+
+await ok('R2 #1: loop — an office task ending in "(cancelled)" (still verifier-tracked) runs once, untouched, no duplicate lines', async () => {
+  const X = ID(2102); const Y = ID(2103);
+  const L = await startFakeLoop({ todo: [`- [ ] [${Y}] plain note (cancelled)`], behavior: (t) => t.done() });
+  try {
+    await L.runner.enqueue('ship the item (cancelled)', { id: X, source: 'office', dbTaskId: X });
+    assert.ok(L.runner._enqueuer.isTracking(X));
+    await L.waitFor(() => L.events('task_done', X).length === 1 && L.events('task_done', Y).length === 1, 15000, 'both done');
+    assert.equal(L.events('task_done', X)[0].p.task.text, 'ship the item (cancelled)', 'label kept in the user text');
+    assert.equal(L.events('task_done', Y)[0].p.task.text, 'plain note (cancelled)');
+    L.runner._enqueuer.tick(); L.runner._enqueuer.tick();
+    await sleep(300);
+    assert.equal(L.todoText().split('ship the item').length - 1, 1, 'exactly one line');
+    assert.ok(!L.logs.some((l) => l.includes('Re-queued un-checked')));
+  } finally { await L.stop(); }
+});
+
+await ok('R2 #3: cancelling an id-less queued line by its adopted stable id tombstones + labels it; it never runs', async () => {
+  const A = ID(2301);
+  let release = false;
+  const L = await startFakeLoop({
+    todo: [`- [ ] [${A}] hold`, '- [ ] id-less queued line'],
+    behavior: async (t) => { if (t.label === 'hold') { while (!release) { await sleep(20); } } t.done(); },
+  });
+  try {
+    await waitFor(() => !!L.runner.harness && L.dispatches('hold') === 1, 10000, 'holding');
+    const h = L.runner.harness;
+    const lines = todo.parseTodo(L.todoPath);
+    const S = todo.stableIdForLine(lines, lines.find((t) => t.text === 'id-less queued line'), { salt: todo.stableIdSalt(L.root) });
+    assert.equal(h.registry.get(S)?.state, 'queued');
+    const res = await h.engine.cancel(S);
+    assert.equal(res.loop, 'cancelled', 'the loop found the line');
+    assert.equal(h.registry.get(S).state, 'cancelled');
+    assert.match(L.todoText(), new RegExp(`- \\[x\\] \\d{4}-\\d{2}-\\d{2} \\[${S}\\] id-less queued line \\(cancelled\\)`));
+    assert.equal(L.events('task_fail', S).length, 1);
+    release = true;
+    await L.waitFor(() => L.events('task_done', A).length === 1, 10000, 'A done');
+    await sleep(2000);
+    assert.equal(L.dispatches('id-less queued line'), 0, 'never dispatched');
+  } finally { release = true; await L.stop(); }
+});
+
+await ok('R2 #4: cancel during a reminder send — the reminder turn that starts later is stopped too', async () => {
+  const A = ID(2401);
+  let L;
+  L = await startFakeLoop({
+    todo: [`- [ ] [${A}] needs a reminder`],
+    sendDelayMs: 1500,
+    behavior: (t) => { if (!t.reminder) { t.exit(0); } }, // exits without marking → remind
+  });
+  try {
+    await L.waitFor(() => L.logs.some((l) => l.includes('CLI exited: reminding AI')), 20000, 'reminder send started');
+    const r = await L.runner.cancel(A);
+    await r.done;
+    const rem = L.turns.find((t) => t.reminder);
+    assert.ok(rem, 'the reminder turn started (after the cancel began)');
+    assert.equal(rem.aborted, true, 'and was cancelled by the finalizer');
+    assert.equal(L.line(A).text, 'needs a reminder (cancelled)');
+  } finally { await L.stop(); }
+});
+
+await ok('R2 #5: tombstones of ids archived in DONE.md survive the start-up prune; a queued cancel stops verifier delivery (+ ack)', async () => {
+  const ARCH = ID(2501); const GONE = ID(2502); const A = ID(2503); const X = ID(2504);
+  let release = false;
+  const L = await startFakeLoop({
+    todo: [`- [ ] [${A}] hold`],
+    files: {
+      'DONE.md': `# TODO Archive\n\n- [x] 2026-12-01 [${ARCH}] archived (cancelled)\n`,
+      '.autodev/harness/tombstones.json': JSON.stringify([{ id: ARCH, reason: 'x', at: '' }, { id: GONE, reason: 'x', at: '' }]),
+    },
+    behavior: async (t) => { if (t.label === 'hold') { while (!release) { await sleep(20); } } t.done(); },
+  });
+  try {
+    await waitFor(() => L.dispatches('hold') === 1, 10000, 'holding');
+    const ids = JSON.parse(fs.readFileSync(path.join(L.root, '.autodev', 'harness', 'tombstones.json'), 'utf8')).map((t) => t.id);
+    assert.deepEqual(ids, [ARCH]);
+    const acks = [];
+    L.runner._enqueuer.setAckSink((db) => acks.push(db));
+    await L.runner.enqueue('queued then cancelled', { id: X, dbTaskId: 'db-x' });
+    assert.ok(L.runner._enqueuer.isTracking(X));
+    const r = await L.runner.cancel(X);
+    assert.equal(r.state, 'cancelled');
+    assert.equal(L.runner._enqueuer.isTracking(X), false, 'verifier no longer delivers it');
+    assert.deepEqual(acks, ['db-x'], 'deferred office ack sent');
+  } finally { release = true; await L.stop(); }
+});
+
+await ok('R2 #6: _findLine prefers the open line over an older [x] with the same id', async () => {
+  const X = ID(2601);
+  const r = new TaskLoopRunner();
+  r._workspaceRoot = tmpDir();
+  const p = path.join(r._workspaceRoot, 'TODO.md');
+  fs.writeFileSync(p, `- [x] 2026-12-01 [${X}] old copy\n- [ ] [${X}] live copy\n`);
+  const line = r._findLine(p, X);
+  assert.equal(line.status, 'todo');
+  assert.equal(line.text, 'live copy');
+});
+
+await ok('R2 #7: registry adoption == the loop mapping (reserved ids bumped, no text match)', async () => {
+  const salt = 'e'.repeat(32);
+  const lines = todo.parseTodoContent('- [ ] dup\n- [ ] dup\n');
+  const reservedId = todo.stableTaskId('dup', 0, salt);
+  const reserved = (id) => id === reservedId;
+  const expected = todo.stableIdsForLines(lines, { salt, reserved });
+  assert.ok(!expected.includes(reservedId));
+  const r = new TaskRegistry({ persist: false, idSalt: salt, reservedId: reserved });
+  // A queued record with the same TEXT under another id must not capture a line.
+  r.submit({ text: 'dup', id: 'task-2026-12-11-0d0d0d', source: 'harness' });
+  const res = r.adoptFromTodo(lines);
+  assert.deepEqual(res.adopted.map((t) => t.id), expected);
+  const runner = new TaskLoopRunner();
+  runner._workspaceRoot = tmpDir();
+  runner._tombstones.add(todo.stableTaskId('dup', 0, todo.stableIdSalt(runner._workspaceRoot)), 'x');
+  const loopIds = runner._lineIds(lines);
+  assert.deepEqual(loopIds, todo.stableIdsForLines(lines, { salt: todo.stableIdSalt(runner._workspaceRoot), reserved: (id) => runner._tombstones.has(id) }));
+});
+
+await ok('R2 #8: a [x] … (failed: …) line reconciles to failed, not succeeded; todo.updated says failed / cancelled', async () => {
+  const F = ID(2801);
+  const r = new TaskRegistry({ persist: false });
+  r.submit({ text: 'boom', id: F, source: 'harness' });
+  r.adoptFromTodo(todo.parseTodoContent(`- [x] 2026-12-01 [${F}] boom (failed: stranded)`));
+  assert.equal(r.get(F).state, 'failed');
+  assert.equal(r.get(F).reason, 'stranded');
+  assert.notEqual(r.get(F).verified, true);
+  const L = await startFakeLoop({ todo: [], behavior: (t) => t.done() });
+  try {
+    await waitFor(() => !!L.runner.harness, 10000, 'engine');
+    fs.appendFileSync(L.todoPath, `- [x] 2026-12-01 [${ID(2802)}] broke (failed: stop_failure)\n- [x] 2026-12-01 [${ID(2803)}] dropped (cancelled)\n- [x] 2026-12-01 [${ID(2804)}] fine\n`);
+    const ev = L.runner.harness.engine.scanTodo();
+    const st = Object.fromEntries(ev.data.items.map((i) => [i.id, i.state]));
+    assert.deepEqual([st[ID(2802)], st[ID(2803)], st[ID(2804)]], ['failed', 'cancelled', 'completed']);
+  } finally { await L.stop(); }
+});
+
+await ok('R2 #9: _abandonCancel keeps an interrupt steer (TODO line + buffered ack); kill fallback when the cancel times out', async () => {
+  const r = new TaskLoopRunner();
+  r._workspaceRoot = tmpDir();
+  r._cb = { log: () => {} };
+  const p = path.join(r._workspaceRoot, 'TODO.md');
+  fs.writeFileSync(p, '## Todo\n');
+  const evs = [];
+  r.onSteerDelivered((e) => evs.push(e));
+  let delivered = false;
+  r._cancel = {
+    taskId: ID(2901), text: 't', reason: 'interrupted', done: Promise.resolve(true), finalized: Promise.resolve(),
+    resolveFinalized: () => {}, resume: { text: 'late steer', steerId: 's-1', onDelivered: () => { delivered = true; } },
+  };
+  await r._abandonCancel(p);
+  assert.ok(fs.readFileSync(p, 'utf8').includes('late steer'));
+  assert.equal(delivered, true);
+  assert.deepEqual(evs.map((e) => [e.id, e.delivery]), [['s-1', 'buffered']]);
+
+  let kills = 0;
+  r.cancelTimeoutMs = 100;
+  r._cb = { log: () => {}, getActiveProvider: () => 'dummy', cancelProviderTurn: () => new Promise(() => {}), launcher: { launch() {}, killActive: async () => { kills++; return true; } } };
+  assert.equal(await r._cancelProviderTurn(), true);
+  assert.equal(kills, 1);
 });
 
 console.log(`harnessFixloop smoke: ${pass} passed`);

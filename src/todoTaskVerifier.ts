@@ -105,8 +105,10 @@ export class TodoTaskVerifier {
     this._ensureTimer();
   }
 
-  /** Stop tracking a task (e.g. it was cancelled/removed upstream). */
-  forget(id: string): void {
+  /** Stop tracking a task (e.g. it was cancelled/removed upstream). `ack` sends its deferred ack first. */
+  forget(id: string, opts: { ack?: boolean } = {}): void {
+    const t = this._tasks.get(id);
+    if (t && opts.ack && t.dbTaskId) { this._opts.sendAck(t.dbTaskId); }
     this._tasks.delete(id);
     if (this._tasks.size === 0) { this._stopTimer(); }
   }

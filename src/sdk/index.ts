@@ -1,4 +1,4 @@
-import { TaskLoopRunner } from '../taskLoop';
+import { LoopCallbacks, TaskLoopRunner } from '../taskLoop';
 import { sendPromptToAi } from '../dispatcher';
 import { NodeFileWatcher, NodeProcessLauncher } from '../core/adapters';
 import { ProviderId, PROVIDERS } from '../providers';
@@ -22,6 +22,13 @@ export interface LoopStartOptions {
   log?: (msg: string) => void;
   /** Run until the TODO drains, then stop and resolve (default: false = poll forever). */
   once?: boolean;
+  /**
+   * Absolute path of the TODO file this loop works from (`autodev start --todo`).
+   * Default: `.autodev/settings.json` `todoPath`, else `<cwd>/TODO.md`. Forwarded
+   * to the runner as `LoopCallbacks.todoPath`, which overrides settings.todoPath
+   * for this run only (never written to settings.json).
+   */
+  todoPath?: string;
   /**
    * The office removed (deleted) this character — an `agent_removed` frame. The
    * loop has already written `.autodev/stopped` and stopped reconnecting. When
@@ -47,7 +54,10 @@ class LoopApi {
       options.provider
       ?? (settingsProvider && settingsProvider in PROVIDERS ? settingsProvider : undefined)
       ?? 'claude-tui';
-    const callbacks = {
+    // `todoPath` rides on the callbacks object: the runner reads it in start()
+    // (in-memory override of settings.todoPath).
+    const callbacks: LoopCallbacks & { todoPath?: string } = {
+      ...(options.todoPath ? { todoPath: options.todoPath } : {}),
       workspaceRoot: root,
       fileWatcher: new NodeFileWatcher(),
       sendToAi: (prompt: string, _label: string, includeProfile?: boolean, messageFile?: string) =>
@@ -72,7 +82,7 @@ class LoopApi {
         void this._runner.start({
           ...callbacks,
           onAllTasksDone: finish,
-          onRemovedFromOffice: (reason: string) => { callbacks.onRemovedFromOffice(reason); finish(); },
+          onRemovedFromOffice: (reason: string) => { callbacks.onRemovedFromOffice?.(reason); finish(); },
         }).catch(finish);
       });
       return;

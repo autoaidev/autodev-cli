@@ -15,7 +15,8 @@
   "bin": {
     "autodev": "./bin/autodev.js"
   },
-  "main": "./out/cli.js",
+  "main": "./out/index.js",
+  "types": "./out/index.d.ts",
   "files": [
     "bin",
     "out",
@@ -63,7 +64,8 @@
     "typescript": "^5.4.0"
   },
   "exports": {
-    ".": "./out/cli.js",
+    ".": "./out/index.js",
+    "./harness": "./out/harness/client.js",
     "./*": "./out/*.js",
     "./package.json": "./package.json"
   }

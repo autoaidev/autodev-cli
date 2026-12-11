@@ -104,6 +104,13 @@ export interface LoopControl {
   command(name: string): boolean;
   snapshot(): LoopSnapshot;
   isCancelled(taskId: string | undefined): boolean;
+  /**
+   * Ids an id-less TODO line must never be given (cancelled, archived, finished
+   * tasks) — the reservation of THE line → id mapping, shared by the loop's
+   * dispatch backfill and the harness registry / engine. Optional: absent →
+   * isCancelled.
+   */
+  isReservedId?(id: string): boolean;
   onLifecycle(listener: LifecycleListener): () => void;
   onDelivered(listener: DeliveredListener): () => void;
   onSteerDelivered(listener: SteerDeliveredListener): () => void;

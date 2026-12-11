@@ -148,11 +148,15 @@ await ok('round-2 #3: ACP cancel stops re-sending session/cancel once a new turn
   await turn;
 });
 
-await ok('round-2 #1: grok-tui cancel — a stale footer / scrollback is not "still running"', async () => {
+await ok('round-2 #1 / round-3 #3: grok-tui cancel — scrollback ignored; a visible running indicator needs turn_ended', async () => {
   const stale = 'answer text\n\nShift+Tab:mode │ Ctrl+c:cancel';
   const running = '⠧ Waiting for response… 1.5s … [stop]';
   assert.strictEqual(grokCancelSettled({ sessionAlive: true, turnEndedSinceEscape: true, visiblePane: running, paneQuietMs: 0 }), true, 'turn_ended since the Escape → settled, whatever the pane says');
-  assert.strictEqual(grokCancelSettled({ sessionAlive: true, turnEndedSinceEscape: false, visiblePane: stale, paneQuietMs: GROK_CANCEL_QUIET_MS }), true, 'stale Ctrl+c footer that does not repaint → settled');
+  // round 3 #3: a visible running indicator is never settled by quiet alone — a long silent tool step
+  // looks exactly like this; only turn_ended / a gone session settle it (else the cancel kills + resumes).
+  assert.strictEqual(grokCancelSettled({ sessionAlive: true, turnEndedSinceEscape: false, visiblePane: stale, paneQuietMs: GROK_CANCEL_QUIET_MS }), false, 'Ctrl+c footer + quiet pane, no turn_ended → NOT settled');
+  assert.strictEqual(grokCancelSettled({ sessionAlive: true, turnEndedSinceEscape: false, visiblePane: running, paneQuietMs: 60_000 }), false, 'spinner + a minute of quiet (silent tool step) → NOT settled');
+  assert.strictEqual(grokCancelSettled({ sessionAlive: true, turnEndedSinceEscape: true, visiblePane: stale, paneQuietMs: 0 }), true, 'stale footer + turn_ended → settled');
   assert.strictEqual(grokCancelSettled({ sessionAlive: true, turnEndedSinceEscape: false, visiblePane: 'Shift+Tab:mode │ Ctrl+x:shortcuts', paneQuietMs: 0 }), true, 'idle footer in the visible pane → settled');
   assert.strictEqual(grokCancelSettled({ sessionAlive: false, turnEndedSinceEscape: false, visiblePane: '', paneQuietMs: 0 }), true, 'session gone → settled');
   assert.strictEqual(grokCancelSettled({ sessionAlive: true, turnEndedSinceEscape: false, visiblePane: running, paneQuietMs: 300 }), false, 'running indicator + repainting + no turn_ended → still running (only then kill)');

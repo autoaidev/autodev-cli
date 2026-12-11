@@ -424,22 +424,24 @@ export const GROK_CANCEL_QUIET_MS = 2_500;
 
 /**
  * Has a grok-tui turn STOPPED after our Escape? Pure, so it is unit-testable.
- * grok 4.7 can leave a stale "Ctrl+c" footer painted after a turn ends, and the
- * scrollback holds older running frames — so the running indicator alone (let
- * alone over 200 lines of scrollback) is NOT proof grok still runs. Settled when
- * ANY of these says it stopped:
+ * The scrollback holds older running frames, so only the VISIBLE pane counts.
+ * Settled when ANY of these says it stopped:
  *   - the tmux session is gone;
  *   - grok's events.jsonl recorded a `turn_ended` (any outcome) since the Escape;
- *   - the VISIBLE pane shows no running indicator;
- *   - the pane has not repainted for GROK_CANCEL_QUIET_MS.
- * Only when every signal says "running" does the cancel kill the session.
+ *   - the VISIBLE pane shows no running indicator.
+ * While the visible pane DOES show the running indicator, a quiet pane is NOT
+ * enough (round 3 #3): a long silent tool step repaints nothing, and declaring it
+ * settled would paste the next task into a still-working grok. Then only
+ * turn_ended / a gone session settle it; otherwise the cancel kills the session
+ * (the next turn resumes with context) — a stale "Ctrl+c" footer grok 4.7 can
+ * leave behind therefore costs a resume, never a double-booked session.
+ * `paneQuietMs` is kept for callers / diagnostics; it no longer settles a turn.
  */
 export function grokCancelSettled(s: {
   sessionAlive: boolean; turnEndedSinceEscape: boolean; visiblePane: string; paneQuietMs: number;
 }): boolean {
   if (!s.sessionAlive || s.turnEndedSinceEscape) { return true; }
-  if (!RUNNING_INDICATOR.test(s.visiblePane)) { return true; }
-  return s.paneQuietMs >= GROK_CANCEL_QUIET_MS;
+  return !RUNNING_INDICATOR.test(s.visiblePane);
 }
 
 /**

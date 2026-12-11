@@ -351,6 +351,11 @@ export interface LoopCallbacks {
   todoPath?: string;
   /** Called each time start() created the harness engine for this run (P2 attaches here). */
   onHarness?: (h: HarnessHandle) => void;
+  /**
+   * `harness serve --no-office`: run without any office binding even when
+   * .autodev/settings.json has one (in-memory only; settings.json untouched).
+   */
+  noOffice?: boolean;
 }
 
 /** One running-task cancel in flight (§3.5). Exactly one at a time. */
@@ -750,9 +755,33 @@ export class TaskLoopRunner implements LoopControl {
     }
   }
 
+  /** Harness pause (P2): reason while a client asked the loop to stop picking tasks. */
+  private _userPause: string | null = null;
+
+  /**
+   * Harness `POST /v1/agent/pause`: stop picking new tasks. Takes effect at the
+   * next turn boundary (a running turn finishes first); the loop then parks in
+   * `paused` until resume() / `/resume`.
+   */
+  pause(reason = 'paused by client'): void {
+    if (this._state !== 'running' && this._state !== 'paused') { return; }
+    this._userPause = reason;
+    this._wakeIdleSleep();
+  }
+
+  /** Undo pause(); also resumes a rate-limit / reauth pause (same as `/resume`). */
+  resume(): void {
+    this._userPause = null;
+    if (this._state === 'paused') { this.retry(); }
+  }
+
+  /** True while a harness pause is requested or in effect. */
+  get pauseRequested(): boolean { return this._userPause !== null; }
+
   /** Resume the loop after a rate-limit pause. Clears the scheduled timer. */
   retry(): void {
     if (this._state !== 'paused') { return; }
+    this._userPause = null;
     this._retryScheduler.clear();
     this._resumeAt = undefined;
     this._pauseReason = null;
@@ -771,6 +800,7 @@ export class TaskLoopRunner implements LoopControl {
     }
 
     this._cb = callbacks;
+    this._userPause = null;
     this._iterations = 0;
     this._removedFromOffice = false;
     this._compactedTaskLines.clear();
@@ -805,6 +835,7 @@ export class TaskLoopRunner implements LoopControl {
 
     const settings = loadSettingsForRoot(callbacks.workspaceRoot);
     if (callbacks.todoPath) settings.todoPath = callbacks.todoPath;
+    if (callbacks.noOffice) { settings.wsUrl = ''; settings.serverBaseUrl = ''; settings.serverApiKey = ''; settings.webhookSlug = ''; }
     // Honor the runtime `-p <provider>` flag when reporting presence. The SDK
     // resolves the EFFECTIVE provider (explicit `-p` option → settings.json →
     // 'claude-tui' default) and exposes it via getActiveProvider(), but
@@ -2843,6 +2874,13 @@ export class TaskLoopRunner implements LoopControl {
       // the loop may pick the next task.
       if (this._cancel) {
         await this._finalizeCancelled(todoPath);
+        continue;
+      }
+      // Harness pause (P2): park at the turn boundary until resume().
+      if (this._userPause !== null) {
+        this._cb?.log(`⏸ Loop paused (${this._userPause}) — waiting for resume`);
+        await this._pauseLoop();
+        if (this._state !== 'running') { break; }
         continue;
       }
 

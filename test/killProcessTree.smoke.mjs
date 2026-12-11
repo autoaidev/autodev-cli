@@ -4,7 +4,7 @@
 import * as child_process from 'child_process';
 import * as fs from 'fs';
 import assert from 'assert';
-import { killProcessTree, killProcessTreeByPids, taskkillArgs } from '../out/core/killProcessTree.js';
+import { killProcessTree, killProcessTreeByPids, ownProcessGroup, taskkillArgs } from '../out/core/killProcessTree.js';
 
 let failures = 0;
 function ok(cond, msg) {
@@ -78,6 +78,45 @@ if (process.platform === 'linux') {
   ok(survivors.length === 0, `all grandchildren reaped (survivors: ${survivors.join(',') || 'none'})`);
 } else {
   ok(allGone, 'tree reaped (parent gone)');
+}
+
+// --- 4. never signal OUR OWN process group ----------------------------------
+// A non-detached child shares our group; killing its tree must never fan out to
+// -<our pgid> (that would hit us and whoever spawned us: the desktop app, a
+// harness client, npm). And even when handed the leader of our own group (or our
+// own pid) it must not group-kill. process.kill is spied: case (a) forwards real
+// signals except to our own group/pid, case (b) records only.
+if (process.platform !== 'win32') {
+  const pgid = ownProcessGroup();
+  ok(pgid > 1, `ownProcessGroup() resolves (${pgid})`);
+  const realKill = process.kill.bind(process);
+  const calls = [];
+  const guarded = new Set([process.pid, -process.pid, -pgid]);
+  process.kill = (target, sig) => {
+    calls.push(target);
+    if (guarded.has(target)) { return true; } // never actually signal ourselves
+    return realKill(target, sig);
+  };
+  try {
+    const nd = child_process.spawn('sh', ['-c', 'sleep 300 & sleep 300'], { stdio: 'ignore' });
+    await new Promise((resolve, reject) => { nd.once('spawn', resolve); nd.once('error', reject); });
+    await sleep(300);
+    killProcessTree(nd.pid);
+    let until = Date.now() + 3000;
+    while (Date.now() < until && alive(nd.pid)) { await sleep(50); }
+    try { realKill(nd.pid, 'SIGKILL'); } catch { /* gone */ }
+    ok(!calls.includes(-pgid) && !calls.includes(-process.pid), 'non-detached child: no signal to our own process group');
+    ok(!alive(nd.pid), 'non-detached child tree still reaped');
+
+    // (b) record-only: hand it the leader of our own group and our own pid.
+    calls.length = 0;
+    process.kill = (target) => { calls.push(target); return true; };
+    killProcessTree(pgid);
+    killProcessTree(process.pid);
+    ok(!calls.includes(-pgid) && !calls.includes(-process.pid), `own group leader / own pid: never group-killed (targets: ${calls.filter((c) => c < 0).join(',') || 'none negative'})`);
+  } finally {
+    process.kill = realKill;
+  }
 }
 
 if (failures) {

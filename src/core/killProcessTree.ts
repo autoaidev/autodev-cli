@@ -132,6 +132,24 @@ export function isPidAlive(pid: number): boolean {
 }
 
 /**
+ * This process's group id (POSIX), or 0 when it cannot be determined. Linux
+ * reads /proc/self/stat; elsewhere one `ps` call. Never throws.
+ */
+export function ownProcessGroup(): number {
+  if (process.platform === 'win32') { return 0; }
+  try {
+    if (process.platform === 'linux') {
+      const stat = fs.readFileSync('/proc/self/stat', 'utf8');
+      const pgrp = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]);
+      return Number.isInteger(pgrp) && pgrp > 0 ? pgrp : 0;
+    }
+    const r = child_process.spawnSync('ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const pgrp = Number(String(r.stdout ?? '').trim());
+    return Number.isInteger(pgrp) && pgrp > 0 ? pgrp : 0;
+  } catch { return 0; }
+}
+
+/**
  * Force-kill an entire process tree rooted at `pid`, cross-platform.
  * Best-effort and never throws. Default signal is SIGKILL.
  */
@@ -152,8 +170,13 @@ export function killProcessTree(pid: number, opts?: { signal?: NodeJS.Signals })
     try { process.kill(d, signal); } catch { /* already gone */ }
   }
   // Kill the process GROUP if the child was spawned detached (its own group
-  // leader). Harmless no-op / EPERM otherwise.
-  try { process.kill(-pid, signal); } catch { /* not a group leader or gone */ }
+  // leader). Harmless no-op / ESRCH otherwise — EXCEPT when `pid` leads OUR OWN
+  // group (we are that leader, or a parent like the desktop app / a harness
+  // client / npm is): then -pid would signal ourselves and everyone who spawned
+  // us. Never group-kill our own group.
+  if (pid !== process.pid && pid !== ownProcessGroup()) {
+    try { process.kill(-pid, signal); } catch { /* not a group leader or gone */ }
+  }
   // Finally the pid itself.
   try { process.kill(pid, signal); } catch { /* already gone */ }
 }

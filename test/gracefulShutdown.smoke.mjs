@@ -120,6 +120,22 @@ await ok('signals: SIGTERM → graceful teardown, exit 143', async () => {
   shutdown.__resetShutdownForTest();
 });
 
+await ok('requestShutdown: a stale teardown exits ITS proc, not the one installed after a reset', async () => {
+  // Regression: the coordinator read the module-level proc when the final exit /
+  // backstop fired, so a teardown still in flight across __resetShutdownForTest
+  // (which restores the real process) called process.exit(130) on the runner.
+  // Before the fix this case killed the test process (exit 130, no ✓ line).
+  shutdown.__resetShutdownForTest();
+  const proc = fakeProc();
+  shutdown.installShutdownSignals({ proc, timeoutMs: 200, log: () => {} });
+  shutdown.onShutdown('slow', () => sleep(150));
+  proc.emit('SIGINT');
+  shutdown.__resetShutdownForTest(); // _proc is the real process again
+  await sleep(900); // past the step AND the hard backstop (timeout + 500)
+  assert.deepEqual(proc.exits.map((e) => e.code), [130], 'exit went to the fake proc');
+  shutdown.__resetShutdownForTest();
+});
+
 // ── 2. TaskLoopRunner.stopGracefully ordering ────────────────────────────────
 await ok('stopGracefully: providers → steers flushed+acked → offline → socket close', async () => {
   const root = fs.mkdtempSync(path.join(TMP, 'runner-'));

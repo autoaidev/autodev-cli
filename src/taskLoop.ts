@@ -53,7 +53,7 @@ import { decideProfileInclusion, loadProfileTurns, saveProfileTurns, resetProfil
 import { ConfigManager } from './configManager';
 import { createAgentBackup, uploadAgentBackup, downloadAgentBackup, restoreAgentBackup, isTrustedDownloadUrl } from './agentBackup';
 import { CLI_VERSION } from './version';
-import { loadTaskGitEntry, loadPrState, preparePrBranch, publishPr, prModePromptBlock, removeTaskGitSpec, type PrState, type PublishResult } from './git/prFlow';
+import { loadTaskGitEntry, loadPrState, preparePrBranch, resumePrBranch, publishPr, prModePromptBlock, removeTaskGitSpec, type PrState, type PublishResult } from './git/prFlow';
 
 // ---------------------------------------------------------------------------
 // Persistent-CLI predicates (Phase 2). A CLI provider that runs through its
@@ -3571,6 +3571,7 @@ export class TaskLoopRunner implements LoopControl {
             gitBranch: this._gitBranch,
             ...forcedPr,
           });
+          this._applyBranchAfterTaskDone();
           continue;
         }
         if (attempts > 1) {
@@ -4204,6 +4205,7 @@ export class TaskLoopRunner implements LoopControl {
           gitBranch: this._gitBranch,
           ...prResult,
         });
+        this._applyBranchAfterTaskDone();
         const discordOutput = taskOutput
           ? `\n\`\`\`\n${taskOutput.slice(0, 1800)}\n\`\`\``
           : '';
@@ -5609,9 +5611,11 @@ export class TaskLoopRunner implements LoopControl {
     let err = entry.error ?? '';
     if (entry.spec) {
       const existing = loadPrState(root, task.id);
-      if (existing && existing.branch) { this._notePrBranch(existing.branch); return existing; }
       try {
-        const st = await preparePrBranch(root, entry.spec, { taskId: task.id, taskTitle: discordLabel(task.text), log: (m) => this._cb?.log(m) });
+        // Prepared before (a retry / restart): re-enter its branch, never assume HEAD is on it.
+        const st = existing && existing.branch
+          ? await resumePrBranch(root, existing, { log: (m) => this._cb?.log(m) })
+          : await preparePrBranch(root, entry.spec, { taskId: task.id, taskTitle: discordLabel(task.text), log: (m) => this._cb?.log(m) });
         this._notePrBranch(st.branch);
         return st;
       } catch (e) {
@@ -5652,7 +5656,20 @@ export class TaskLoopRunner implements LoopControl {
     const res = await publishPr(root, entry.spec, { taskId: task.id, taskTitle: discordLabel(task.text), finalOutput, agentName }, { log: (m) => this._cb?.log(m) });
     if (res.prError) { this._cb?.log(`⚠ PR mode: ${res.prError === 'no changes' ? 'no changes — no PR opened' : `publish failed: ${res.prError}`}`); }
     removeTaskGitSpec(root, task.id);
+    // A local checkout went back to its previous branch: later frames report it
+    // (task_done itself still carries the PR branch — applied after it is sent).
+    const restored = loadPrState(root, task.id)?.restoredTo;
+    if (restored) { this._branchAfterTaskDone = restored; }
     return res;
+  }
+
+  /** Branch to report once the current task_done went out (PR-mode restore). */
+  private _branchAfterTaskDone: string | null = null;
+
+  private _applyBranchAfterTaskDone(): void {
+    const b = this._branchAfterTaskDone;
+    this._branchAfterTaskDone = null;
+    if (b) { this._notePrBranch(b); }
   }
 
   /** The checkout moved to a PR branch: every later frame reports it. */

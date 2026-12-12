@@ -32,8 +32,11 @@ survives a restart. An invalid spec is not dropped: the task fails with `prError
    is stashed or reset. If `user.name` / `user.email` are unset, the repo gets
    `AutoDev Agent <autodev-agent@users.noreply.github.com>`. New work: fetch `base`, then
    `checkout -B <branch> origin/<base>` (an existing remote branch of that name is
-   continued instead). Edit mode: `gh pr view` must say OPEN and same-repo; the head branch
-   is checked out. The result is saved in `.autodev/pr/state-<task-id>.json` (0600).
+   continued instead). Edit mode: `gh pr view` must say OPEN and same-repo, and the head
+   must not be the repository's default branch (`gh repo view`); the head branch is checked
+   out. The result, including the branch checked out before, is saved in
+   `.autodev/pr/state-<task-id>.json` (0600). A retry or restart of the same task checks the
+   saved branch out again (refusing non-scaffold changes) instead of assuming HEAD is on it.
 2. **Every turn** gets a PR-mode block: the branch and base, "do not push or open PRs
    yourself", and "write a title (first line) and a markdown body to `.autodev/pr/PR.md`".
 3. **After the task is done** (agent-marked or force-marked), before `task_done`
@@ -42,7 +45,9 @@ survives a restart. An invalid spec is not dropped: the task fails with `prError
    head), or `gh pr comment` in edit mode. Title and body come from `.autodev/pr/PR.md`,
    else the spec title / task text and the final output (up to 4000 characters), with a
    footer naming the agent and the office task. All published text goes through
-   `redactSecrets`.
+   `redactSecrets`. A local checkout then switches back to the branch it was on before
+   prepare and the skip-worktree bits are cleared (only when no non-scaffold change is
+   left); a deployer fresh clone stays on the PR branch.
 
 If prepare fails, the task fails (`task_fail` with `reason: "pr_prepare_failed"` and
 `prError`) and is moved to `## Failed`. A publish failure never fails the task: `task_done`
@@ -62,7 +67,11 @@ carries `prError` instead of `pr`.
 ## Safety rules
 
 - Never pushes the base branch, never force-pushes, never pushes to a repo other than the
-  spec's (the raw `remote.origin.url` is checked, not an `insteadOf` rewrite).
+  spec's. The raw `remote.origin.url` must name the repo, but every fetch and push goes to
+  the explicit `https://github.com/<repo>.git` (`HEAD:refs/heads/<branch>`), so editing
+  `origin`'s url or pushurl mid-task cannot redirect it. A `url.*.insteadOf` /
+  `pushInsteadOf` rewrite of that URL is honoured only from the global or system git
+  config; one in the repository's own config refuses prepare and publish.
 - Every `git` / `gh` call is `execFile` with an argument array. Tokens stay in git's and
   gh's own credential stores; error text is scrubbed of URL credentials and secrets.
 - Scaffold is never committed. Scaffold is `.autodev/`, `TODO.md`, `DONE.md`, the files the

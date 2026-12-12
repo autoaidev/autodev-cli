@@ -68,6 +68,14 @@ export interface PrState {
   baseSha: string;
   startedAt: string;
   prNumber?: number | null;
+  /** Branch (or detached sha) checked out before prepare — restored after publish on a local checkout. */
+  prevBranch?: string | null;
+  /** Prepared on a deployer fresh clone (`.autodev/fresh-clone`): stays on the PR branch. */
+  fresh?: boolean;
+  /** Tracked scaffold paths PR mode marked skip-worktree (cleared again on restore). */
+  skipWorktree?: string[];
+  /** Set when publish switched a local checkout back to `prevBranch`. */
+  restoredTo?: string;
   /** Filled after a successful publish. */
   pr?: PrRecord;
   publishedAt?: string;
@@ -207,6 +215,8 @@ class Ctx {
   readonly log: (m: string) => void;
   readonly gh: string;
   readonly timeoutMs: number;
+  /** Explicit https URL of the spec repo — every fetch / push goes here, never via `origin` config. */
+  remote = '';
   constructor(readonly cwd: string, opts: PrFlowOptions = {}) {
     this.log = opts.log ?? (() => {});
     this.gh = opts.ghBin || process.env['AUTODEV_GH_BIN'] || 'gh';
@@ -346,7 +356,7 @@ function excludePattern(p: string): string {
  * first, content untouched). `all` treats every dirty path as scaffold (the
  * fresh-clone marker). Returns the non-scaffold dirty paths.
  */
-async function hideScaffold(c: Ctx, all: boolean): Promise<string[]> {
+async function hideScaffold(c: Ctx, all: boolean): Promise<{ dirty: string[]; skipped: string[] }> {
   const entries = await statusEntries(c);
   const exclude = SCAFFOLD_PATHS.map((s) => excludePattern(s));
   const skip: string[] = [];
@@ -375,7 +385,11 @@ async function hideScaffold(c: Ctx, all: boolean): Promise<string[]> {
   // A path deleted from the index by the unstage is now untracked; skip-worktree only applies to index entries.
   const tracked = skip.length ? (await c.git(['ls-files', '-z', '--', ...skip])).stdout.split('\0').filter(Boolean) : [];
   if (tracked.length) { await c.gitOk(['update-index', '--skip-worktree', '--', ...tracked], 'git update-index --skip-worktree'); }
-  return dirty;
+  return { dirty, skipped: tracked };
+}
+
+function dirtyError(dirty: string[]): PrFlowError {
+  return new PrFlowError(`working tree has uncommitted changes (${dirty.slice(0, 5).join(', ')}${dirty.length > 5 ? ', …' : ''}) — commit or discard them first; PR mode never stashes or resets your work`);
 }
 
 // ── repo checks ─────────────────────────────────────────────────────────────
@@ -389,6 +403,22 @@ async function assertRepoAndOrigin(c: Ctx, spec: GitSpec): Promise<void> {
   const got = githubRepoFromUrl(url);
   if (!got) { throw new PrFlowError(`origin is not a github.com repository (${scrub(url)}) — refusing to push`); }
   if (got !== spec.repo.toLowerCase()) { throw new PrFlowError(`origin points at ${got}, not ${spec.repo} — refusing to push to a different repository`); }
+  // Every fetch / push targets this explicit URL (never `origin`, whose url /
+  // pushurl the agent could edit between prepare and publish). A url.*.insteadOf
+  // / pushInsteadOf rewrite of it is only honoured from the global / system
+  // config; one in the repository's own config (writable from the workspace) refuses.
+  const target = `https://github.com/${spec.repo}.git`;
+  const rw = await c.git(['config', '--show-scope', '--includes', '--get-regexp', '^url\\..*\\.(insteadof|pushinsteadof)$']);
+  for (const line of rw.stdout.split('\n')) {
+    const m = line.match(/^(\S+)\t(\S+) (.*)$/);
+    if (!m) { continue; }
+    const [, scope, , from] = m;
+    if (scope === 'global' || scope === 'system') { continue; }
+    if (from && target.toLowerCase().startsWith(from.trim().toLowerCase())) {
+      throw new PrFlowError(`the repository config rewrites ${scrub(from.trim())} (url.*.insteadOf / pushInsteadOf, ${scope} scope) — refusing to push`);
+    }
+  }
+  c.remote = target;
 }
 
 async function ensureIdentity(c: Ctx): Promise<void> {
@@ -409,12 +439,12 @@ async function currentBranch(c: Ctx): Promise<string> {
 }
 
 async function fetchBranch(c: Ctx, name: string): Promise<boolean> {
-  const r = await c.git(['fetch', '--quiet', '--no-tags', 'origin', `+refs/heads/${name}:refs/remotes/origin/${name}`]);
+  const r = await c.git(['fetch', '--quiet', '--no-tags', c.remote, `+refs/heads/${name}:refs/remotes/origin/${name}`]);
   return r.code === 0;
 }
 
 async function remoteHas(c: Ctx, name: string): Promise<boolean> {
-  const r = await c.git(['ls-remote', '--heads', 'origin', `refs/heads/${name}`]);
+  const r = await c.git(['ls-remote', '--heads', c.remote, `refs/heads/${name}`]);
   if (r.code !== 0) { throw new PrFlowError(`git ls-remote failed: ${scrub(r.stderr.trim()).slice(0, 400)}`); }
   return r.stdout.trim().length > 0;
 }
@@ -458,10 +488,10 @@ export async function preparePrBranch(
   // D10: scaffold is invisible; anything else dirty refuses.
   const freshMarker = path.join(cwd, FRESH_CLONE_MARKER);
   const fresh = fs.existsSync(freshMarker);
-  const dirty = await hideScaffold(c, fresh);
-  if (dirty.length) {
-    throw new PrFlowError(`working tree has uncommitted changes (${dirty.slice(0, 5).join(', ')}${dirty.length > 5 ? ', …' : ''}) — commit or discard them first; PR mode never stashes or resets your work`);
-  }
+  const { dirty, skipped } = await hideScaffold(c, fresh);
+  if (dirty.length) { throw dirtyError(dirty); }
+  const before = await currentBranch(c);
+  const prevBranch = before === 'HEAD' ? (await c.gitOk(['rev-parse', 'HEAD'], 'git rev-parse HEAD')).trim() : before;
   if (fresh) { try { fs.renameSync(freshMarker, freshMarker + '.used'); } catch { /* ignore */ } }
   await ensureIdentity(c);
   // A stale PR.md from an earlier task must not title this one.
@@ -480,6 +510,12 @@ export async function preparePrBranch(
     base = String(v.baseRefName ?? spec.base) || spec.base;
     await checkRefFormat(c, branch);
     if (branch === base || branch === spec.base) { throw new PrFlowError(`PR #${spec.prNumber} head "${branch}" is the base branch — refusing`); }
+    // Never push to the repository's default branch (a PR from it into another branch).
+    const repoView = parseJson<{ defaultBranchRef?: { name?: string } }>(
+      await c.ghOk(['repo', 'view', spec.repo, '--json', 'defaultBranchRef'], `gh repo view ${spec.repo}`), 'gh repo view');
+    const defBranch = String(repoView.defaultBranchRef?.name ?? '');
+    if (!defBranch) { throw new PrFlowError(`could not determine the default branch of ${spec.repo}`); }
+    if (branch === defBranch) { throw new PrFlowError(`PR #${spec.prNumber} head "${branch}" is the repository's default branch — refusing to push to it`); }
     if (!(await fetchBranch(c, branch))) { throw new PrFlowError(`could not fetch the PR head branch "${branch}" from origin`); }
     await checkoutBranch(c, branch, `refs/remotes/origin/${branch}`, true);
   } else {
@@ -497,6 +533,7 @@ export async function preparePrBranch(
   const st: PrState = {
     taskId: opts.taskId, spec, mode, branch, base, baseSha: head,
     startedAt: new Date().toISOString(), prNumber: spec.prNumber ?? null,
+    prevBranch: prevBranch && prevBranch !== branch ? prevBranch : null, fresh, skipWorktree: skipped,
   };
   if (spec.pushOnPrepare) {
     if (branch === base) { throw new PrFlowError('refusing to push the base branch'); }
@@ -507,22 +544,56 @@ export async function preparePrBranch(
   return st;
 }
 
+/**
+ * Re-enter a task's prepared branch (a retry / loop restart). Already on it →
+ * nothing to do (dirt there is the task's own work). Otherwise switch to it,
+ * refusing non-scaffold dirt, and verify HEAD. Throws PrFlowError.
+ */
+export async function resumePrBranch(cwd: string, st: PrState, opts: PrFlowOptions = {}): Promise<PrState> {
+  const c = new Ctx(cwd, opts);
+  await assertRepoAndOrigin(c, st.spec);
+  await checkRefFormat(c, st.branch);
+  if (await currentBranch(c) === st.branch) { return st; }
+  const { dirty, skipped } = await hideScaffold(c, false);
+  if (dirty.length) { throw dirtyError(dirty); }
+  if (!(await localHas(c, st.branch))) { throw new PrFlowError(`the prepared branch "${st.branch}" no longer exists locally`); }
+  await c.gitOk(['checkout', '--quiet', st.branch, '--'], `git checkout ${st.branch}`);
+  const now = await currentBranch(c);
+  if (now !== st.branch) { throw new PrFlowError(`could not switch to "${st.branch}" (on "${now}")`); }
+  const next: PrState = { ...st, skipWorktree: [...new Set([...(st.skipWorktree ?? []), ...skipped])] };
+  delete next.restoredTo;
+  savePrState(cwd, next);
+  c.log(`🌿 PR mode: back on branch ${st.branch}`);
+  return next;
+}
+
 // ── publish ─────────────────────────────────────────────────────────────────
 
 async function pushBranch(c: Ctx, branch: string): Promise<void> {
-  const args = ['push', '--quiet', '-u', 'origin', `refs/heads/${branch}:refs/heads/${branch}`];
+  if (!c.remote) { throw new PrFlowError('internal: push target not verified'); }
+  // Explicit URL + HEAD refspec: `origin` url / pushurl edits cannot redirect it.
+  if (await currentBranch(c) !== branch) { throw new PrFlowError(`refusing to push: HEAD is not on "${branch}"`); }
+  const args = ['push', '--quiet', c.remote, `HEAD:refs/heads/${branch}`];
   let r = await c.git(args);
-  if (r.code === 0) { return; }
+  if (r.code === 0) { await trackPushed(c, branch); return; }
   const nonFf = /non-fast-forward|\[rejected\]|fetch first|updates were rejected/i.test(r.stderr);
   if (!nonFf) { throw new PrFlowError(`git push failed: ${scrub(r.stderr.trim()).slice(0, 600)}`); }
   c.log('↻ push rejected (non-fast-forward) — one pull --rebase, then retry');
-  const pull = await c.git(['pull', '--quiet', '--rebase', '--no-autostash', 'origin', branch]);
+  const pull = await c.git(['pull', '--quiet', '--rebase', '--no-autostash', c.remote, branch]);
   if (pull.code !== 0) {
     await c.git(['rebase', '--abort']);
     throw new PrFlowError(`push rejected and pull --rebase failed: ${scrub((pull.stderr || pull.stdout).trim()).slice(0, 600)}`);
   }
   r = await c.git(args);
   if (r.code !== 0) { throw new PrFlowError(`git push failed after rebase: ${scrub(r.stderr.trim()).slice(0, 600)}`); }
+  await trackPushed(c, branch);
+}
+
+/** Record the push like `push -u origin` would (best effort; local refs only). */
+async function trackPushed(c: Ctx, branch: string): Promise<void> {
+  await c.git(['update-ref', `refs/remotes/origin/${branch}`, 'HEAD']);
+  await c.git(['config', '--local', `branch.${branch}.remote`, 'origin']);
+  await c.git(['config', '--local', `branch.${branch}.merge`, `refs/heads/${branch}`]);
 }
 
 /** Read `.autodev/pr/PR.md`: first non-empty line = title (leading #'s stripped), rest = body. */
@@ -559,12 +630,37 @@ export interface PublishContext {
  * nothing to publish). Never pushes the base branch, never force-pushes.
  */
 export async function publishPr(cwd: string, specIn: GitSpec, ctx: PublishContext, opts: PrFlowOptions = {}): Promise<PublishResult> {
+  let res: PublishResult;
   try {
-    return { pr: await publishPrOrThrow(cwd, specIn, ctx, opts) };
+    res = { pr: await publishPrOrThrow(cwd, specIn, ctx, opts) };
   } catch (e) {
     const msg = e instanceof PrFlowError ? e.message : `unexpected error: ${(e as Error)?.message ?? String(e)}`;
-    return { prError: scrub(msg) };
+    res = { prError: scrub(msg) };
   }
+  try { await restoreCheckout(cwd, ctx.taskId, opts); }
+  catch (e) { (opts.log ?? (() => {}))(`⚠ PR mode: could not switch back after publish: ${scrub((e as Error).message)}`); }
+  return res;
+}
+
+/**
+ * A LOCAL checkout (not a deployer fresh clone) goes back to the branch it was
+ * on before prepare, and the skip-worktree bits PR mode set are cleared — only
+ * when it is still on the task branch with no non-scaffold changes left (never
+ * carries or discards the agent's uncommitted work).
+ */
+async function restoreCheckout(cwd: string, taskId: string, opts: PrFlowOptions): Promise<void> {
+  const st = loadPrState(cwd, taskId);
+  if (!st || st.fresh || !st.prevBranch || st.restoredTo) { return; }
+  const c = new Ctx(cwd, opts);
+  if (await currentBranch(c) !== st.branch) { return; }
+  const { dirty, skipped } = await hideScaffold(c, false);
+  const skip = [...new Set([...(st.skipWorktree ?? []), ...skipped])];
+  if (dirty.length) { savePrState(cwd, { ...st, skipWorktree: skip }); return; }
+  await c.gitOk(['checkout', '--quiet', st.prevBranch, '--'], `git checkout ${st.prevBranch}`);
+  const tracked = skip.length ? (await c.git(['ls-files', '-z', '--', ...skip])).stdout.split('\0').filter(Boolean) : [];
+  if (tracked.length) { await c.git(['update-index', '--no-skip-worktree', '--', ...tracked]); }
+  savePrState(cwd, { ...st, skipWorktree: [], restoredTo: st.prevBranch });
+  c.log(`↩ PR mode: switched back to ${st.prevBranch}`);
 }
 
 async function publishPrOrThrow(cwd: string, specIn: GitSpec, ctx: PublishContext, opts: PrFlowOptions): Promise<PrRecord> {
@@ -583,7 +679,8 @@ async function publishPrOrThrow(cwd: string, specIn: GitSpec, ctx: PublishContex
   await ensureIdentity(c);
 
   // Commit whatever the agent left (scaffold hidden first).
-  await hideScaffold(c, false);
+  const { skipped } = await hideScaffold(c, false);
+  if (st && skipped.length) { savePrState(cwd, { ...st, skipWorktree: [...new Set([...(st.skipWorktree ?? []), ...skipped])] }); }
   const md = readPrMd(cwd);
   const title = truncate(scrub(ctx.title || md?.title || spec.title || firstLine(ctx.taskTitle) || 'AutoDev changes'), TITLE_MAX).replace(/[\r\n]+/g, ' ');
   await c.gitOk(['add', '-A'], 'git add');
@@ -648,7 +745,8 @@ async function publishPrOrThrow(cwd: string, specIn: GitSpec, ctx: PublishContex
   };
   // Keep PR.md for the record, out of the way of the next task.
   try { fs.renameSync(path.join(cwd, PR_MD), path.join(cwd, PR_DIR, `PR-${safeTaskId(ctx.taskId)}.md`)); } catch { /* none */ }
-  if (st) { savePrState(cwd, { ...st, pr, publishedAt: new Date().toISOString() }); }
+  const latest = loadPrState(cwd, ctx.taskId);
+  if (latest) { savePrState(cwd, { ...latest, pr, publishedAt: new Date().toISOString() }); }
   c.log(`🔀 PR ${created ? 'opened' : 'updated'}: ${pr.url}`);
   return pr;
 }

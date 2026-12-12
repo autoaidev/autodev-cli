@@ -2,7 +2,8 @@
 // pixel-office docs/REMOTE-PR-WORKFLOW.md D2/D3/D10/D11/D12/D16, contracts 5.1-5.4.
 //
 // `origin` is a LOCAL bare repo: the work clone's origin URL is a github-looking
-// https URL (so the repo check passes) rewritten by `url.<bare>.insteadOf`, and
+// https URL (so the repo check passes) rewritten by a GLOBAL `url.<bare>.insteadOf`
+// (GIT_CONFIG_GLOBAL — repo-local rewrites are refused by design), and
 // `gh` is a fake executable first on PATH that records its argv and keeps a tiny
 // PR store (JSON), resolving head SHAs from the bare repo (proves the push).
 //
@@ -34,6 +35,8 @@ process.env.PATH = `${BIN}${path.delimiter}${process.env.PATH}`;
 delete process.env.AUTODEV_GH_BIN;
 for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'EMAIL']) { delete process.env[k]; }
 process.env.GIT_CONFIG_NOSYSTEM = '1';
+process.env.GIT_CONFIG_GLOBAL = path.join(TMP, 'gitconfig');
+fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL, '');
 
 // ── fake gh ───────────────────────────────────────────────────────────────────
 fs.writeFileSync(path.join(BIN, 'gh'), `#!${process.execPath}
@@ -44,8 +47,14 @@ fs.appendFileSync(process.env.FAKE_GH_LOG, JSON.stringify(args) + '\\n');
 const st = fs.existsSync(process.env.FAKE_GH_STATE) ? JSON.parse(fs.readFileSync(process.env.FAKE_GH_STATE, 'utf8')) : { prs: [], comments: [], bare: '' };
 const save = () => fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(st, null, 2));
 const opt = (k) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : undefined; };
-const sha = (b) => { try { return execFileSync('git', ['--git-dir', st.bare, 'rev-parse', 'refs/heads/' + b]).toString().trim(); } catch { return ''; } };
+const bareOf = (repo) => {
+  const out = execFileSync('git', ['config', '--global', '--get-regexp', '^url\\..*\\.insteadof$']).toString();
+  for (const l of out.split('\\n')) { const m = l.match(/^url\.(.*)\.insteadof (.*)$/); if (m && m[2] === 'https://github.com/' + repo + '.git') { return m[1]; } }
+  return '';
+};
+const sha = (b) => { try { return execFileSync('git', ['--git-dir', bareOf(opt('--repo')), 'rev-parse', 'refs/heads/' + b]).toString().trim(); } catch { return ''; } };
 const view = (p) => ({ number: p.number, url: p.url, state: p.state, headRefName: p.head, baseRefName: p.base, isCrossRepository: !!p.fork, headRefOid: sha(p.head) });
+if (args[0] === 'repo' && args[1] === 'view') { process.stdout.write(JSON.stringify({ defaultBranchRef: { name: st.defaultBranch || 'main' } })); process.exit(0); }
 if (args[0] !== 'pr') { process.stderr.write('fake gh: unsupported'); process.exit(1); }
 const sub = args[1];
 if (sub === 'view') {
@@ -73,8 +82,8 @@ const ghCalls = () => (fs.existsSync(GH_LOG) ? fs.readFileSync(GH_LOG, 'utf8').t
 const setGh = (o) => { fs.writeFileSync(GH_STATE, JSON.stringify(o, null, 2)); fs.writeFileSync(GH_LOG, ''); };
 
 // ── git fixtures ──────────────────────────────────────────────────────────────
-const REPO = 'acme/widgets';
-const GH_URL = `https://github.com/${REPO}.git`;
+const REPO = 'acme/widgets'; // validation tests only — each fixture gets its own acme/w<n>
+const ghUrl = (repo) => `https://github.com/${repo}.git`;
 const ID = ['-c', 'user.name=Seed', '-c', 'user.email=seed@example.com'];
 const git = (cwd, ...a) => execFileSync('git', a, { cwd, stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
 let n = 0;
@@ -92,28 +101,29 @@ function mkRepo({ trackTodo = false } = {}) {
   git(seed, 'add', '-A');
   git(seed, ...ID, 'commit', '-q', '-m', 'init');
   git(seed, 'push', '-q', bare, 'main:main');
+  const repo = `acme/w${n}`;
+  git(dir, 'config', '--global', `url.${bare}.insteadOf`, ghUrl(repo));
   const work = path.join(dir, 'work');
-  wireClone(work, bare);
-  setGh({ prs: [], comments: [], bare });
-  return { dir, bare, work, seed };
+  wireClone(work, repo);
+  setGh({ prs: [], comments: [] });
+  return { dir, bare, work, seed, repo };
 }
-function wireClone(work, bare) {
+function wireClone(work, repo) {
   fs.mkdirSync(work, { recursive: true });
   git(work, 'init', '-q', '-b', 'tmp');
-  git(work, 'remote', 'add', 'origin', GH_URL);
-  git(work, 'config', `url.${bare}.insteadOf`, GH_URL);
+  git(work, 'remote', 'add', 'origin', ghUrl(repo));
   git(work, 'fetch', '-q', 'origin');
   git(work, 'checkout', '-q', '-b', 'main', 'origin/main');
 }
 
-const { validateGitSpec, parseGitSpec, githubRepoFromUrl, preparePrBranch, publishPr, loadPrState, prStatePath,
+const { validateGitSpec, parseGitSpec, githubRepoFromUrl, preparePrBranch, resumePrBranch, publishPr, loadPrState, prStatePath,
   saveTaskGitSpec, loadTaskGitEntry, defaultBranchName, scrub, readPrMd } = await import('../out/git/prFlow.js');
 
 let pass = 0;
 const ok = async (name, fn) => { await fn(); console.log('  ✓', name); pass++; };
 console.log('prFlow smoke');
 
-const spec = (o = {}) => ({ mode: 'pr', repo: REPO, base: 'main', ...o });
+const spec = (X, o = {}) => ({ mode: 'pr', repo: X.repo, base: 'main', ...o });
 
 try {
   // ── validation ──────────────────────────────────────────────────────────────
@@ -149,7 +159,7 @@ try {
     fs.mkdirSync(path.join(R.work, '.autodev'), { recursive: true });
     fs.writeFileSync(path.join(R.work, '.autodev', 'settings.json'), '{}');
     fs.writeFileSync(path.join(R.work, '.autodev', 'pr-stale.md'), 'x');
-    const st = await preparePrBranch(R.work, spec({ branch: 'autodev/acme/t1-add-health' }), { taskId: 't1' });
+    const st = await preparePrBranch(R.work, spec(R, { branch: 'autodev/acme/t1-add-health' }), { taskId: 't1' });
     assert.equal(st.branch, 'autodev/acme/t1-add-health');
     assert.equal(st.mode, 'new');
     assert.equal(git(R.work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'autodev/acme/t1-add-health');
@@ -163,14 +173,14 @@ try {
   });
 
   await ok('prepare refuses an origin that is not the spec repo', async () => {
-    await assert.rejects(preparePrBranch(R.work, spec({ repo: 'acme/other' }), { taskId: 'tx' }), /refusing to push to a different repository/);
+    await assert.rejects(preparePrBranch(R.work, spec(R, { repo: 'acme/other' }), { taskId: 'tx' }), /refusing to push to a different repository/);
   });
 
   await ok('prepare refuses non-scaffold dirt and never stashes / resets it', async () => {
     const D = mkRepo();
     fs.writeFileSync(path.join(D.work, 'README.md'), '# my local edit\n');
     fs.writeFileSync(path.join(D.work, 'notes.txt'), 'mine\n');
-    await assert.rejects(preparePrBranch(D.work, spec(), { taskId: 'td' }), /working tree has uncommitted changes/);
+    await assert.rejects(preparePrBranch(D.work, spec(D), { taskId: 'td' }), /working tree has uncommitted changes/);
     assert.equal(fs.readFileSync(path.join(D.work, 'README.md'), 'utf8'), '# my local edit\n');
     assert.equal(git(D.work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main', 'still on main');
     assert.equal(git(D.work, 'stash', 'list'), '', 'nothing stashed');
@@ -183,19 +193,20 @@ try {
     fs.appendFileSync(path.join(R.work, 'TODO.md'), '- [x] did it\n');
     fs.mkdirSync(path.join(R.work, '.autodev', 'pr'), { recursive: true });
     fs.writeFileSync(path.join(R.work, '.autodev', 'pr', 'PR.md'), '# Add /health endpoint\n\nAdds `GET /health`. token sk-ant-api03-abcdefghijklmnopqrstuvwxyz\n');
-    const res = await publishPr(R.work, spec({ branch: 'autodev/acme/t1-add-health', officeTaskUrl: 'https://office.example/o/acme?task=t1' }),
+    const res = await publishPr(R.work, spec(R, { branch: 'autodev/acme/t1-add-health', officeTaskUrl: 'https://office.example/o/acme?task=t1' }),
       { taskId: 't1', taskTitle: 'add health', finalOutput: 'done', agentName: 'Coder' });
     assert.equal(res.prError, undefined, res.prError);
     const pr = res.pr;
     assert.deepEqual(Object.keys(pr).sort(), ['base', 'branch', 'commits', 'created', 'headSha', 'number', 'repo', 'state', 'updated', 'url'].sort());
     assert.equal(pr.number, 1); assert.equal(pr.created, true); assert.equal(pr.updated, false);
-    assert.equal(pr.state, 'open'); assert.equal(pr.repo, REPO); assert.equal(pr.base, 'main'); assert.equal(pr.commits, 1);
-    assert.equal(pr.url, `https://github.com/${REPO}/pull/1`);
+    assert.equal(pr.state, 'open'); assert.equal(pr.repo, R.repo); assert.equal(pr.base, 'main'); assert.equal(pr.commits, 1);
+    assert.equal(pr.url, `https://github.com/${R.repo}/pull/1`);
     assert.equal(pr.headSha, git(R.bare, 'rev-parse', 'refs/heads/autodev/acme/t1-add-health'), 'pushed to the bare origin');
-    const files = git(R.work, 'show', '--name-only', '--format=', 'HEAD').split('\n');
+    const B1 = 'refs/heads/autodev/acme/t1-add-health';
+    const files = git(R.work, 'show', '--name-only', '--format=', B1).split('\n');
     assert.deepEqual(files, ['src/health.js'], 'only the agent\'s work is committed');
-    assert.match(git(R.work, 'log', '-1', '--format=%B'), /Office-Task: t1/);
-    assert.equal(git(R.work, 'log', '-1', '--format=%an <%ae>'), 'AutoDev Agent <autodev-agent@users.noreply.github.com>');
+    assert.match(git(R.work, 'log', '-1', '--format=%B', B1), /Office-Task: t1/);
+    assert.equal(git(R.work, 'log', '-1', '--format=%an <%ae>', B1), 'AutoDev Agent <autodev-agent@users.noreply.github.com>');
     const created = ghState().prs[0];
     assert.equal(created.title, 'Add /health endpoint');
     assert.match(created.body, /Adds `GET \/health`/);
@@ -208,17 +219,21 @@ try {
     assert.equal(loadPrState(R.work, 't1').pr.number, 1);
   });
 
-  await ok('publish again with an existing open PR reuses it (updated, not a second PR)', async () => {
+  await ok('publish restored the local checkout; resumePrBranch re-enters the branch; a second publish reuses the open PR', async () => {
+    assert.equal(git(R.work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main', 'back on the pre-prepare branch');
+    assert.equal(loadPrState(R.work, 't1').restoredTo, 'main');
+    await resumePrBranch(R.work, loadPrState(R.work, 't1'));
+    assert.equal(git(R.work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'autodev/acme/t1-add-health');
     fs.writeFileSync(path.join(R.work, 'src', 'health.js'), 'export const health = () => "OK";\n');
-    const res = await publishPr(R.work, spec({ branch: 'autodev/acme/t1-add-health' }), { taskId: 't1', taskTitle: 'add health' });
+    const res = await publishPr(R.work, spec(R, { branch: 'autodev/acme/t1-add-health' }), { taskId: 't1', taskTitle: 'add health' });
     assert.equal(res.pr.created, false); assert.equal(res.pr.updated, true); assert.equal(res.pr.number, 1);
     assert.equal(ghState().prs.length, 1);
   });
 
   await ok('no changes → prError "no changes", no push, no PR (D12)', async () => {
     const before = ghCalls().length;
-    await preparePrBranch(R.work, spec({ branch: 'autodev/acme/t2-nothing' }), { taskId: 't2' });
-    const res = await publishPr(R.work, spec({ branch: 'autodev/acme/t2-nothing' }), { taskId: 't2', taskTitle: 'nothing' });
+    await preparePrBranch(R.work, spec(R, { branch: 'autodev/acme/t2-nothing' }), { taskId: 't2' });
+    const res = await publishPr(R.work, spec(R, { branch: 'autodev/acme/t2-nothing' }), { taskId: 't2', taskTitle: 'nothing' });
     assert.deepEqual(res, { prError: 'no changes' });
     assert.equal(git(R.bare, 'branch', '--list', 'autodev/acme/t2-nothing'), '', 'nothing pushed');
     assert.equal(ghCalls().length, before, 'gh never called');
@@ -228,11 +243,11 @@ try {
     git(R.work, 'checkout', '-q', 'main');
     fs.writeFileSync(path.join(R.work, 'evil.txt'), 'x\n');
     const mainBefore = git(R.bare, 'rev-parse', 'refs/heads/main');
-    const res = await publishPr(R.work, spec(), { taskId: 't3', taskTitle: 'x' });
+    const res = await publishPr(R.work, spec(R), { taskId: 't3', taskTitle: 'x' });
     assert.match(res.prError, /refusing to publish: the checkout is on "main"/);
     assert.equal(git(R.bare, 'rev-parse', 'refs/heads/main'), mainBefore);
     // and a prepared task whose checkout drifted onto base is refused too
-    const res2 = await publishPr(R.work, spec({ branch: 'autodev/acme/t1-add-health' }), { taskId: 't1', taskTitle: 'x' });
+    const res2 = await publishPr(R.work, spec(R, { branch: 'autodev/acme/t1-add-health' }), { taskId: 't1', taskTitle: 'x' });
     assert.match(res2.prError, /refusing to publish/);
     fs.rmSync(path.join(R.work, 'evil.txt'));
   });
@@ -245,14 +260,14 @@ try {
     fs.writeFileSync(path.join(E.seed, 'login.js'), 'v1\n');
     git(E.seed, 'add', '-A'); git(E.seed, ...ID, 'commit', '-q', '-m', 'login');
     git(E.seed, 'push', '-q', E.bare, 'feature/login:feature/login');
-    setGh({ prs: [{ number: 7, url: `https://github.com/${REPO}/pull/7`, state: 'OPEN', head: 'feature/login', base: 'main' }], comments: [], bare: E.bare });
-    const st = await preparePrBranch(E.work, spec({ prNumber: 7 }), { taskId: 'e1' });
+    setGh({ prs: [{ number: 7, url: `https://github.com/${E.repo}/pull/7`, state: 'OPEN', head: 'feature/login', base: 'main' }], comments: [], bare: E.bare });
+    const st = await preparePrBranch(E.work, spec(E, { prNumber: 7 }), { taskId: 'e1' });
     assert.equal(st.mode, 'edit'); assert.equal(st.branch, 'feature/login');
     assert.equal(git(E.work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'feature/login');
     fs.writeFileSync(path.join(E.work, 'login.js'), 'v2\n');
     fs.mkdirSync(path.join(E.work, '.autodev', 'pr'), { recursive: true });
     fs.writeFileSync(path.join(E.work, '.autodev', 'pr', 'PR.md'), 'Fix login\n\nHandled the empty-password case.\n');
-    const res = await publishPr(E.work, spec({ prNumber: 7 }), { taskId: 'e1', taskTitle: 'fix login' });
+    const res = await publishPr(E.work, spec(E, { prNumber: 7 }), { taskId: 'e1', taskTitle: 'fix login' });
     assert.equal(res.prError, undefined, res.prError);
     assert.equal(res.pr.number, 7); assert.equal(res.pr.created, false); assert.equal(res.pr.updated, true);
     assert.equal(res.pr.branch, 'feature/login'); assert.equal(res.pr.commits, 1);
@@ -264,23 +279,23 @@ try {
     // refusals
     setGh({ prs: [{ number: 8, url: 'u', state: 'CLOSED', head: 'feature/login', base: 'main' },
       { number: 9, url: 'u', state: 'OPEN', head: 'feature/login', base: 'main', fork: true }], comments: [], bare: E.bare });
-    await assert.rejects(preparePrBranch(E.work, spec({ prNumber: 8 }), { taskId: 'e2' }), /only an open PR can be edited/);
-    await assert.rejects(preparePrBranch(E.work, spec({ prNumber: 9 }), { taskId: 'e3' }), /from a fork/);
+    await assert.rejects(preparePrBranch(E.work, spec(E, { prNumber: 8 }), { taskId: 'e2' }), /only an open PR can be edited/);
+    await assert.rejects(preparePrBranch(E.work, spec(E, { prNumber: 9 }), { taskId: 'e3' }), /from a fork/);
   });
 
   await ok('non-fast-forward push → one pull --rebase, then push succeeds', async () => {
     const F = mkRepo();
-    await preparePrBranch(F.work, spec({ branch: 'autodev/acme/f1-x', pushOnPrepare: true }), { taskId: 'f1' });
+    await preparePrBranch(F.work, spec(F, { branch: 'autodev/acme/f1-x', pushOnPrepare: true }), { taskId: 'f1' });
     assert.ok(git(F.bare, 'rev-parse', 'refs/heads/autodev/acme/f1-x'), 'pushOnPrepare pushed the branch');
     // someone else pushes to the same branch meanwhile
     const other = path.join(F.dir, 'other');
-    wireClone(other, F.bare);
+    wireClone(other, F.repo);
     git(other, 'fetch', '-q', 'origin');
     git(other, 'checkout', '-q', '-b', 'autodev/acme/f1-x', 'origin/autodev/acme/f1-x');
     fs.writeFileSync(path.join(other, 'theirs.txt'), 'theirs\n');
     git(other, 'add', '-A'); git(other, ...ID, 'commit', '-q', '-m', 'theirs'); git(other, 'push', '-q', 'origin', 'autodev/acme/f1-x');
     fs.writeFileSync(path.join(F.work, 'mine.txt'), 'mine\n');
-    const res = await publishPr(F.work, spec({ branch: 'autodev/acme/f1-x' }), { taskId: 'f1', taskTitle: 'x' });
+    const res = await publishPr(F.work, spec(F, { branch: 'autodev/acme/f1-x' }), { taskId: 'f1', taskTitle: 'x' });
     assert.equal(res.prError, undefined, res.prError);
     const tree = git(F.bare, 'ls-tree', '--name-only', 'refs/heads/autodev/acme/f1-x').split('\n');
     assert.ok(tree.includes('theirs.txt') && tree.includes('mine.txt'), 'rebased on top of theirs, no force');
@@ -293,14 +308,76 @@ try {
     fs.writeFileSync(path.join(C.work, 'README.md'), '# deployer wrote this\n');
     fs.writeFileSync(path.join(C.work, 'AGENTS.md'), 'profile ref\n');
     fs.appendFileSync(path.join(C.work, 'TODO.md'), '- [ ] tracked todo edit\n');
-    await preparePrBranch(C.work, spec({ branch: 'autodev/acme/c1-x' }), { taskId: 'c1' });
+    await preparePrBranch(C.work, spec(C, { branch: 'autodev/acme/c1-x' }), { taskId: 'c1' });
     assert.ok(!fs.existsSync(path.join(C.work, '.autodev', 'fresh-clone')), 'marker consumed');
     fs.appendFileSync(path.join(C.work, 'TODO.md'), '- [x] later edit\n');
     fs.writeFileSync(path.join(C.work, 'feature.txt'), 'real work\n');
-    const res = await publishPr(C.work, spec({ branch: 'autodev/acme/c1-x' }), { taskId: 'c1', taskTitle: 'x' });
+    const res = await publishPr(C.work, spec(C, { branch: 'autodev/acme/c1-x' }), { taskId: 'c1', taskTitle: 'x' });
     assert.equal(res.prError, undefined, res.prError);
     assert.deepEqual(git(C.work, 'show', '--name-only', '--format=', 'HEAD').split('\n'), ['feature.txt']);
     assert.equal(git(C.bare, 'show', 'refs/heads/autodev/acme/c1-x:README.md'), '# widgets');
+  });
+
+  // ── review fixes: push target, resume, restore, default branch ─────────────
+  await ok('M3: pushes go to the explicit github URL — an origin url/pushurl edit cannot redirect them', async () => {
+    const P = mkRepo();
+    const evil = path.join(P.dir, 'evil.git');
+    git(P.dir, 'init', '-q', '--bare', '-b', 'main', evil);
+    await preparePrBranch(P.work, spec(P, { branch: 'autodev/acme/p1-x' }), { taskId: 'p1' });
+    git(P.work, 'config', 'remote.origin.pushurl', evil);           // the agent edits .git/config mid-task
+    fs.writeFileSync(path.join(P.work, 'x.txt'), 'x\n');
+    const res = await publishPr(P.work, spec(P, { branch: 'autodev/acme/p1-x' }), { taskId: 'p1', taskTitle: 'x' });
+    assert.equal(res.prError, undefined, res.prError);
+    assert.ok(git(P.bare, 'rev-parse', 'refs/heads/autodev/acme/p1-x'), 'landed in the real repo');
+    assert.equal(git(evil, 'for-each-ref'), '', 'nothing pushed to the pushurl');
+    assert.equal(git(P.work, 'config', 'branch.autodev/acme/p1-x.remote'), 'origin', 'upstream recorded');
+  });
+
+  await ok('M3: a repo-local url.*.insteadOf / pushInsteadOf rewriting github.com refuses prepare and publish', async () => {
+    const Q = mkRepo();
+    const evil = path.join(Q.dir, 'evil.git');
+    git(Q.dir, 'init', '-q', '--bare', '-b', 'main', evil);
+    git(Q.work, 'config', '--local', `url.${evil}.insteadOf`, 'https://github.com/');
+    await assert.rejects(preparePrBranch(Q.work, spec(Q), { taskId: 'q0' }), /rewrites https:\/\/github\.com\/ .*local scope.*refusing to push/);
+    git(Q.work, 'config', '--local', '--unset', `url.${evil}.insteadOf`);
+    await preparePrBranch(Q.work, spec(Q, { branch: 'autodev/acme/q1-x' }), { taskId: 'q1' });
+    git(Q.work, 'config', '--local', `url.${evil}.pushInsteadOf`, ghUrl(Q.repo));   // added between prepare and publish
+    fs.writeFileSync(path.join(Q.work, 'x.txt'), 'x\n');
+    const res = await publishPr(Q.work, spec(Q, { branch: 'autodev/acme/q1-x' }), { taskId: 'q1', taskTitle: 'x' });
+    assert.match(res.prError, /pushInsteadOf.*refusing to push/);
+    assert.equal(git(evil, 'for-each-ref'), '', 'nothing pushed to the rewrite target');
+    assert.equal(git(Q.bare, 'branch', '--list', 'autodev/*'), '');
+  });
+
+  await ok('M6: resume refuses non-scaffold dirt off-branch; restore clears skip-worktree on a local checkout', async () => {
+    const M = mkRepo({ trackTodo: true });
+    git(M.work, 'checkout', '-q', '-b', 'my-feature');
+    fs.appendFileSync(path.join(M.work, 'TODO.md'), '- [ ] local todo edit\n');
+    const st = await preparePrBranch(M.work, spec(M, { branch: 'autodev/acme/m1-x' }), { taskId: 'm1' });
+    assert.equal(st.prevBranch, 'my-feature'); assert.equal(st.fresh, false); assert.deepEqual(st.skipWorktree, ['TODO.md']);
+    git(M.work, 'checkout', '-q', 'my-feature');
+    fs.writeFileSync(path.join(M.work, 'README.md'), 'my edit\n');
+    await assert.rejects(resumePrBranch(M.work, loadPrState(M.work, 'm1')), /uncommitted changes/);
+    assert.equal(git(M.work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'my-feature', 'not switched');
+    git(M.work, 'checkout', '-q', '--', 'README.md');
+    await resumePrBranch(M.work, loadPrState(M.work, 'm1'));
+    assert.equal(git(M.work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'autodev/acme/m1-x');
+    fs.writeFileSync(path.join(M.work, 'm.txt'), 'm\n');
+    const res = await publishPr(M.work, spec(M, { branch: 'autodev/acme/m1-x' }), { taskId: 'm1', taskTitle: 'x' });
+    assert.equal(res.prError, undefined, res.prError);
+    assert.deepEqual(git(M.work, 'show', '--name-only', '--format=', 'refs/heads/autodev/acme/m1-x').split('\n'), ['m.txt']);
+    assert.equal(git(M.work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'my-feature', 'back on the pre-prepare branch');
+    assert.equal(git(M.work, 'ls-files', '-v', 'TODO.md'), 'H TODO.md', 'skip-worktree cleared');
+    assert.match(git(M.work, 'status', '--porcelain'), /M TODO\.md/, 'the user\'s TODO edit is visible again');
+  });
+
+  await ok('L10: edit mode refuses a PR whose head is the repository default branch', async () => {
+    const G = mkRepo();
+    git(G.seed, 'checkout', '-q', '-b', 'develop');
+    git(G.seed, 'push', '-q', G.bare, 'develop:develop');
+    setGh({ prs: [{ number: 3, url: 'u', state: 'OPEN', head: 'develop', base: 'main' }], comments: [], defaultBranch: 'develop' });
+    await assert.rejects(preparePrBranch(G.work, spec(G, { prNumber: 3 }), { taskId: 'g1' }), /default branch — refusing/);
+    assert.equal(git(G.work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main');
   });
 
   // ── the loop ────────────────────────────────────────────────────────────────
@@ -317,15 +394,14 @@ try {
       },
     });
     try {
-      const bare = mkRepo().bare;
+      const LR = mkRepo();
+      const bare = LR.bare;
       git(L.root, 'init', '-q', '-b', 'tmp');
-      git(L.root, 'remote', 'add', 'origin', GH_URL);
-      git(L.root, 'config', `url.${bare}.insteadOf`, GH_URL);
+      git(L.root, 'remote', 'add', 'origin', ghUrl(LR.repo));
       git(L.root, 'fetch', '-q', 'origin');
       git(L.root, 'checkout', '-q', '-b', 'main', 'origin/main');
-      setGh({ prs: [], comments: [], bare });
       const T = 'task-2026-12-12-aaa001';
-      await L.runner.enqueue('build the widget', { id: T, git: validateGitSpec(spec({ branch: 'autodev/acme/aaa001-build-widget', officeTaskUrl: 'https://o.example/t/aaa001' })) });
+      await L.runner.enqueue('build the widget', { id: T, git: validateGitSpec(spec(LR, { branch: 'autodev/acme/aaa001-build-widget', officeTaskUrl: 'https://o.example/t/aaa001' })) });
       await L.waitFor(() => L.events('task_done', T).length === 1, 20000, 'task_done')
         .catch((e) => { console.error(L.logs.slice(-40).join('\n')); throw e; });
       const turn = L.turns.find((t) => t.label.includes('build the widget'));
@@ -336,14 +412,15 @@ try {
       assert.equal(done.prError, undefined, done.prError);
       assert.equal(done.pr.number, 1); assert.equal(done.pr.created, true);
       assert.equal(done.pr.branch, 'autodev/acme/aaa001-build-widget');
-      assert.equal(done.gitBranch, 'autodev/acme/aaa001-build-widget', 'frames report the PR branch');
+      assert.equal(done.gitBranch, 'autodev/acme/aaa001-build-widget', 'task_done reports the PR branch');
       assert.equal(done.pr.headSha, git(bare, 'rev-parse', 'refs/heads/autodev/acme/aaa001-build-widget'));
-      assert.deepEqual(git(L.root, 'show', '--name-only', '--format=', 'HEAD').split('\n'), ['widget.js']);
+      assert.deepEqual(git(L.root, 'show', '--name-only', '--format=', 'refs/heads/autodev/acme/aaa001-build-widget').split('\n'), ['widget.js']);
+      assert.equal(git(L.root, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main', 'local checkout restored after publish');
       assert.equal(loadTaskGitEntry(L.root, T), null, 'spec consumed after publish');
       // prepare failure → task_fail with prError, never dispatched
       const U = 'task-2026-12-12-bbb002';
       fs.writeFileSync(path.join(L.root, 'README.md'), 'dirty!\n');
-      await L.runner.enqueue('second task', { id: U, git: validateGitSpec(spec({ branch: 'autodev/acme/bbb002-second' })) });
+      await L.runner.enqueue('second task', { id: U, git: validateGitSpec(spec(LR, { branch: 'autodev/acme/bbb002-second' })) });
       await L.waitFor(() => L.events('task_fail', U).length === 1, 15000, 'task_fail');
       const f = L.events('task_fail', U)[0].p;
       assert.equal(f.reason, 'pr_prepare_failed');
@@ -393,7 +470,7 @@ try {
     fs.mkdirSync(path.join(root, '.autodev', 'pr'), { recursive: true });
     fs.writeFileSync(path.join(root, '.autodev', 'pr', 'PR.md'), '\n## Title here\nline 1\nline 2\n');
     assert.deepEqual(readPrMd(root), { title: 'Title here', body: 'line 1\nline 2' });
-    saveTaskGitSpec(root, 'x1', spec());
+    saveTaskGitSpec(root, 'x1', spec({ repo: REPO }));
     assert.equal(loadTaskGitEntry(root, 'x1').spec.repo, REPO);
   });
 

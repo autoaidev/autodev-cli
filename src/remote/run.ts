@@ -213,7 +213,8 @@ export class RemoteSession {
     }
 
     // ── credentials + consent ────────────────────────────────────────────────
-    const creds = await gatherLocalCredentials(provider, { managed: !!o.managedCreds });
+    // The forwarded access token must outlive the whole run (server default 60 min) + slack.
+    const creds = await gatherLocalCredentials(provider, { managed: !!o.managedCreds, minValidMinutes: (maxMinutes ?? 60) + 10 });
     out.info(`Remote run → office ${slug} · ${repoUrl} (base ${base}) · ${providerLabel(provider)}${o.model ? ` · model ${o.model}` : ''}`);
     if (useBundle) {
       out.plain(`  Repo: your local checkout (HEAD${dirty.length ? ` + ${dirty.length} uncommitted file(s) as a WIP commit` : ', unpushed commits'}) — the PR branch starts from it; your working tree is not touched`);
@@ -357,7 +358,7 @@ export class RemoteSession {
       let all = true;
       for (const f of creds.providerFiles) {
         let data: Buffer;
-        try { data = fs.readFileSync(f.local); } catch { all = false; break; }
+        try { data = f.content ?? fs.readFileSync(f.local); } catch { all = false; break; }
         const r = await sshExec(t, remoteWriteFileCmd(f.remote), { input: data, timeoutMs: 60_000 });
         if (r.code !== 0) { all = false; out.warn(`  ⚠ copying ~/${f.remote} failed (${redactSecrets(r.stderr.trim()).slice(0, 200)})`); break; }
       }

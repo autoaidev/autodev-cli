@@ -23,6 +23,7 @@ import { parseTodo, shortId, isValidTaskId } from '../todo';
 import { todoWriter } from '../todoWriteManager';
 import { TodoTaskVerifier, TodoState } from '../todoTaskVerifier';
 import type { SteerReceipt } from '../harness/types';
+import { saveTaskGitSpec, type StoredGitSpec } from '../git/prFlow';
 
 export type EnqueuePriority = 'normal' | 'high';
 export type EnqueueSource = 'harness' | 'office' | 'todo' | 'discord' | 'email';
@@ -36,6 +37,14 @@ export interface EnqueueOptions {
   source?: EnqueueSource;
   /** Office DB task id to ack (task_ack) once the line is durable. Office path only. */
   dbTaskId?: string;
+  /**
+   * Validated office git spec (PR mode, `metadata.git`). Persisted to
+   * `.autodev/pr/specs.json` keyed by the task id BEFORE the line is written, so
+   * the loop never picks the task without it (and it survives a restart).
+   * `{invalid}` = the office sent a spec that failed validation: the loop fails
+   * the task with `prError` rather than running it outside PR mode.
+   */
+  git?: StoredGitSpec;
 }
 
 export interface EnqueueResult {
@@ -139,6 +148,8 @@ export interface TaskEnqueuerOptions {
   intervalMs?: number;
   confirmTicks?: number;
   log?: (msg: string) => void;
+  /** Workspace root — where a task's git spec is persisted (`.autodev/pr/specs.json`). */
+  getWorkspaceRoot?: () => string | undefined;
 }
 
 /** Cap on the per-id bookkeeping kept alongside the verifier (plan §6). */
@@ -224,6 +235,11 @@ export class TaskEnqueuer {
     const high = opts.priority === 'high';
     let existed = false;
     try { existed = parseTodo(todoPath).some(t => t.id === id); } catch { /* treat as new */ }
+    if (opts.git) {
+      const root = this._opts.getWorkspaceRoot?.();
+      if (!root) { throw new Error('cannot persist the task git spec: workspace root unknown'); }
+      saveTaskGitSpec(root, id, opts.git);
+    }
     await this._write(id, clean, high);
     this._meta.delete(id);
     this._meta.set(id, { high, source: opts.source ?? 'harness' });

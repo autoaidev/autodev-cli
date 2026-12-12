@@ -53,6 +53,7 @@ import { decideProfileInclusion, loadProfileTurns, saveProfileTurns, resetProfil
 import { ConfigManager } from './configManager';
 import { createAgentBackup, uploadAgentBackup, downloadAgentBackup, restoreAgentBackup, isTrustedDownloadUrl } from './agentBackup';
 import { CLI_VERSION } from './version';
+import { loadTaskGitEntry, loadPrState, preparePrBranch, publishPr, prModePromptBlock, removeTaskGitSpec, type PrState, type PublishResult } from './git/prFlow';
 
 // ---------------------------------------------------------------------------
 // Persistent-CLI predicates (Phase 2). A CLI provider that runs through its
@@ -589,6 +590,7 @@ export class TaskLoopRunner implements LoopControl {
     getTodoPath: () => this._todoFile(),
     onWake: () => this._wakeIdleSleep(),
     log: (m) => this._cb?.log(m),
+    getWorkspaceRoot: () => this._workspaceRoot ?? this._cb?.workspaceRoot,
   });
   private readonly _lifecycleListeners = new Set<LifecycleListener>();
   private readonly _steerDeliveredListeners = new Set<SteerDeliveredListener>();
@@ -3497,6 +3499,19 @@ export class TaskLoopRunner implements LoopControl {
         continue;
       }
 
+      // ── PR mode: a task carrying an office git spec runs on its own branch ──
+      // Prepared once, before its FIRST turn (state persisted in
+      // .autodev/pr/state-<id>.json, so a retry / restart reuses it). A prepare
+      // failure fails the task (task_fail + prError) — it never runs outside PR mode.
+      let prState: PrState | null = null;
+      if (task.id && this._workspaceRoot && !watchingInProgress) {
+        const prep = await this._preparePrTask(todoPath, task);
+        if (prep === 'failed') { this._clearCurrentTask(); continue; }
+        prState = prep;
+        // Cancelled (queued) while the branch was being prepared — never dispatch it.
+        if (prState && this._tombstones.has(task.id) && !this._cancel) { this._clearCurrentTask(); continue; }
+      }
+
       if (!watchingInProgress) {
         this._iterations++;
         // Track how many times we've dispatched this specific task.
@@ -3543,6 +3558,8 @@ export class TaskLoopRunner implements LoopControl {
           this._completedCount++;
           // G3: the forced [x] is now visible — task_done labelled unverified.
           this._forcedDone.delete(taskKey);
+          // PR mode: publish whatever was done BEFORE task_done (a PR failure never fails the task).
+          const forcedPr = await this._publishPrTask(task, '');
           this._notifyWebhook('task_done', {
             iteration: this._iterations,
             task:      { text: task.text, id: task.id },
@@ -3552,6 +3569,7 @@ export class TaskLoopRunner implements LoopControl {
             workDir:   this._workspaceRoot,
             gitRepo:   this._gitRepo,
             gitBranch: this._gitBranch,
+            ...forcedPr,
           });
           continue;
         }
@@ -3650,6 +3668,12 @@ export class TaskLoopRunner implements LoopControl {
       if (heldTaken.length && this._workspaceRoot) {
         const notes = heldTaken.map((h) => `- ${h.text}`).join('\n');
         const combined = `⚡ STEER — the operator left ${heldTaken.length > 1 ? 'these notes' : 'this note'} for this task before it started:\n${notes}\n\nApply ${heldTaken.length > 1 ? 'them' : 'it'} while doing the task below.\n\n---\n${prompt}`;
+        try { messageFile = writeMessageFile(this._workspaceRoot, combined); } catch { /* keep original */ }
+        prompt = combined;
+      }
+      // PR mode: every turn of a git-spec task carries the branch rules.
+      if (prState && this._workspaceRoot) {
+        const combined = `${prompt}\n\n---\n${prModePromptBlock(prState)}`;
         try { messageFile = writeMessageFile(this._workspaceRoot, combined); } catch { /* keep original */ }
         prompt = combined;
       }
@@ -4164,6 +4188,10 @@ export class TaskLoopRunner implements LoopControl {
         }
 
         this._cb?.log(`\u2705 Task done: ${task.text}`);
+        // PR mode: commit + push + open/update the PR BEFORE task_done, so the
+        // office gets the `pr` record (or `prError`) on the same frame. The task is
+        // already committed as done here; a PR failure never flips it to failed.
+        const prResult = await this._publishPrTask(task, taskOutput); // cancel-ok: past the last cancel check, the task is committed done
         this._notifyWebhook('task_done', {
           iteration: this._iterations,
           task:      { text: task.text, id: task.id },
@@ -4174,6 +4202,7 @@ export class TaskLoopRunner implements LoopControl {
           workDir:   this._workspaceRoot,
           gitRepo:   this._gitRepo,
           gitBranch: this._gitBranch,
+          ...prResult,
         });
         const discordOutput = taskOutput
           ? `\n\`\`\`\n${taskOutput.slice(0, 1800)}\n\`\`\``
@@ -5565,6 +5594,71 @@ export class TaskLoopRunner implements LoopControl {
       }, 3_000);
     });
     // @cancel-invariant:end
+  }
+
+  /**
+   * PR mode prepare for a picked task. null = not a PR task; the PrState when
+   * the branch is ready (prepared now or earlier); 'failed' = the task was
+   * failed (task_fail with prError, line moved to ## Failed).
+   */
+  private async _preparePrTask(todoPath: string, task: Task): Promise<PrState | null | 'failed'> {
+    const root = this._workspaceRoot;
+    if (!root || !task.id) { return null; }
+    const entry = loadTaskGitEntry(root, task.id);
+    if (!entry) { return null; }
+    let err = entry.error ?? '';
+    if (entry.spec) {
+      const existing = loadPrState(root, task.id);
+      if (existing && existing.branch) { this._notePrBranch(existing.branch); return existing; }
+      try {
+        const st = await preparePrBranch(root, entry.spec, { taskId: task.id, taskTitle: discordLabel(task.text), log: (m) => this._cb?.log(m) });
+        this._notePrBranch(st.branch);
+        return st;
+      } catch (e) {
+        err = e instanceof Error ? e.message : String(e);
+      }
+    }
+    this._failedCount++;
+    this._cb?.log(`⛔ PR mode: could not prepare the branch — failing the task: ${err}`);
+    this._notifyWebhook('task_fail', {
+      iteration: this._iterations,
+      task:      { text: task.text, id: task.id },
+      duration:  0,
+      error:     `PR prepare failed: ${err}`,
+      reason:    'pr_prepare_failed',
+      prError:   err,
+      workDir:   this._workspaceRoot,
+      gitRepo:   this._gitRepo,
+      gitBranch: this._gitBranch,
+    });
+    this._notifyDiscord(`⛔ **PR prepare failed:** ${err}\n${discordLabel(task.text)}`);
+    const moved = await todoWriter.moveToFailed(todoPath, task, 'pr prepare failed').catch(() => false);
+    if (!moved) { await todoWriter.markDone(todoPath, task).catch(() => {}); }
+    return 'failed';
+  }
+
+  /**
+   * PR mode publish after a task reached done: `{}` for a non-PR task, else
+   * `{pr}` or `{prError}` for the task_done payload. Never throws.
+   */
+  private async _publishPrTask(task: Task, finalOutput: string): Promise<PublishResult> {
+    const root = this._workspaceRoot;
+    if (!root || !task.id) { return {}; }
+    const entry = loadTaskGitEntry(root, task.id);
+    if (!entry) { return {}; }
+    if (!entry.spec) { return { prError: entry.error ?? 'invalid git spec' }; }
+    if (!loadPrState(root, task.id)) { return { prError: 'the PR branch was never prepared' }; }
+    const agentName = String(this._settings?.sessionName || this._settings?.webhookSlug || this._hostname || '').trim() || undefined;
+    const res = await publishPr(root, entry.spec, { taskId: task.id, taskTitle: discordLabel(task.text), finalOutput, agentName }, { log: (m) => this._cb?.log(m) });
+    if (res.prError) { this._cb?.log(`⚠ PR mode: ${res.prError === 'no changes' ? 'no changes — no PR opened' : `publish failed: ${res.prError}`}`); }
+    removeTaskGitSpec(root, task.id);
+    return res;
+  }
+
+  /** The checkout moved to a PR branch: every later frame reports it. */
+  private _notePrBranch(branch: string): void {
+    this._gitBranch = branch;
+    this._webhook?.mergeMeta({ gitBranch: branch });
   }
 
   private _disposeWatcher(): void {

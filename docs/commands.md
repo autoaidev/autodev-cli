@@ -7,7 +7,7 @@ same text in your terminal.
 Unless noted, `[path]` is the workspace directory and defaults to the current directory.
 
 - [Top-level shortcut](#top-level-shortcut)
-- Workspace: [`init`](#autodev-init-path) · [`start`](#autodev-start-path) · [`status`](#autodev-status-path) · [`config`](#autodev-config-path) · [`tail-output`](#autodev-tail-output-path)
+- Workspace: [`init`](#autodev-init-path) · [`start`](#autodev-start-path) · [`pr`](#autodev-pr-preparepublishstatus-path) · [`status`](#autodev-status-path) · [`config`](#autodev-config-path) · [`tail-output`](#autodev-tail-output-path)
 - Office: [`login`](#autodev-login) · [`office`](#autodev-office-slug) · [`connect`](#autodev-connect-path) · [`mcp-operate`](#autodev-mcp-operate-path) · [`deprovision`](#autodev-deprovision-path)
 - Runners and models: [`providers`](#autodev-providers) · [`defaults`](#autodev-defaults) · [`models`](#autodev-models)
 - MCP: [`mcp list|add|remove|resync|enable|disable|catalog|demo-key|gimp-install-plugin|detect`](#autodev-mcp)
@@ -103,6 +103,8 @@ the same shutdown and exits 0.
 | `-m, --model <model>` | see below | Model for this run (applied in memory, never saved) |
 | `--todo <file>` | `TODO.md` | Task file, relative to the workspace |
 | `--once` | off | Exit when the TODO drains instead of polling forever |
+| `--exit-when-done` | off | Remote-run mode (1.7.0): keep polling through the initial empty drain; exit once ≥1 task reached a terminal state and nothing is pending, writing `.autodev/remote-result.json`. Env `AUTODEV_EXIT_WHEN_DONE=1`. Overrides `--once` |
+| `--first-task-timeout <min>` | `20` | With `--exit-when-done`: exit 3 when no task arrived within this many minutes (fractional allowed). Env `AUTODEV_FIRST_TASK_TIMEOUT_MIN` (or `AUTODEV_FIRST_TASK_TIMEOUT_MS`) |
 | `--session-name <name>` | | Display name (opencode `--title`, copilot `--name`, office) |
 | `--force` | | Start even if another live loop owns this workspace (no wait, no refusal) |
 
@@ -130,7 +132,8 @@ Duplicate-loop guards (`--force` skips both):
   it can still run beside a CLI loop on the same workspace.
 
 Exit codes: 0 normal end (`--once`, office removal, office duplicate), 75 another loop owns
-the workspace, 130 SIGINT, 143 SIGTERM, 1 error.
+the workspace, 130 SIGINT, 143 SIGTERM, 1 error. With `--exit-when-done`: 0 all tasks done,
+2 a task failed or was cancelled, 3 no task arrived in time (see [pr-mode.md](pr-mode.md)).
 An explicit `start` also clears the `.autodev/stopped` marker.
 
 Details: [HARNESS-API.md §11](HARNESS-API.md#11-behaviour-changes-in-160).
@@ -139,7 +142,22 @@ Details: [HARNESS-API.md §11](HARNESS-API.md#11-behaviour-changes-in-160).
 autodev start                         # cwd, resolved runner
 autodev start ~/proj -p opencode-cli -m anthropic/claude-sonnet-4-5
 autodev start . --once --todo BACKLOG.md
+autodev start . -p grok-acp --exit-when-done --first-task-timeout 10   # ephemeral remote-run VM
 ```
+
+### `autodev pr prepare|publish|status [path]`
+
+PR mode by hand (1.7.0). The loop runs the same code (`src/git/prFlow.ts`) for an office
+task that carries a git spec; see [pr-mode.md](pr-mode.md). Each prints one JSON object on
+stdout and exits 1 with `{"error": …}` (or `{"prError": …}` for publish) on failure.
+`--task-id <id>` keys the state file `.autodev/pr/state-<id>.json` (default `manual`);
+`--repo <owner/name>` defaults to the github.com repo of `origin`.
+
+| Subcommand | Flags | Effect |
+|---|---|---|
+| `prepare` | `--base <b>` (required), `--branch <autodev/…>` or `--pr <n>`, `--push`, `--title`, `--draft` | Check out a new `autodev/…` branch from `origin/<base>`, or an open same-repo PR's head. Refuses a dirty tree (scaffold excepted) and an origin that is not the repo. Prints the prepared state |
+| `publish` | `--title`, `--body-file <file>`, `--draft`, `--base` (no prepared state) | Commit, push (no force; one `pull --rebase` on non-fast-forward), open the PR or reuse the open one; in edit mode comment on the PR. Prints the `pr` record, or `{"prError":"no changes"}` |
+| `status` | `--pr <n>` | `gh pr view --json …` for that PR or the current branch |
 
 ### `autodev status [path]`
 

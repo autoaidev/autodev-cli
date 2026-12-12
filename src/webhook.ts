@@ -59,6 +59,9 @@ export class WebhookClient {
 
   setMeta(meta: Record<string, unknown>): void { this.meta = meta; }
 
+  /** Merge keys into the meta every frame carries (e.g. gitBranch after a PR-mode checkout). */
+  mergeMeta(partial: Record<string, unknown>): void { this.meta = { ...this.meta, ...partial }; }
+
   /**
    * Provide a WebSocket sender function. When set and connected, events will
    * be sent over the WS connection instead of HTTP POST — avoiding the

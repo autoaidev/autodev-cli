@@ -13,6 +13,7 @@ import { loadUserConfig } from '../core/userConfig';
 import { modelKeyForProvider, registerRuntimeModel, resolveRunnerModel, resolveRunnerProvider, runnerDefaultsFromConfig } from '../core/runnerDefaults';
 import type { HarnessHandle } from '../harness/engine';
 import { installShutdownSignals, onShutdown, requestShutdown, shutdownTimeoutMs } from '../core/shutdown';
+import { ExitWhenDoneWatcher, exitWhenDoneFromEnv, firstTaskTimeoutMs, writeRemoteResult, buildRemoteResult } from '../core/exitWhenDone';
 
 /**
  * Exit code when another loop / harness owns the workspace root (EX_TEMPFAIL):
@@ -52,9 +53,11 @@ export function startCommand(program: Command): void {
     .option('-m, --model <model>', 'Model for this run (default: the workspace\'s <runner>Model, else your `autodev defaults` model, else the runner\'s own default)')
     .option('--todo <file>', 'Path to the TODO file (relative to workspace; default: .autodev/settings.json todoPath, else TODO.md)')
     .option('--once', 'Run until the TODO drains, then exit (default: poll forever)')
+    .option('--exit-when-done', 'Exit after the first task(s) reach a terminal state and nothing is pending; write .autodev/remote-result.json (exit 0 done, 2 failed, 3 no task). Env AUTODEV_EXIT_WHEN_DONE=1')
+    .option('--first-task-timeout <min>', 'With --exit-when-done: exit 3 when no task arrived within this many minutes (default 20; env AUTODEV_FIRST_TASK_TIMEOUT_MIN)')
     .option('--session-name <name>', 'Display name for this session (opencode --title, copilot --name, shown in pixel-office)')
     .option('--force', 'Start even if another loop already owns this workspace (bypass the duplicate-loop guard)')
-    .action(async (workspacePath: string | undefined, opts: { provider?: string; model?: string; todo?: string; once?: boolean; sessionName?: string; force?: boolean }) => {
+    .action(async (workspacePath: string | undefined, opts: { provider?: string; model?: string; todo?: string; once?: boolean; exitWhenDone?: boolean; firstTaskTimeout?: string; sessionName?: string; force?: boolean }) => {
       const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
 
       // ── Root lock / duplicate-loop guard (core/rootLock.ts) ────────────────
@@ -126,6 +129,8 @@ export function startCommand(program: Command): void {
       }
       process.on('exit', () => { try { releaseLock(); } catch { /* never block exit */ } });
 
+      // AUTODEV_EXIT_WHEN_DONE=1 applies to `start` only (never to `harness serve`).
+      if (!opts.exitWhenDone && exitWhenDoneFromEnv()) { opts.exitWhenDone = true; }
       await runLoopProcess(cwd, opts, {
         afterShutdownSetup: () => { onShutdown('root lock', () => { try { releaseLock(); } catch { /* ignore */ } }); },
       });
@@ -138,6 +143,10 @@ export interface LoopProcessOptions {
   model?: string;
   todo?: string;
   once?: boolean;
+  /** `--exit-when-done` (also env AUTODEV_EXIT_WHEN_DONE=1). */
+  exitWhenDone?: boolean;
+  /** `--first-task-timeout <min>` (fractional minutes allowed). */
+  firstTaskTimeout?: string;
   sessionName?: string;
 }
 
@@ -301,11 +310,33 @@ export async function runLoopProcess(cwd: string, opts: LoopProcessOptions, hook
     log.error(`Unhandled rejection (kept alive): ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}`);
   });
 
+  // ── --exit-when-done (remote-run VMs): NOT --once — the initial empty drain
+  // does not end the process; it exits once ≥1 task reached a terminal state and
+  // nothing is pending (or no task arrived in time), through the ONE shutdown
+  // path so task_done (with its `pr`) and the offline notice are flushed first.
+  const exitWhenDone = !!opts.exitWhenDone;
+  let once = !!opts.once;
+  if (exitWhenDone && once) { log.warn('⚠ --exit-when-done overrides --once.'); once = false; }
+  let exitWatcher: ExitWhenDoneWatcher | null = null;
+  if (exitWhenDone) {
+    const ftMs = firstTaskTimeoutMs(opts.firstTaskTimeout);
+    log.info(`Exit mode : --exit-when-done (first task within ${ftMs % 60_000 === 0 ? `${ftMs / 60_000} min` : `${Math.round(ftMs / 1000)}s`})`);
+    exitWatcher = new ExitWhenDoneWatcher({
+      root: cwd,
+      control: AutoDev.loop.control,
+      todoPath: () => todoFile,
+      firstTaskTimeoutMs: ftMs,
+      log: (m) => log.info(m),
+      onExit: (result, code) => { void requestShutdown(`--exit-when-done: ${result.status}`, code); },
+    });
+    exitWatcher.start();
+  }
+
   try {
     const options: LoopStartOptions = {
       cwd,
       provider: resolvedProvider.provider as LoopStartOptions['provider'],
-      ...(opts.once ? { once: true } : {}),
+      ...(once ? { once: true } : {}),
       ...(opts.todo ? { todoPath: todoFile } : {}),
       ...(hooks.onHarness ? { onHarness: hooks.onHarness } : {}),
       ...(hooks.noOffice ? { noOffice: true } : {}),
@@ -321,9 +352,13 @@ export async function runLoopProcess(cwd: string, opts: LoopProcessOptions, hook
     };
     await AutoDev.loop.start(options);
     log.success('\n✅ Task loop finished.');
-    if (opts.once) { await requestShutdown('--once complete', 0); }
+    if (once) { await requestShutdown('--once complete', 0); }
   } catch (err: unknown) {
     log.error(`Loop error: ${(err as Error).message}`);
+    if (exitWatcher) {
+      exitWatcher.stop();
+      try { writeRemoteResult(cwd, { ...buildRemoteResult([]), status: 'error', exitCode: 1, error: (err as Error).message }); } catch { /* best effort */ }
+    }
     process.exit(1);
   }
 }

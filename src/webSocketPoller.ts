@@ -1,3 +1,4 @@
+import { parseGitSpec, type StoredGitSpec } from './git/prFlow';
 import * as net from 'net';
 import * as tls from 'tls';
 import * as crypto from 'crypto';
@@ -228,6 +229,7 @@ export class WebSocketPoller {
         getTodoPath: () => this._todoPath,
         onWake: () => this._onTaskAppend?.(),
         log: (m) => this._log(m),
+        getWorkspaceRoot: () => this._workspaceRoot,
       });
       this._ownEnqueuer.setAckSink((dbTaskId) => this._sendTaskAck(dbTaskId));
     }
@@ -858,7 +860,19 @@ export class WebSocketPoller {
       // DURABLY present. Until then the office's 45s redelivery sweep stays armed
       // as a backstop, so a CLI crash before the line is durable still gets the
       // task re-pushed.
-      this._queue().enqueue(fullText, { id: wsTaskId, source: 'office', dbTaskId })
+      // PR mode (docs: pixel-office REMOTE-PR-WORKFLOW.md 5.1): an office task may
+      // carry `metadata.git`. Validated strictly here; an invalid spec is still
+      // enqueued (marked invalid) so the loop reports it as failed with prError
+      // instead of silently working outside PR mode.
+      let git: StoredGitSpec | undefined;
+      if (meta['git'] !== undefined && meta['git'] !== null) {
+        const parsed = parseGitSpec(meta['git']);
+        git = parsed.spec ?? { invalid: parsed.error ?? 'invalid git spec' };
+        this._log(parsed.spec
+          ? `WS task carries a git spec: ${parsed.spec.repo} base=${parsed.spec.base}${parsed.spec.prNumber ? ` pr=#${parsed.spec.prNumber}` : ''}`
+          : `WS task git spec rejected: ${parsed.error}`);
+      }
+      this._queue().enqueue(fullText, { id: wsTaskId, source: 'office', dbTaskId, ...(git ? { git } : {}) })
         .then(() => {
           // At-least-once: only record the delivery as seen AFTER the durable
           // TODO append succeeds. On failure we leave it unseen so the server's

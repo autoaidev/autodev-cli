@@ -1,0 +1,683 @@
+// ---------------------------------------------------------------------------
+// prFlow — the deterministic branch / commit / push / pull-request path for an
+// office task that carries a git spec (pixel-office docs/REMOTE-PR-WORKFLOW.md,
+// decisions D2/D3/D10/D11/D12/D16, contracts 5.1-5.4).
+//
+// The CLI does the git work, never the model: the model is told not to push and
+// may write `.autodev/pr/PR.md` (first line = title, rest = body). The same code
+// runs on an ephemeral VM and in a local office checkout.
+//
+// Safety rules (enforced here, not by the caller):
+//   - every git/gh call is execFile with an argument array (no shell), with
+//     GIT_TERMINAL_PROMPT=0 / GH_PROMPT_DISABLED=1; tokens come from git's / gh's
+//     own credential stores — never argv, never logs (error text is scrubbed);
+//   - `origin` must point at github.com/<spec.repo> (the raw configured URL, not
+//     an insteadOf rewrite) — we never push anywhere else;
+//   - never push to `base`, never force-push, new branches must start with
+//     `autodev/`, PR edit only on an OPEN same-repo PR; one `pull --rebase` retry
+//     on a non-fast-forward push, then fail;
+//   - a dirty tree (non-scaffold) refuses prepare; we never stash or reset.
+// ---------------------------------------------------------------------------
+
+import { execFile } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { redactSecrets } from '../core/redactSecrets';
+import { writeFileSecure } from '../core/secureFile';
+
+/** Task git spec delivered by the office (contract 5.1). */
+export interface GitSpec {
+  mode: 'pr';
+  /** `owner/name` on github.com. */
+  repo: string;
+  base: string;
+  /** New-work branch (must start with `autodev/`); ignored in edit mode. */
+  branch?: string;
+  /** Set → edit mode (follow-up on that PR's head branch). */
+  prNumber?: number | null;
+  draft?: boolean;
+  /** Push the fresh branch right after prepare (leader feature branch). */
+  pushOnPrepare?: boolean;
+  officeTaskUrl?: string;
+  title?: string;
+}
+
+/** The `pr` record reported in task_done metadata (contract 5.2). */
+export interface PrRecord {
+  url: string;
+  number: number;
+  repo: string;
+  branch: string;
+  base: string;
+  state: string;
+  created: boolean;
+  updated: boolean;
+  headSha: string;
+  commits: number;
+}
+
+/** What prepare recorded in `.autodev/pr/state-<taskId>.json`. */
+export interface PrState {
+  taskId: string;
+  spec: GitSpec;
+  mode: 'new' | 'edit';
+  branch: string;
+  base: string;
+  /** Commit the branch started from at prepare (new commits are counted from here). */
+  baseSha: string;
+  startedAt: string;
+  prNumber?: number | null;
+  /** Filled after a successful publish. */
+  pr?: PrRecord;
+  publishedAt?: string;
+}
+
+export interface PublishResult { pr?: PrRecord; prError?: string }
+
+export class PrFlowError extends Error {
+  constructor(message: string) { super(message); this.name = 'PrFlowError'; }
+}
+
+export interface PrFlowOptions {
+  log?: (msg: string) => void;
+  /** Override the gh binary (tests); default env AUTODEV_GH_BIN, else `gh`. */
+  ghBin?: string;
+  /** Per git/gh call timeout (default 120s). */
+  timeoutMs?: number;
+}
+
+// ── constants ───────────────────────────────────────────────────────────────
+
+export const PR_DIR = path.join('.autodev', 'pr');
+export const PR_MD = path.join(PR_DIR, 'PR.md');
+export const SPECS_FILE = path.join(PR_DIR, 'specs.json');
+export const FRESH_CLONE_MARKER = path.join('.autodev', 'fresh-clone');
+export const NEW_BRANCH_PREFIX = 'autodev/';
+export const DEFAULT_GIT_NAME = 'AutoDev Agent';
+export const DEFAULT_GIT_EMAIL = 'autodev-agent@users.noreply.github.com';
+const BODY_MAX = 4000;
+const TITLE_MAX = 240;
+const SPECS_MAX = 200;
+
+/**
+ * Paths AutoDev itself writes into a workspace. Changes to them are never part
+ * of a PR: untracked → `.git/info/exclude`, tracked → `update-index
+ * --skip-worktree`. A superset of the contract's `.autodev/`, `TODO.md`,
+ * `DONE.md`: the profile builder rewrites AGENTS.md / CLAUDE.md /
+ * .github/copilot-instructions.md and the agent anchors (SOUL/JOURNAL/CONTRACTS)
+ * every loop start, and the provider config files / folders carry local
+ * settings (sometimes keys) that must never leak into a PR.
+ */
+export const SCAFFOLD_PATHS: readonly string[] = [
+  '.autodev/', 'TODO.md', 'DONE.md',
+  'SOUL.md', 'JOURNAL.md', 'CONTRACTS.md', 'AGENTS.md', 'CLAUDE.md', 'GROK.md',
+  '.autodev-journal/', '.claude/', '.grok/', '.mcp.json', 'opencode.json', '.opencode.json',
+  '.github/copilot-instructions.md', '.copilot-instructions.md', '.vscode/mcp.json', '.openai.json',
+];
+
+// ── validation ──────────────────────────────────────────────────────────────
+
+const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
+
+/** Conservative ref-name check (git check-ref-format --branch runs at prepare too). */
+export function isSafeBranchName(name: string): boolean {
+  if (typeof name !== 'string' || !name || name.length > 200) { return false; }
+  if (name.startsWith('-') || name.startsWith('/') || name.endsWith('/') || name.endsWith('.') || name.endsWith('.lock')) { return false; }
+  if (!/^[A-Za-z0-9._/-]+$/.test(name)) { return false; }
+  if (name.includes('..') || name.includes('//') || name.includes('/.') || name === '@' || name === 'HEAD') { return false; }
+  return true;
+}
+
+/** Validate an office `metadata.git` object strictly. Throws PrFlowError. */
+export function validateGitSpec(raw: unknown): GitSpec {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { throw new PrFlowError('git spec must be an object'); }
+  const o = raw as Record<string, unknown>;
+  if (o['mode'] !== undefined && o['mode'] !== 'pr') { throw new PrFlowError(`unsupported git mode "${String(o['mode'])}"`); }
+  const repo = typeof o['repo'] === 'string' ? o['repo'].trim().replace(/\.git$/, '') : '';
+  if (!REPO_RE.test(repo) || repo.split('/').some((p) => p === '.' || p === '..')) { throw new PrFlowError(`invalid repo "${repo}" (expected owner/name)`); }
+  const base = typeof o['base'] === 'string' ? o['base'].trim() : '';
+  if (!isSafeBranchName(base)) { throw new PrFlowError(`invalid base branch "${base}"`); }
+  let prNumber: number | null = null;
+  if (o['prNumber'] !== undefined && o['prNumber'] !== null && o['prNumber'] !== '') {
+    const n = Number(o['prNumber']);
+    if (!Number.isInteger(n) || n <= 0) { throw new PrFlowError(`invalid prNumber "${String(o['prNumber'])}"`); }
+    prNumber = n;
+  }
+  const spec: GitSpec = { mode: 'pr', repo, base, prNumber };
+  if (prNumber === null && o['branch'] !== undefined && o['branch'] !== null && o['branch'] !== '') {
+    const b = typeof o['branch'] === 'string' ? o['branch'].trim() : '';
+    if (!isSafeBranchName(b)) { throw new PrFlowError(`invalid branch "${b}"`); }
+    if (!b.startsWith(NEW_BRANCH_PREFIX)) { throw new PrFlowError(`new branches must start with "${NEW_BRANCH_PREFIX}" (got "${b}")`); }
+    if (b === base) { throw new PrFlowError('branch must differ from base'); }
+    spec.branch = b;
+  }
+  if (o['draft'] !== undefined) { spec.draft = o['draft'] === true; }
+  if (o['pushOnPrepare'] !== undefined) { spec.pushOnPrepare = o['pushOnPrepare'] === true; }
+  if (typeof o['officeTaskUrl'] === 'string' && /^https?:\/\/\S+$/.test(o['officeTaskUrl'])) { spec.officeTaskUrl = o['officeTaskUrl'].slice(0, 500); }
+  if (typeof o['title'] === 'string' && o['title'].trim()) { spec.title = o['title'].replace(/[\r\n]+/g, ' ').trim().slice(0, TITLE_MAX); }
+  return spec;
+}
+
+/** Non-throwing validateGitSpec. */
+export function parseGitSpec(raw: unknown): { spec?: GitSpec; error?: string } {
+  try { return { spec: validateGitSpec(raw) }; } catch (e) { return { error: (e as Error).message }; }
+}
+
+/** `autodev/<taskId>-<slug≤40>` (the office normally sends its own D3 name). */
+export function defaultBranchName(taskId: string, title: string): string {
+  const slug = String(title || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/g, '');
+  const id = String(taskId || 'task').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'task';
+  return `${NEW_BRANCH_PREFIX}${id}${slug ? `-${slug}` : ''}`;
+}
+
+/** Parse a github.com remote URL → `owner/name` (lowercased), or null. */
+export function githubRepoFromUrl(url: string): string | null {
+  const u = String(url || '').trim();
+  const m = u.match(/^(?:https?:\/\/(?:[^@/]+@)?github\.com\/|ssh:\/\/git@github\.com(?::\d+)?\/|git@github\.com:)([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i);
+  return m ? `${m[1]}/${m[2]}`.toLowerCase() : null;
+}
+
+/** Strip credentials from URLs and redact secrets from text that may reach logs / the office. */
+export function scrub(text: string): string {
+  return redactSecrets(String(text ?? '').replace(/(https?:\/\/)[^\s/@]+@/gi, '$1***@'));
+}
+
+// ── process helpers ─────────────────────────────────────────────────────────
+
+interface RunResult { stdout: string; stderr: string; code: number }
+
+function run(bin: string, args: string[], cwd: string, timeoutMs: number): Promise<RunResult> {
+  return new Promise((resolve) => {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: '1',
+      GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true',
+    };
+    execFile(bin, args, { cwd, env, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+      const e = err as (NodeJS.ErrnoException & { code?: number | string }) | null;
+      let code = 0;
+      if (e) { code = typeof e.code === 'number' ? e.code : 127; if (e.code === 'ENOENT') { stderr = `${bin}: command not found`; } }
+      resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), code });
+    });
+  });
+}
+
+class Ctx {
+  readonly log: (m: string) => void;
+  readonly gh: string;
+  readonly timeoutMs: number;
+  constructor(readonly cwd: string, opts: PrFlowOptions = {}) {
+    this.log = opts.log ?? (() => {});
+    this.gh = opts.ghBin || process.env['AUTODEV_GH_BIN'] || 'gh';
+    this.timeoutMs = opts.timeoutMs ?? 120_000;
+  }
+  git(args: string[]): Promise<RunResult> { return run('git', args, this.cwd, this.timeoutMs); }
+  async gitOk(args: string[], what: string): Promise<string> {
+    const r = await this.git(args);
+    if (r.code !== 0) { throw new PrFlowError(`${what} failed: ${scrub((r.stderr || r.stdout).trim()).slice(0, 600)}`); }
+    return r.stdout;
+  }
+  ghRun(args: string[]): Promise<RunResult> { return run(this.gh, args, this.cwd, this.timeoutMs); }
+  async ghOk(args: string[], what: string): Promise<string> {
+    const r = await this.ghRun(args);
+    if (r.code !== 0) { throw new PrFlowError(`${what} failed: ${scrub((r.stderr || r.stdout).trim()).slice(0, 600)}`); }
+    return r.stdout;
+  }
+}
+
+function tmpFile(content: string): { file: string; cleanup: () => void } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-pr-'));
+  const file = path.join(dir, 'body.md');
+  writeFileSecure(file, content);
+  return { file, cleanup: () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } } };
+}
+
+// ── persisted state ─────────────────────────────────────────────────────────
+
+function safeTaskId(taskId: string): string { return String(taskId || 'manual').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 80) || 'manual'; }
+
+export function prStatePath(root: string, taskId: string): string { return path.join(root, PR_DIR, `state-${safeTaskId(taskId)}.json`); }
+
+export function loadPrState(root: string, taskId: string): PrState | null {
+  try { return JSON.parse(fs.readFileSync(prStatePath(root, taskId), 'utf8')) as PrState; } catch { return null; }
+}
+
+export function savePrState(root: string, st: PrState): void {
+  fs.mkdirSync(path.join(root, PR_DIR), { recursive: true });
+  writeFileSecure(prStatePath(root, st.taskId), JSON.stringify(st, null, 2) + '\n');
+}
+
+/** A persisted per-task entry: a validated spec, or the reason the office spec was rejected. */
+export type StoredGitSpec = GitSpec | { invalid: string };
+
+function readSpecs(root: string): Record<string, StoredGitSpec> {
+  try {
+    const o = JSON.parse(fs.readFileSync(path.join(root, SPECS_FILE), 'utf8'));
+    return o && typeof o === 'object' && !Array.isArray(o) ? o as Record<string, StoredGitSpec> : {};
+  } catch { return {}; }
+}
+
+/**
+ * Persist a task's git spec (keyed by the TODO task id) — survives restarts.
+ * `{invalid}` records an office spec that failed validation: the loop then fails
+ * that task with `prError` instead of running it outside PR mode.
+ */
+export function saveTaskGitSpec(root: string, taskId: string, spec: StoredGitSpec): void {
+  const all = readSpecs(root);
+  delete all[taskId];
+  all[taskId] = spec;
+  const keys = Object.keys(all);
+  for (const k of keys.slice(0, Math.max(0, keys.length - SPECS_MAX))) { delete all[k]; }
+  fs.mkdirSync(path.join(root, PR_DIR), { recursive: true });
+  writeFileSecure(path.join(root, SPECS_FILE), JSON.stringify(all, null, 2) + '\n');
+}
+
+/** The task's persisted git entry: `{spec}`, `{error}` (rejected / corrupt), or null (not a PR task). */
+export function loadTaskGitEntry(root: string, taskId: string | undefined): { spec?: GitSpec; error?: string } | null {
+  if (!taskId) { return null; }
+  const s = readSpecs(root)[taskId];
+  if (!s) { return null; }
+  if (typeof (s as { invalid?: unknown }).invalid === 'string') { return { error: `invalid git spec: ${(s as { invalid: string }).invalid}` }; }
+  const p = parseGitSpec(s);
+  return p.spec ? { spec: p.spec } : { error: `invalid git spec: ${p.error}` };
+}
+
+export function loadTaskGitSpec(root: string, taskId: string | undefined): GitSpec | null {
+  return loadTaskGitEntry(root, taskId)?.spec ?? null;
+}
+
+export function removeTaskGitSpec(root: string, taskId: string): void {
+  const all = readSpecs(root);
+  if (!(taskId in all)) { return; }
+  delete all[taskId];
+  try { writeFileSecure(path.join(root, SPECS_FILE), JSON.stringify(all, null, 2) + '\n'); } catch { /* best effort */ }
+}
+
+// ── scaffold / dirty-tree handling (D10) ────────────────────────────────────
+
+interface StatusEntry { xy: string; path: string }
+
+async function statusEntries(c: Ctx): Promise<StatusEntry[]> {
+  const out = await c.gitOk(['status', '--porcelain=v1', '-z', '--untracked-files=normal'], 'git status');
+  const parts = out.split('\0');
+  const res: StatusEntry[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (!p || p.length < 4) { continue; }
+    const xy = p.slice(0, 2);
+    res.push({ xy, path: p.slice(3) });
+    if (xy[0] === 'R' || xy[0] === 'C') { i++; } // rename/copy: next entry is the source path
+  }
+  return res;
+}
+
+export function isScaffoldPath(p: string, extra: readonly string[] = []): boolean {
+  const n = p.replace(/\\/g, '/').replace(/^\.\//, '');
+  for (const s of [...SCAFFOLD_PATHS, ...extra]) {
+    if (s.endsWith('/')) { if (n === s.slice(0, -1) || n.startsWith(s)) { return true; } }
+    else if (n === s) { return true; }
+  }
+  return false;
+}
+
+async function appendExclude(c: Ctx, patterns: string[]): Promise<void> {
+  if (!patterns.length) { return; }
+  const rel = (await c.gitOk(['rev-parse', '--git-path', 'info/exclude'], 'git rev-parse')).trim();
+  const file = path.resolve(c.cwd, rel);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  let cur = '';
+  try { cur = fs.readFileSync(file, 'utf8'); } catch { /* new */ }
+  const have = new Set(cur.split(/\r?\n/).map((l) => l.trim()));
+  const add = patterns.filter((p) => !have.has(p));
+  if (!add.length) { return; }
+  const head = cur && !cur.endsWith('\n') ? '\n' : '';
+  fs.appendFileSync(file, `${head}${cur.includes('# autodev scaffold') ? '' : '# autodev scaffold (never committed by PR mode)\n'}${add.join('\n')}\n`);
+}
+
+/** Root-anchored, glob-escaped exclude pattern for a repo-relative path. */
+function excludePattern(p: string): string {
+  return '/' + p.replace(/\\/g, '/').replace(/^\/+/, '').replace(/([*?[\]!#\\])/g, '\\$1');
+}
+
+/**
+ * Make scaffold changes invisible to `git add -A`: untracked → info/exclude,
+ * tracked & changed → skip-worktree (a staged scaffold change is unstaged
+ * first, content untouched). `all` treats every dirty path as scaffold (the
+ * fresh-clone marker). Returns the non-scaffold dirty paths.
+ */
+async function hideScaffold(c: Ctx, all: boolean): Promise<string[]> {
+  const entries = await statusEntries(c);
+  const exclude = SCAFFOLD_PATHS.map((s) => excludePattern(s));
+  const skip: string[] = [];
+  const unstage: string[] = [];
+  const dirty: string[] = [];
+  for (const e of entries) {
+    if (e.xy === '!!') { continue; }
+    let scaffold = all || isScaffoldPath(e.path);
+    if (!scaffold && e.xy === '??' && e.path.endsWith('/')) {
+      // A collapsed untracked directory (e.g. `.github/` holding only the
+      // generated copilot-instructions.md): scaffold iff every file in it is.
+      const inner = (await c.git(['ls-files', '-z', '--others', '--exclude-standard', '--', e.path])).stdout.split('\0').filter(Boolean);
+      if (inner.length && inner.every((f) => isScaffoldPath(f))) {
+        for (const f of inner) { exclude.push(excludePattern(f)); }
+        continue;
+      }
+    }
+    if (!scaffold) { dirty.push(e.path); continue; }
+    if (e.xy === '??') { exclude.push(excludePattern(e.path)); continue; }
+    if (e.xy[0] === 'A') { unstage.push(e.path); exclude.push(excludePattern(e.path)); continue; } // newly added → back to untracked + excluded
+    if (e.xy[0] !== ' ' ) { unstage.push(e.path); }
+    skip.push(e.path);
+  }
+  await appendExclude(c, exclude);
+  if (unstage.length) { await c.gitOk(['reset', '-q', '--', ...unstage], 'git reset (unstage scaffold)'); }
+  // A path deleted from the index by the unstage is now untracked; skip-worktree only applies to index entries.
+  const tracked = skip.length ? (await c.git(['ls-files', '-z', '--', ...skip])).stdout.split('\0').filter(Boolean) : [];
+  if (tracked.length) { await c.gitOk(['update-index', '--skip-worktree', '--', ...tracked], 'git update-index --skip-worktree'); }
+  return dirty;
+}
+
+// ── repo checks ─────────────────────────────────────────────────────────────
+
+async function assertRepoAndOrigin(c: Ctx, spec: GitSpec): Promise<void> {
+  const top = await c.git(['rev-parse', '--show-toplevel']);
+  if (top.code !== 0) { throw new PrFlowError(`${c.cwd} is not a git repository`); }
+  // The RAW configured URL (not `remote get-url`, which applies insteadOf rewrites).
+  const url = (await c.git(['config', '--get', 'remote.origin.url'])).stdout.trim();
+  if (!url) { throw new PrFlowError('this repository has no "origin" remote'); }
+  const got = githubRepoFromUrl(url);
+  if (!got) { throw new PrFlowError(`origin is not a github.com repository (${scrub(url)}) — refusing to push`); }
+  if (got !== spec.repo.toLowerCase()) { throw new PrFlowError(`origin points at ${got}, not ${spec.repo} — refusing to push to a different repository`); }
+}
+
+async function ensureIdentity(c: Ctx): Promise<void> {
+  const name = (await c.git(['config', '--get', 'user.name'])).stdout.trim();
+  const email = (await c.git(['config', '--get', 'user.email'])).stdout.trim();
+  if (!name) { await c.gitOk(['config', '--local', 'user.name', DEFAULT_GIT_NAME], 'git config user.name'); }
+  if (!email) { await c.gitOk(['config', '--local', 'user.email', DEFAULT_GIT_EMAIL], 'git config user.email'); }
+}
+
+async function checkRefFormat(c: Ctx, name: string): Promise<void> {
+  if (!isSafeBranchName(name)) { throw new PrFlowError(`invalid branch name "${name}"`); }
+  const r = await c.git(['check-ref-format', '--branch', name]);
+  if (r.code !== 0) { throw new PrFlowError(`invalid branch name "${name}"`); }
+}
+
+async function currentBranch(c: Ctx): Promise<string> {
+  return (await c.gitOk(['rev-parse', '--abbrev-ref', 'HEAD'], 'git rev-parse')).trim();
+}
+
+async function fetchBranch(c: Ctx, name: string): Promise<boolean> {
+  const r = await c.git(['fetch', '--quiet', '--no-tags', 'origin', `+refs/heads/${name}:refs/remotes/origin/${name}`]);
+  return r.code === 0;
+}
+
+async function remoteHas(c: Ctx, name: string): Promise<boolean> {
+  const r = await c.git(['ls-remote', '--heads', 'origin', `refs/heads/${name}`]);
+  if (r.code !== 0) { throw new PrFlowError(`git ls-remote failed: ${scrub(r.stderr.trim()).slice(0, 400)}`); }
+  return r.stdout.trim().length > 0;
+}
+
+async function localHas(c: Ctx, name: string): Promise<boolean> {
+  return (await c.git(['show-ref', '--verify', '--quiet', `refs/heads/${name}`])).code === 0;
+}
+
+/** Check out `branch`: keep an existing local branch (fast-forward to origin), else create it from `from`. */
+async function checkoutBranch(c: Ctx, branch: string, from: string, remoteExists: boolean): Promise<void> {
+  if (await localHas(c, branch)) {
+    await c.gitOk(['checkout', '--quiet', branch, '--'], `git checkout ${branch}`);
+    if (remoteExists) { await c.git(['merge', '--ff-only', '--quiet', `refs/remotes/origin/${branch}`]); }
+    return;
+  }
+  await c.gitOk(['checkout', '--quiet', '-B', branch, from, '--'], `git checkout -B ${branch}`);
+}
+
+interface PrView { number: number; url: string; state: string; headRefName?: string; baseRefName?: string; isCrossRepository?: boolean; headRefOid?: string }
+
+function parseJson<T>(s: string, what: string): T {
+  try { return JSON.parse(s) as T; } catch { throw new PrFlowError(`${what}: unexpected output from gh`); }
+}
+
+// ── prepare ─────────────────────────────────────────────────────────────────
+
+/**
+ * Put the checkout on the task's branch (contract 5.4 "prepare"). Throws
+ * PrFlowError with a clear reason; nothing is stashed or reset.
+ */
+export async function preparePrBranch(
+  cwd: string,
+  spec: GitSpec,
+  opts: PrFlowOptions & { taskId: string; taskTitle?: string },
+): Promise<PrState> {
+  spec = validateGitSpec(spec);
+  const c = new Ctx(cwd, opts);
+  await assertRepoAndOrigin(c, spec);
+  await checkRefFormat(c, spec.base);
+
+  // D10: scaffold is invisible; anything else dirty refuses.
+  const freshMarker = path.join(cwd, FRESH_CLONE_MARKER);
+  const fresh = fs.existsSync(freshMarker);
+  const dirty = await hideScaffold(c, fresh);
+  if (dirty.length) {
+    throw new PrFlowError(`working tree has uncommitted changes (${dirty.slice(0, 5).join(', ')}${dirty.length > 5 ? ', …' : ''}) — commit or discard them first; PR mode never stashes or resets your work`);
+  }
+  if (fresh) { try { fs.renameSync(freshMarker, freshMarker + '.used'); } catch { /* ignore */ } }
+  await ensureIdentity(c);
+  // A stale PR.md from an earlier task must not title this one.
+  try { fs.rmSync(path.join(cwd, PR_MD), { force: true }); } catch { /* ignore */ }
+
+  let mode: 'new' | 'edit' = 'new';
+  let branch: string;
+  let base = spec.base;
+  if (spec.prNumber) {
+    mode = 'edit';
+    const out = await c.ghOk(['pr', 'view', String(spec.prNumber), '--repo', spec.repo, '--json', 'headRefName,baseRefName,state,isCrossRepository,url'], `gh pr view ${spec.prNumber}`);
+    const v = parseJson<PrView>(out, 'gh pr view');
+    if (String(v.state).toUpperCase() !== 'OPEN') { throw new PrFlowError(`PR #${spec.prNumber} is ${String(v.state).toLowerCase()} — only an open PR can be edited`); }
+    if (v.isCrossRepository) { throw new PrFlowError(`PR #${spec.prNumber} comes from a fork — only same-repository PRs can be edited`); }
+    branch = String(v.headRefName ?? '');
+    base = String(v.baseRefName ?? spec.base) || spec.base;
+    await checkRefFormat(c, branch);
+    if (branch === base || branch === spec.base) { throw new PrFlowError(`PR #${spec.prNumber} head "${branch}" is the base branch — refusing`); }
+    if (!(await fetchBranch(c, branch))) { throw new PrFlowError(`could not fetch the PR head branch "${branch}" from origin`); }
+    await checkoutBranch(c, branch, `refs/remotes/origin/${branch}`, true);
+  } else {
+    branch = spec.branch || defaultBranchName(opts.taskId, spec.title || opts.taskTitle || '');
+    if (!branch.startsWith(NEW_BRANCH_PREFIX)) { throw new PrFlowError(`new branches must start with "${NEW_BRANCH_PREFIX}"`); }
+    await checkRefFormat(c, branch);
+    if (branch === base) { throw new PrFlowError('branch must differ from base'); }
+    if (!(await fetchBranch(c, base))) { throw new PrFlowError(`could not fetch base branch "${base}" from origin`); }
+    // Continue an existing remote branch (a restarted run) instead of diverging from it.
+    const remote = await remoteHas(c, branch);
+    if (remote && !(await fetchBranch(c, branch))) { throw new PrFlowError(`could not fetch "${branch}" from origin`); }
+    await checkoutBranch(c, branch, remote ? `refs/remotes/origin/${branch}` : `refs/remotes/origin/${base}`, remote);
+  }
+  const head = (await c.gitOk(['rev-parse', 'HEAD'], 'git rev-parse HEAD')).trim();
+  const st: PrState = {
+    taskId: opts.taskId, spec, mode, branch, base, baseSha: head,
+    startedAt: new Date().toISOString(), prNumber: spec.prNumber ?? null,
+  };
+  if (spec.pushOnPrepare) {
+    if (branch === base) { throw new PrFlowError('refusing to push the base branch'); }
+    await pushBranch(c, branch);
+  }
+  savePrState(cwd, st);
+  c.log(`🌿 PR mode: on branch ${branch} (base ${base}${mode === 'edit' ? `, editing PR #${spec.prNumber}` : ''})`);
+  return st;
+}
+
+// ── publish ─────────────────────────────────────────────────────────────────
+
+async function pushBranch(c: Ctx, branch: string): Promise<void> {
+  const args = ['push', '--quiet', '-u', 'origin', `refs/heads/${branch}:refs/heads/${branch}`];
+  let r = await c.git(args);
+  if (r.code === 0) { return; }
+  const nonFf = /non-fast-forward|\[rejected\]|fetch first|updates were rejected/i.test(r.stderr);
+  if (!nonFf) { throw new PrFlowError(`git push failed: ${scrub(r.stderr.trim()).slice(0, 600)}`); }
+  c.log('↻ push rejected (non-fast-forward) — one pull --rebase, then retry');
+  const pull = await c.git(['pull', '--quiet', '--rebase', '--no-autostash', 'origin', branch]);
+  if (pull.code !== 0) {
+    await c.git(['rebase', '--abort']);
+    throw new PrFlowError(`push rejected and pull --rebase failed: ${scrub((pull.stderr || pull.stdout).trim()).slice(0, 600)}`);
+  }
+  r = await c.git(args);
+  if (r.code !== 0) { throw new PrFlowError(`git push failed after rebase: ${scrub(r.stderr.trim()).slice(0, 600)}`); }
+}
+
+/** Read `.autodev/pr/PR.md`: first non-empty line = title (leading #'s stripped), rest = body. */
+export function readPrMd(root: string): { title: string; body: string } | null {
+  let raw = '';
+  try { raw = fs.readFileSync(path.join(root, PR_MD), 'utf8'); } catch { return null; }
+  const lines = raw.replace(/\r\n/g, '\n').split('\n');
+  const i = lines.findIndex((l) => l.trim());
+  if (i < 0) { return null; }
+  const title = lines[i].replace(/^#+\s*/, '').replace(/^title:\s*/i, '').trim();
+  const body = lines.slice(i + 1).join('\n').trim();
+  return title ? { title, body } : null;
+}
+
+function truncate(s: string, n: number): string { return s.length > n ? s.slice(0, n - 1) + '…' : s; }
+
+function firstLine(s: string): string { return String(s || '').split('\n')[0].trim(); }
+
+function stateLabel(s: string | undefined): string { return String(s || 'open').toLowerCase(); }
+
+export interface PublishContext {
+  taskId: string;
+  taskTitle: string;
+  finalOutput?: string;
+  agentName?: string;
+  /** Override the title / body (`autodev pr publish --title / --body-file`). */
+  title?: string;
+  body?: string;
+}
+
+/**
+ * Commit, push and open (or update) the PR for a prepared task. Never throws:
+ * returns `{pr}` or `{prError}` (D12: `prError:"no changes"` when there is
+ * nothing to publish). Never pushes the base branch, never force-pushes.
+ */
+export async function publishPr(cwd: string, specIn: GitSpec, ctx: PublishContext, opts: PrFlowOptions = {}): Promise<PublishResult> {
+  try {
+    return { pr: await publishPrOrThrow(cwd, specIn, ctx, opts) };
+  } catch (e) {
+    const msg = e instanceof PrFlowError ? e.message : `unexpected error: ${(e as Error)?.message ?? String(e)}`;
+    return { prError: scrub(msg) };
+  }
+}
+
+async function publishPrOrThrow(cwd: string, specIn: GitSpec, ctx: PublishContext, opts: PrFlowOptions): Promise<PrRecord> {
+  const spec = validateGitSpec(specIn);
+  const c = new Ctx(cwd, opts);
+  await assertRepoAndOrigin(c, spec);
+  const st = loadPrState(cwd, ctx.taskId);
+  const mode: 'new' | 'edit' = st?.mode ?? (spec.prNumber ? 'edit' : 'new');
+  const base = st?.base ?? spec.base;
+  const branch = await currentBranch(c);
+  // D11: never publish from (or push to) the base branch.
+  if (branch === base || branch === spec.base || branch === 'HEAD') { throw new PrFlowError(`refusing to publish: the checkout is on "${branch}" (the base branch / detached HEAD), not a task branch`); }
+  if (st && st.branch !== branch) { throw new PrFlowError(`refusing to publish: expected branch "${st.branch}" but the checkout is on "${branch}"`); }
+  if (mode === 'new' && !branch.startsWith(NEW_BRANCH_PREFIX)) { throw new PrFlowError(`refusing to publish: "${branch}" does not start with "${NEW_BRANCH_PREFIX}"`); }
+  await checkRefFormat(c, branch);
+  await ensureIdentity(c);
+
+  // Commit whatever the agent left (scaffold hidden first).
+  await hideScaffold(c, false);
+  const md = readPrMd(cwd);
+  const title = truncate(scrub(ctx.title || md?.title || spec.title || firstLine(ctx.taskTitle) || 'AutoDev changes'), TITLE_MAX).replace(/[\r\n]+/g, ' ');
+  await c.gitOk(['add', '-A'], 'git add');
+  const staged = await c.git(['diff', '--cached', '--quiet']);
+  if (staged.code === 1) {
+    const msg = `${title}\n\n${truncate(scrub(md?.body || ctx.finalOutput || ''), 1500)}\n\nOffice-Task: ${ctx.taskId}\n`.replace(/\n{3,}/g, '\n\n');
+    const t = tmpFile(msg);
+    try { await c.gitOk(['commit', '--quiet', '--no-verify', '-F', t.file], 'git commit'); } finally { t.cleanup(); }
+  } else if (staged.code !== 0) {
+    throw new PrFlowError(`git diff --cached failed: ${scrub(staged.stderr.trim()).slice(0, 400)}`);
+  }
+
+  // D12: no new commits since prepare (or vs the base) → nothing to publish.
+  let from = st?.baseSha;
+  if (!from) {
+    if (mode === 'new' && await fetchBranch(c, base)) { from = `refs/remotes/origin/${base}`; }
+    else if (mode === 'edit' && await fetchBranch(c, branch)) { from = `refs/remotes/origin/${branch}`; }
+  }
+  const countOut = from ? await c.git(['rev-list', '--count', `${from}..HEAD`]) : { code: 1, stdout: '', stderr: '' };
+  const commits = countOut.code === 0 ? Number(countOut.stdout.trim()) || 0 : 0;
+  if (commits === 0) { throw new PrFlowError('no changes'); }
+
+  await pushBranch(c, branch);
+  const headSha = (await c.gitOk(['rev-parse', 'HEAD'], 'git rev-parse HEAD')).trim();
+
+  const footer = `---\nOpened by AutoDev agent ${ctx.agentName ? scrub(ctx.agentName) : 'agent'} for office task ${spec.officeTaskUrl || ctx.taskId}`;
+  let created = false;
+  let updated = false;
+  let ref: string;
+  if (mode === 'edit') {
+    const n = st?.prNumber ?? spec.prNumber;
+    if (!n) { throw new PrFlowError('edit mode without a PR number'); }
+    const summary = truncate(scrub(ctx.body || md?.body || md?.title || ctx.finalOutput || ''), BODY_MAX);
+    const comment = `**Follow-up: ${title}**\n\n${summary || '(no summary)'}\n\nPushed ${commits} commit(s) to \`${branch}\` (now at ${headSha.slice(0, 7)}).\n\n${footer}\n`;
+    const t = tmpFile(scrub(comment));
+    try { await c.ghOk(['pr', 'comment', String(n), '--repo', spec.repo, '--body-file', t.file], `gh pr comment ${n}`); } finally { t.cleanup(); }
+    updated = true;
+    ref = String(n);
+  } else {
+    const listed = await c.ghOk(['pr', 'list', '--repo', spec.repo, '--head', branch, '--state', 'open', '--json', 'number,url,state'], 'gh pr list');
+    const existing = parseJson<PrView[]>(listed || '[]', 'gh pr list');
+    if (Array.isArray(existing) && existing.length && existing[0]?.number) {
+      updated = true;
+      ref = String(existing[0].number);
+    } else {
+      const body = `${truncate(scrub(ctx.body || md?.body || ctx.finalOutput || ''), BODY_MAX) || '_No description._'}\n\n${footer}\n`;
+      const t = tmpFile(scrub(body));
+      const args = ['pr', 'create', '--repo', spec.repo, '--base', base, '--head', branch, '--title', title, '--body-file', t.file];
+      if (spec.draft) { args.push('--draft'); }
+      let out = '';
+      try { out = await c.ghOk(args, 'gh pr create'); } finally { t.cleanup(); }
+      created = true;
+      const m = out.match(/\/pull\/(\d+)/);
+      ref = m ? m[1] : branch;
+    }
+  }
+  const viewOut = await c.ghOk(['pr', 'view', ref, '--repo', spec.repo, '--json', 'number,url,state,headRefOid'], 'gh pr view');
+  const v = parseJson<PrView>(viewOut, 'gh pr view');
+  const pr: PrRecord = {
+    url: String(v.url ?? ''), number: Number(v.number) || 0, repo: spec.repo, branch, base,
+    state: stateLabel(v.state), created, updated, headSha: String(v.headRefOid || headSha), commits,
+  };
+  // Keep PR.md for the record, out of the way of the next task.
+  try { fs.renameSync(path.join(cwd, PR_MD), path.join(cwd, PR_DIR, `PR-${safeTaskId(ctx.taskId)}.md`)); } catch { /* none */ }
+  if (st) { savePrState(cwd, { ...st, pr, publishedAt: new Date().toISOString() }); }
+  c.log(`🔀 PR ${created ? 'opened' : 'updated'}: ${pr.url}`);
+  return pr;
+}
+
+/** `autodev pr status`: `gh pr view` for a number, or for the current branch. */
+export async function prStatus(cwd: string, repo: string | null, prNumber: number | null, opts: PrFlowOptions = {}): Promise<Record<string, unknown>> {
+  const c = new Ctx(cwd, opts);
+  const args = ['pr', 'view'];
+  if (prNumber) { args.push(String(prNumber)); }
+  if (repo) { args.push('--repo', repo); }
+  args.push('--json', 'number,url,state,isDraft,title,headRefName,baseRefName,headRefOid,mergedAt,updatedAt');
+  return parseJson<Record<string, unknown>>(await c.ghOk(args, 'gh pr view'), 'gh pr view');
+}
+
+/** The github repo (`owner/name`) of this checkout's origin, or null. */
+export async function originRepo(cwd: string): Promise<string | null> {
+  const r = await run('git', ['config', '--get', 'remote.origin.url'], cwd, 15_000);
+  return r.code === 0 ? githubRepoFromUrl(r.stdout.trim()) : null;
+}
+
+/** The PR-mode block folded into each turn prompt of a git-spec task. */
+export function prModePromptBlock(st: Pick<PrState, 'branch' | 'base' | 'mode' | 'prNumber'>): string {
+  const edit = st.mode === 'edit';
+  return [
+    '## PR mode (this task is delivered as a GitHub pull request)',
+    `- You are on branch \`${st.branch}\` (base \`${st.base}\`)${edit ? `, a follow-up on PR #${st.prNumber}` : ''}. Stay on it.`,
+    '- Do NOT `git push`, create branches, or open/edit PRs yourself — the harness commits, pushes and opens the PR when you mark the task done. Commit messages are optional.',
+    `- Before finishing, write \`${PR_MD.replace(/\\/g, '/')}\`: first line = PR title, the rest = a markdown body (what changed, why, how to test).`,
+    edit ? '- This is a follow-up on an existing PR: summarize what changed in THIS follow-up in that file (it becomes a PR comment).' : '',
+    '- Do not commit secrets, `.autodev/`, `TODO.md` or other scaffold files.',
+  ].filter(Boolean).join('\n');
+}

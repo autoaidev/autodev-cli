@@ -465,6 +465,36 @@ try {
     poller.destroy(); q.stop();
   });
 
+  await ok('startFrom: validated; "head" branches off the current HEAD (bundled local work), base stays the PR base', async () => {
+    assert.equal(validateGitSpec({ repo: 'o/r', base: 'main', startFrom: 'head' }).startFrom, 'head');
+    assert.equal(validateGitSpec({ repo: 'o/r', base: 'main', startFrom: 'base' }).startFrom, 'base');
+    assert.equal(validateGitSpec({ repo: 'o/r', base: 'main' }).startFrom, undefined);
+    assert.equal(validateGitSpec({ repo: 'o/r', base: 'main', prNumber: 3, startFrom: 'head' }).startFrom, undefined, 'ignored in edit mode');
+    assert.ok(parseGitSpec({ repo: 'o/r', base: 'main', startFrom: 'tip' }).error);
+    const H = mkRepo();
+    // local, unpushed work: a commit + a WIP commit on top (what `--remote` bundles)
+    fs.writeFileSync(path.join(H.work, 'local.txt'), 'mine\n');
+    git(H.work, 'add', '-A'); git(H.work, ...ID, 'commit', '-q', '-m', 'local work');
+    fs.writeFileSync(path.join(H.work, 'wip.txt'), 'wip\n');
+    git(H.work, 'add', '-A'); git(H.work, ...ID, 'commit', '-q', '-m', 'WIP: local changes (autodev --remote)');
+    const localHead = git(H.work, 'rev-parse', 'HEAD');
+    const st = await preparePrBranch(H.work, spec(H, { branch: 'autodev/acme/h1-x', startFrom: 'head' }), { taskId: 'h1' });
+    assert.equal(git(H.work, 'rev-parse', 'HEAD'), localHead, 'branch starts at the local HEAD, not origin/main');
+    assert.equal(st.base, 'main');
+    assert.equal(st.baseSha, git(H.bare, 'rev-parse', 'refs/heads/main'), 'commits counted from the merge-base with origin/main');
+    // the agent adds nothing: the bundled work alone still makes a PR
+    const res = await publishPr(H.work, spec(H, { branch: 'autodev/acme/h1-x', startFrom: 'head' }), { taskId: 'h1', taskTitle: 'x' });
+    assert.equal(res.prError, undefined, res.prError);
+    assert.equal(res.pr.commits, 2); assert.equal(res.pr.base, 'main');
+    assert.deepEqual(git(H.bare, 'ls-tree', '--name-only', 'refs/heads/autodev/acme/h1-x').split('\n').sort(), ['README.md', 'local.txt', 'wip.txt']);
+    assert.equal(git(H.bare, 'rev-parse', 'refs/heads/main'), st.baseSha, 'base untouched');
+    // default (base) still starts from origin/main even with local commits on HEAD
+    git(H.work, 'checkout', '-q', '-B', 'main', localHead);
+    const st2 = await preparePrBranch(H.work, spec(H, { branch: 'autodev/acme/h2-x' }), { taskId: 'h2' });
+    assert.equal(git(H.work, 'rev-parse', 'HEAD'), git(H.bare, 'rev-parse', 'refs/heads/main'));
+    assert.equal(st2.baseSha, git(H.bare, 'rev-parse', 'refs/heads/main'));
+  });
+
   await ok('readPrMd + saveTaskGitSpec roundtrip', async () => {
     const root = fs.mkdtempSync(path.join(TMP, 'md-'));
     fs.mkdirSync(path.join(root, '.autodev', 'pr'), { recursive: true });

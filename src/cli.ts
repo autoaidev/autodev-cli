@@ -23,6 +23,7 @@ import { leaderStopCommand } from './commands/leaderStop';
 import { grokKeepaliveCommand } from './commands/grokKeepalive';
 import { harnessCommand } from './commands/harness';
 import { prCommand } from './commands/pr';
+import { remoteCommand } from './commands/remote';
 import { applyWsUrl, applySetupUrl } from './connect';
 import { log } from './logger';
 
@@ -119,6 +120,7 @@ leaderStopCommand(program);
 grokKeepaliveCommand(program);
 harnessCommand(program);
 prCommand(program);
+remoteCommand(program);
 
 program.parseAsync(process.argv).catch((err: unknown) => {
   console.error((err as Error).message);

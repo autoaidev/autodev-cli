@@ -107,6 +107,7 @@ the same shutdown and exits 0.
 | `--first-task-timeout <min>` | `20` | With `--exit-when-done`: exit 3 when no task arrived within this many minutes (fractional allowed). Env `AUTODEV_FIRST_TASK_TIMEOUT_MIN` (or `AUTODEV_FIRST_TASK_TIMEOUT_MS`) |
 | `--session-name <name>` | | Display name (opencode `--title`, copilot `--name`, office) |
 | `--force` | | Start even if another live loop owns this workspace (no wait, no refusal) |
+| `--remote` | | Run one task on a cloud VM instead of the local loop; takes the [`remote run`](#autodev-remote-run-path) task flags (`--task`, `--office`, `--yes`, …) |
 
 Runner precedence: `-p` > `provider` explicitly set in `.autodev/settings.json` >
 `defaultProvider` from `autodev defaults` > `claude-tui`.
@@ -233,16 +234,17 @@ See [office.md](office.md) for the full flow.
 ### `autodev login`
 
 Authenticate to a pixel-office server and store a `pat_` token in
-`~/.autodev/config.json` (mode 0600). A preflight (`GET /api/offices`) must pass before the
+`~/.autodev/config.json` (used by `autodev office`) and `~/.autodev/remote.json` (used by
+`autodev remote run`), both mode 0600. A preflight (`GET /api/offices`) must pass before the
 token is saved. The token is never printed.
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--url <baseUrl>` | `$AUTODEV_SERVER_URL`, else stored `baseUrl`, else `https://app.pixeloffice.org` | Server |
+| `--url <baseUrl>` | `$AUTODEV_SERVER_URL`, else this workspace's office binding (`.autodev/settings.json` `serverBaseUrl`), else the last login, else `https://app.pixeloffice.org` | Server |
 | `--email <email>` | prompted | Account email |
 | `--password <password>` | prompted, hidden | Account password |
 | `--token <pat_…>` | | Store a pasted token instead of logging in |
-| `--name <name>` | `autodev-cli` | Name of the minted token |
+| `--name <name>` | `autodev-cli <hostname>` | Name of the minted token |
 
 Without a TTY, pass `--email` and `--password` (or `--token`).
 
@@ -251,6 +253,36 @@ autodev login
 autodev login --token pat_xxxxxxxx
 autodev login --url https://office.example.com --email you@example.com
 ```
+
+### `autodev logout`
+
+Delete `~/.autodev/remote.json` and remove the token from `~/.autodev/config.json`.
+
+### `autodev remote run [path]`
+
+Run one task on a fresh cloud VM that Pixel Office provisions. The agent opens the PR as
+you, with your local `gh` login and provider login, and the VM is torn down afterwards.
+`autodev start --remote` takes the same task flags and does the same thing. Details:
+[remote.md](remote.md).
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--task <text>` / `--task-file <f>` | required | The task |
+| `--title <title>` | | Task / PR title |
+| `--office <slug>` | `remote.json` `defaultOffice`, else the workspace's office | Office that owns the run. The first one you pass is remembered |
+| `--repo <url>` | this checkout's `origin` | GitHub repo |
+| `--base <branch>` | the current branch's upstream, else origin's default branch | PR base |
+| `-p, --provider <p>` | your default runner's family, else `claude` | `claude`, `grok`, `opencode` or `copilot` |
+| `-m, --model <m>` | not sent | Model. Without it, the VM uses your local default runner/model, which is copied over |
+| `--keep-vm` | | Keep the VM after the task |
+| `--max-minutes <n>` | server default | Time limit |
+| `--yes` | | Forward local logins without asking |
+| `--managed-creds` | | Forward nothing; use the connections saved in Pixel Office |
+| `--no-local-state` | | Ignore uncommitted / unpushed work; the VM clones from GitHub |
+| `--json` | | Print one final JSON object on stdout; progress goes to stderr |
+
+Exit codes: `0` the run succeeded and a PR was opened, `1` anything else, `130` / `143`
+interrupted (the run is cancelled first).
 
 ### `autodev office <slug>`
 

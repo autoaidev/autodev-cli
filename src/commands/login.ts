@@ -1,5 +1,6 @@
 import * as http from 'http';
 import * as https from 'https';
+import * as os from 'os';
 import * as readline from 'readline';
 import { URL } from 'url';
 import { Command } from 'commander';
@@ -7,11 +8,14 @@ import { log } from '../logger';
 import { DEFAULT_BASE_URL, loadUserConfig, saveUserConfig } from '../core/userConfig';
 import { preflight } from '../core/officeAuth';
 import { redactSecrets, redactUrl } from '../core/redactSecrets';
+import { loadRemoteConfig, saveRemoteConfig, workspaceServerUrl } from '../remote/remoteConfig';
 
 // ---------------------------------------------------------------------------
 // `autodev login` — authenticate to a pixel-office server ONCE and store a
-// `pat_` personal-access token in ~/.autodev/config.json so `autodev office`
-// needs no --url/--token afterwards.
+// `pat_` personal-access token in ~/.autodev/config.json (so `autodev office`
+// needs no --url/--token afterwards) and ~/.autodev/remote.json (what
+// `autodev remote run` / `start --remote` use). Both files are 0600.
+// `autodev logout` removes them again.
 //
 // Two ways in (see [[pixel-office-api-auth]]):
 //   (a) email + password → cookie dance (GET /api/csrf-token → POST
@@ -151,11 +155,13 @@ export function loginCommand(program: Command): void {
     .option('--email <email>', 'Account email (else prompted)')
     .option('--password <password>', 'Account password (else prompted, hidden)')
     .option('--token <pat_…>', 'Store a pasted personal-access token instead of email/password')
-    .option('--name <name>', 'Name for the minted token', 'autodev-cli')
+    .option('--name <name>', 'Name for the minted token', `autodev-cli ${os.hostname()}`.slice(0, 100))
     .action(async (opts: { url?: string; email?: string; password?: string; token?: string; name: string }) => {
       const stored = loadUserConfig();
-      let base = String(opts.url ?? stored.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
-      if (!opts.url && !stored.baseUrl && process.stdin.isTTY) {
+      // --url → $AUTODEV_SERVER_URL → this workspace's office binding → the last login → the default.
+      const known = opts.url || workspaceServerUrl(process.cwd()) || stored.baseUrl || loadRemoteConfig().url;
+      let base = String(known || DEFAULT_BASE_URL).replace(/\/+$/, '');
+      if (!known && process.stdin.isTTY) {
         const typed = (await ask(`Pixel-office URL [${DEFAULT_BASE_URL}]: `)).replace(/\/+$/, '');
         if (typed) { base = typed; }
       }
@@ -199,10 +205,11 @@ export function loginCommand(program: Command): void {
 
       // Never print the token.
       saveUserConfig({ baseUrl: base, token });
+      saveRemoteConfig({ url: base, token });
       const who = pf.who ? `as ${pf.who} ` : '';
       const nOffices = typeof pf.offices === 'number' ? `· ${pf.offices} office${pf.offices === 1 ? '' : 's'}` : '';
       log.success(`✓ connected ${who}${nOffices}`.trim());
-      log.gray('  saved to: ~/.autodev/config.json');
-      log.gray('  next: autodev office <slug>');
+      log.gray('  saved to: ~/.autodev/config.json, ~/.autodev/remote.json (0600)');
+      log.gray('  next: autodev office <slug>  ·  autodev remote run --task "…"');
     });
 }

@@ -19,6 +19,11 @@ The office's loop-agent task frame carries it as `metadata.git`:
 - `prNumber` set: edit mode. The loop checks out that PR's head branch (`branch` is ignored).
 - No `branch`: the CLI uses `autodev/<task-id>-<title-slug>`.
 - `pushOnPrepare: true`: the branch is pushed right after it is created.
+- `startFrom: "head"`: a new branch starts from the current HEAD instead of `origin/<base>`.
+  A `--remote` run uses this when the VM was cloned from your bundled local work
+  ([remote.md](remote.md)). The PR still targets `base`. Commits are counted from the
+  merge-base with `origin/<base>`, so the bundled commits count. Ignored in edit mode and
+  when the branch already exists on origin.
 
 The spec is validated strictly (repo `owner/name`, safe branch names, new branches must
 start with `autodev/`) and saved in `.autodev/pr/specs.json` under the TODO task id, so it

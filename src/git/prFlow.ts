@@ -41,6 +41,13 @@ export interface GitSpec {
   pushOnPrepare?: boolean;
   officeTaskUrl?: string;
   title?: string;
+  /**
+   * Where a NEW branch starts. `base` (default): `origin/<base>`. `head`: the
+   * current HEAD — a `--remote` run whose checkout came from the user's bundled
+   * local work (WIP commit). The PR still targets `base`; ignored in edit mode
+   * and when the branch already exists on origin (a restarted run continues it).
+   */
+  startFrom?: 'base' | 'head';
 }
 
 /** The `pr` record reported in task_done metadata (contract 5.2). */
@@ -64,7 +71,7 @@ export interface PrState {
   mode: 'new' | 'edit';
   branch: string;
   base: string;
-  /** Commit the branch started from at prepare (new commits are counted from here). */
+  /** Commit the branch started from at prepare (new commits are counted from here; for startFrom "head" the merge-base with origin/<base>, so bundled local commits count). */
   baseSha: string;
   startedAt: string;
   prNumber?: number | null;
@@ -167,6 +174,10 @@ export function validateGitSpec(raw: unknown): GitSpec {
   if (o['pushOnPrepare'] !== undefined) { spec.pushOnPrepare = o['pushOnPrepare'] === true; }
   if (typeof o['officeTaskUrl'] === 'string' && /^https?:\/\/\S+$/.test(o['officeTaskUrl'])) { spec.officeTaskUrl = o['officeTaskUrl'].slice(0, 500); }
   if (typeof o['title'] === 'string' && o['title'].trim()) { spec.title = o['title'].replace(/[\r\n]+/g, ' ').trim().slice(0, TITLE_MAX); }
+  if (o['startFrom'] !== undefined && o['startFrom'] !== null && o['startFrom'] !== '') {
+    if (o['startFrom'] !== 'base' && o['startFrom'] !== 'head') { throw new PrFlowError(`invalid startFrom "${String(o['startFrom'])}" (expected base or head)`); }
+    if (prNumber === null) { spec.startFrom = o['startFrom']; }
+  }
   return spec;
 }
 
@@ -503,6 +514,7 @@ export async function preparePrBranch(
   let mode: 'new' | 'edit' = 'new';
   let branch: string;
   let base = spec.base;
+  let startSha = '';
   if (spec.prNumber) {
     mode = 'edit';
     const out = await c.ghOk(['pr', 'view', String(spec.prNumber), '--repo', spec.repo, '--json', 'headRefName,baseRefName,state,isCrossRepository,url'], `gh pr view ${spec.prNumber}`);
@@ -530,11 +542,22 @@ export async function preparePrBranch(
     // Continue an existing remote branch (a restarted run) instead of diverging from it.
     const remote = await remoteHas(c, branch);
     if (remote && !(await fetchBranch(c, branch))) { throw new PrFlowError(`could not fetch "${branch}" from origin`); }
-    await checkoutBranch(c, branch, remote ? `refs/remotes/origin/${branch}` : `refs/remotes/origin/${base}`, remote);
+    // startFrom "head": branch off the current HEAD (the bundled local work), not origin/<base>.
+    const fromHead = spec.startFrom === 'head' && !remote;
+    if (fromHead) {
+      const sha = (await c.gitOk(['rev-parse', '--verify', 'HEAD^{commit}'], 'git rev-parse HEAD')).trim();
+      await checkoutBranch(c, branch, sha, false);
+      // Count the bundled commits too: they are part of this PR, so "no changes"
+      // only applies when nothing differs from the base at all.
+      const mb = await c.git(['merge-base', `refs/remotes/origin/${base}`, 'HEAD']);
+      startSha = mb.code === 0 && mb.stdout.trim() ? mb.stdout.trim() : '';
+    } else {
+      await checkoutBranch(c, branch, remote ? `refs/remotes/origin/${branch}` : `refs/remotes/origin/${base}`, remote);
+    }
   }
   const head = (await c.gitOk(['rev-parse', 'HEAD'], 'git rev-parse HEAD')).trim();
   const st: PrState = {
-    taskId: opts.taskId, spec, mode, branch, base, baseSha: head,
+    taskId: opts.taskId, spec, mode, branch, base, baseSha: startSha || head,
     startedAt: new Date().toISOString(), prNumber: spec.prNumber ?? null,
     prevBranch: prevBranch && prevBranch !== branch ? prevBranch : null, fresh, skipWorktree: skipped,
   };

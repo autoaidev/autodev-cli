@@ -13,6 +13,8 @@ import { loadUserConfig } from '../core/userConfig';
 import { modelKeyForProvider, registerRuntimeModel, resolveRunnerModel, resolveRunnerProvider, runnerDefaultsFromConfig } from '../core/runnerDefaults';
 import type { HarnessHandle } from '../harness/engine';
 import { installShutdownSignals, onShutdown, requestShutdown, shutdownTimeoutMs } from '../core/shutdown';
+import { addRemoteRunOptions } from './remote';
+import { RemoteRunOptions, runRemoteCommand } from '../remote/run';
 import { ExitWhenDoneWatcher, exitWhenDoneFromEnv, firstTaskTimeoutMs, writeRemoteResult, buildRemoteResult } from '../core/exitWhenDone';
 
 /**
@@ -43,7 +45,7 @@ export function rootLockWaitMs(env: NodeJS.ProcessEnv = process.env): number {
 const PROVIDERS = ['claude-cli', 'claude-tui', 'copilot-cli', 'copilot-sdk', 'opencode-cli', 'opencode-sdk', 'grok-cli', 'grok-tui', 'grok-acp', 'dummy'] as const;
 
 export function startCommand(program: Command): void {
-  program
+  const cmd = program
     .command('start [path]')
     .description('Start the autonomous task loop in a workspace directory')
     .option(
@@ -57,7 +59,11 @@ export function startCommand(program: Command): void {
     .option('--first-task-timeout <min>', 'With --exit-when-done: exit 3 when no task arrived within this many minutes (default 20; env AUTODEV_FIRST_TASK_TIMEOUT_MIN)')
     .option('--session-name <name>', 'Display name for this session (opencode --title, copilot --name, shown in pixel-office)')
     .option('--force', 'Start even if another loop already owns this workspace (bypass the duplicate-loop guard)')
-    .action(async (workspacePath: string | undefined, opts: { provider?: string; model?: string; todo?: string; once?: boolean; exitWhenDone?: boolean; firstTaskTimeout?: string; sessionName?: string; force?: boolean }) => {
+    .option('--remote', 'Run ONE task on a fresh cloud VM instead (same as `autodev remote run`; needs --task / --task-file)');
+  addRemoteRunOptions(cmd, { withProviderModel: false });
+  cmd
+    .action(async (workspacePath: string | undefined, opts: { provider?: string; model?: string; todo?: string; once?: boolean; exitWhenDone?: boolean; firstTaskTimeout?: string; sessionName?: string; force?: boolean; remote?: boolean } & RemoteRunOptions) => {
+      if (opts.remote) { await runRemoteCommand(workspacePath, opts); return; }
       const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
 
       // ── Root lock / duplicate-loop guard (core/rootLock.ts) ────────────────

@@ -245,12 +245,17 @@ token is saved. The token is never printed.
 | `--password <password>` | prompted, hidden | Account password |
 | `--token <pat_…>` | | Store a pasted token instead of logging in |
 | `--name <name>` | `autodev-cli <hostname>` | Name of the minted token |
+| `--token-stdin` | | Read the token from stdin (keeps it out of argv) |
+| `--password-stdin` | | Read the password from stdin; needs `--email` |
+| `--status` | | Show whether you are logged in, plus the URL and default office. Never prints the token |
+| `--json` | | One JSON object: `{loggedIn, url, defaultOffice}` for `--status`, `{loggedIn, url, who, offices}` after a login, `{loggedIn:false, error}` on failure |
 
 Without a TTY, pass `--email` and `--password` (or `--token`).
 
 ```bash
 autodev login
 autodev login --token pat_xxxxxxxx
+echo "$PAT" | autodev login --token-stdin --json
 autodev login --url https://office.example.com --email you@example.com
 ```
 
@@ -280,6 +285,7 @@ you, with your local `gh` login and provider login, and the VM is torn down afte
 | `--managed-creds` | | Forward nothing; use the connections saved in Pixel Office |
 | `--no-local-state` | | Ignore uncommitted / unpushed work; the VM clones from GitHub |
 | `--json` | | Print one final JSON object on stdout; progress goes to stderr |
+| `--dry-run` | | Resolve and print the plan only: office, repo, base, provider, local-state mode and what would be forwarded. No office call, no VM, no bundle, no writes; exits 0. With `--json`: `{office, repo, base, provider, model, localState:{mode, summary}, forward:{github, provider, gitAuthor, defaults}, notes, consentNeeded}` |
 
 Exit codes: `0` the run succeeded and a PR was opened, `1` anything else, `130` / `143`
 interrupted (the run is cancelled first).

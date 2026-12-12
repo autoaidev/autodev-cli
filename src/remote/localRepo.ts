@@ -70,6 +70,12 @@ export async function localRepoInfo(cwd: string): Promise<LocalRepoInfo | null> 
   return { top: root, repoUrl, branch: b || null, upstream, originHead, hasCommits };
 }
 
+/** HEAD's commit sha, or ''. */
+export async function localHeadSha(top: string): Promise<string> {
+  const r = await git(top, ['rev-parse', '--verify', '-q', 'HEAD^{commit}']);
+  return r.code === 0 ? r.stdout.trim() : '';
+}
+
 /** Non-scaffold paths that differ from HEAD (tracked changes + untracked files). */
 export async function dirtyPaths(top: string): Promise<string[]> {
   const out = await gitOk(top, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);

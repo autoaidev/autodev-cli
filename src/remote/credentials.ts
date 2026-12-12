@@ -165,3 +165,37 @@ export async function gatherLocalCredentials(provider: RemoteProvider, opts: { m
 function isFile(p: string): boolean {
   try { return fs.statSync(p).isFile(); } catch { return false; }
 }
+
+// ── git author on the VM ──────────────────────────────────────────────────────
+
+export const DEFAULT_AUTHOR_NAME = 'AutoDev Agent';
+export const DEFAULT_AUTHOR_EMAIL = 'autodev-agent@users.noreply.github.com';
+
+export interface GitAuthor { name: string; email: string; source: 'local' | 'default' }
+
+/**
+ * The identity a remote run's commits carry: the user's local git identity when
+ * both parts are set and sane, else the AutoDev default (never the VM image's
+ * baked-in global identity). Pure.
+ */
+export function pickGitAuthor(localName: string | null | undefined, localEmail: string | null | undefined): GitAuthor {
+  // eslint-disable-next-line no-control-regex
+  const name = String(localName ?? '').replace(/[\x00-\x1f\x7f<>]/g, '').trim().slice(0, 100);
+  const email = String(localEmail ?? '').trim();
+  const emailOk = email.length <= 200 && /^[^\s<>@"]+@[^\s<>@"]+$/.test(email);
+  if (name && emailOk) { return { name, email, source: 'local' }; }
+  return { name: DEFAULT_AUTHOR_NAME, email: DEFAULT_AUTHOR_EMAIL, source: 'default' };
+}
+
+/** `git config user.name` / `user.email` as resolved in `cwd` (repo, global, system). */
+export async function localGitAuthor(cwd: string): Promise<GitAuthor> {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  const n = await runProc('git', ['config', '--get', 'user.name'], { cwd, env, timeoutMs: 10_000 });
+  const e = await runProc('git', ['config', '--get', 'user.email'], { cwd, env, timeoutMs: 10_000 });
+  return pickGitAuthor(n.code === 0 ? n.stdout : '', e.code === 0 ? e.stdout : '');
+}
+
+/** Credential kinds that need the user's OK before they leave this machine. */
+export function consentKinds(c: LocalCredentials): string[] {
+  return [...(c.github ? ['github'] : []), ...(c.providerFiles.length ? [c.provider] : [])];
+}

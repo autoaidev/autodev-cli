@@ -9,12 +9,12 @@ import { OFFICE_MARKER } from '../core/officeRoot';
 import { installShutdownSignals, onShutdown, requestShutdown } from '../core/shutdown';
 import { isSafeBranchName } from '../git/prFlow';
 import { ApiError, RemoteApi, RemoteRun, TERMINAL_STATUSES } from './api';
-import { LocalCredentials, RemoteProvider, gatherLocalCredentials, providerFamily, providerLabel } from './credentials';
-import { BundleResult, createRepoBundle, dirtyPaths, headOnOrigin, localRepoInfo, normalizeGithubRepo } from './localRepo';
+import { GitAuthor, LocalCredentials, RemoteProvider, consentKinds, gatherLocalCredentials, localGitAuthor, providerFamily, providerLabel } from './credentials';
+import { BundleResult, createRepoBundle, dirtyPaths, headOnOrigin, localHeadSha, localRepoInfo, normalizeGithubRepo } from './localRepo';
 import { loadRemoteConfig, resolveRemoteAuth, saveRemoteConfig } from './remoteConfig';
 import { runProc } from './proc';
 import {
-  REMOTE_BUNDLE_REL, REMOTE_CONFIG_MERGE_CMD, REMOTE_GH_LOGIN_CMD, SshTarget, generateKey, isSafeHost, isSafeUser,
+  REMOTE_BUNDLE_REL, REMOTE_CONFIG_MERGE_CMD, REMOTE_GH_LOGIN_CMD, REMOTE_GIT_IDENTITY_CMD, SshTarget, generateKey, isSafeHost, isSafeUser,
   remoteWriteFileCmd, sshExec, waitForSsh, writeKnownHosts,
 } from './ssh';
 
@@ -43,6 +43,8 @@ export interface RemoteRunOptions {
   /** Commander `--no-local-state` → false. */
   localState?: boolean;
   json?: boolean;
+  /** Resolve and print the plan only: no office call, no VM, no bundle, no writes. */
+  dryRun?: boolean;
 }
 
 const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
@@ -147,16 +149,23 @@ export class RemoteSession {
     const o = this.opts;
     const out = this.out;
 
+    const dry = !!o.dryRun;
+    const notes: string[] = [];
+
     // ── task + auth ──────────────────────────────────────────────────────────
     let task = (o.task ?? '').trim();
     if (!task && o.taskFile) {
       try { task = fs.readFileSync(path.resolve(o.taskFile), 'utf8').trim(); }
       catch (e) { throw new UserError(`cannot read --task-file: ${(e as Error).message}`); }
     }
-    if (!task) { throw new UserError('a task is required: --task "<text>" or --task-file <file>'); }
+    if (!task && !dry) { throw new UserError('a task is required: --task "<text>" or --task-file <file>'); }
     const auth = resolveRemoteAuth();
-    if (!auth) { throw new UserError('not logged in to Pixel Office — run `autodev login --url <pixel-office url>` first'); }
-    const api = new RemoteApi(auth.url, auth.token);
+    if (!auth) {
+      if (!dry) { throw new UserError('not logged in to Pixel Office — run `autodev login --url <pixel-office url>` first'); }
+      notes.push('not logged in to Pixel Office — run `autodev login` first');
+    }
+    // --dry-run never talks to the office: no API client at all.
+    const api = auth && !dry ? new RemoteApi(auth.url, auth.token) : null;
     this.api = api;
     const rc = loadRemoteConfig();
 
@@ -191,18 +200,20 @@ export class RemoteSession {
     }
 
     // ── office ───────────────────────────────────────────────────────────────
-    let slug = (o.office ?? '').trim() || rc.defaultOffice || workspaceOfficeSlug(this.cwd) || '';
-    if (!slug) {
+    const slug = (o.office ?? '').trim() || rc.defaultOffice || workspaceOfficeSlug(this.cwd) || '';
+    if (slug && !SLUG_RE.test(slug)) { throw new UserError(`invalid office slug "${slug}"`); }
+    if (!slug && dry) {
+      notes.push('no office chosen — pass --office <slug>');
+    } else if (!slug) {
       let list = '';
       try {
-        const offices = await api.listOffices();
+        const offices = await api!.listOffices();
         list = offices.length ? offices.map((x) => `  ${x.slug}  (${x.name}${x.role && x.role !== 'owner' ? `, ${x.role}` : ''})`).join('\n') : '  (none — create one in Pixel Office first)';
       } catch (e) { list = `  (could not list your offices: ${(e as Error).message})`; }
       throw new UserError(`no office chosen — pass --office <slug> (remembered as your default). Your offices:\n${list}`);
     }
-    if (!SLUG_RE.test(slug)) { throw new UserError(`invalid office slug "${slug}"`); }
     this.slug = slug;
-    if (o.office && !rc.defaultOffice) { saveRemoteConfig({ defaultOffice: slug }); }
+    if (!dry && o.office && !rc.defaultOffice) { saveRemoteConfig({ defaultOffice: slug }); }
 
     // ── local state ──────────────────────────────────────────────────────────
     let useBundle = false;
@@ -211,18 +222,41 @@ export class RemoteSession {
       dirty = await dirtyPaths(info.top);
       useBundle = dirty.length > 0 || !(await headOnOrigin(info.top));
     }
+    const headSha = useBundle && info ? await localHeadSha(info.top) : '';
+    const localSummary = useBundle
+      ? `your local checkout: HEAD ${headSha.slice(0, 7)}${dirty.length ? ` + ${dirty.length} uncommitted file(s) as a WIP commit` : ' (unpushed commits)'} — the PR branch starts from it; your working tree is not touched`
+      : `cloned from GitHub (${base})${o.localState === false ? ' — --no-local-state' : ''}`;
 
-    // ── credentials + consent ────────────────────────────────────────────────
+    // ── credentials + git author + consent ───────────────────────────────────
     // The forwarded access token must outlive the whole run (server default 60 min) + slack.
     const creds = await gatherLocalCredentials(provider, { managed: !!o.managedCreds, minValidMinutes: (maxMinutes ?? 60) + 10 });
-    out.info(`Remote run → office ${slug} · ${repoUrl} (base ${base}) · ${providerLabel(provider)}${o.model ? ` · model ${o.model}` : ''}`);
-    if (useBundle) {
-      out.plain(`  Repo: your local checkout (HEAD${dirty.length ? ` + ${dirty.length} uncommitted file(s) as a WIP commit` : ', unpushed commits'}) — the PR branch starts from it; your working tree is not touched`);
-    } else {
-      out.plain(`  Repo: cloned from GitHub (${base})${o.localState === false ? ' — --no-local-state' : ''}`);
+    const gitAuthor = await localGitAuthor(info?.top ?? this.cwd);
+    const consentNeeded = consentKinds(creds).filter((k) => !(rc.consent ?? {})[k]);
+
+    if (dry) {
+      const first = creds.providerFiles[0];
+      const plan = {
+        office: slug || null, repo: repoUrl, base, provider, model: o.model ?? null,
+        localState: { mode: useBundle ? 'bundle' : 'github', summary: localSummary },
+        forward: {
+          github: creds.github ? { login: creds.github.login } : null,
+          provider: first ? { label: providerLabel(provider), file: `~/${first.remote}` } : null,
+          gitAuthor: { name: gitAuthor.name, email: gitAuthor.email, source: gitAuthor.source },
+          defaults: creds.defaults,
+        },
+        notes: [...notes, ...creds.notes],
+        consentNeeded,
+      };
+      if (o.json) { out.result(plan); return 0; }
+      for (const n of notes) { out.warn(`⚠ ${n}`); }
     }
-    this.describeForwarding(creds);
+
+    out.info(`Remote run → office ${slug || '(none)'} · ${repoUrl} (base ${base}) · ${providerLabel(provider)}${o.model ? ` · model ${o.model}` : ''}`);
+    out.plain(`  Repo: ${localSummary}`);
+    this.describeForwarding(creds, gitAuthor);
+    if (dry) { out.ok('✓ Dry run — nothing was sent and no VM was created.'); return 0; }
     if (!(await this.consent(creds, rc.consent ?? {}))) { return 1; }
+    const api2 = api!;
 
     // ── temp dir, bundle, key ────────────────────────────────────────────────
     this.tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-remote-'));
@@ -246,7 +280,7 @@ export class RemoteSession {
     if (o.keepVm) { body['keep_vm'] = true; }
     if (maxMinutes) { body['max_minutes'] = maxMinutes; }
     let run: RemoteRun;
-    try { run = await api.createRun(slug, body); }
+    try { run = await api2.createRun(slug, body); }
     catch (e) {
       if (e instanceof ApiError && e.errors) {
         const lines = Object.entries(e.errors).map(([k, v]) => `  ${k}: ${Array.isArray(v) ? v.join(' ') : String(v)}`);
@@ -272,11 +306,11 @@ export class RemoteSession {
         if (TERMINAL_STATUSES.includes(run.status)) { break; }
         if (run.status === 'awaiting_client' && run.client && !delivered) {
           delivered = true;
-          run = await this.deliver(run, key, creds, bundle);
+          run = await this.deliver(run, key, creds, bundle, gitAuthor);
           continue;
         }
         await sleep(pollMs);
-        try { run = await api.getRun(slug, run.id); errors = 0; }
+        try { run = await api2.getRun(slug, run.id); errors = 0; }
         catch (e) {
           if (e instanceof ApiError && [401, 403, 404].includes(e.status)) { throw e; }
           if (++errors >= 20) { throw e; }
@@ -302,11 +336,12 @@ export class RemoteSession {
     return code;
   }
 
-  private describeForwarding(creds: LocalCredentials): void {
+  private describeForwarding(creds: LocalCredentials, author: GitAuthor): void {
     const lines: string[] = [];
     if (creds.github) { lines.push(`GitHub token from \`gh\` → push and open the PR as ${creds.github.login ? `@${creds.github.login}` : 'your GitHub user'}`); }
     for (const f of creds.providerFiles) { lines.push(`${providerLabel(creds.provider)} login file ~/${f.remote}`); }
     if (creds.defaults) { lines.push(`your default runner/model from ~/.autodev/config.json (${Object.keys(creds.defaults).join(', ')})`); }
+    lines.push(`Git author: ${author.name} <${author.email}>${author.source === 'default' ? ' (no local git identity — AutoDev default)' : ''}`);
     if (lines.length) {
       this.out.plain('  Forwarded to the VM over SSH only (never stored by Pixel Office; deleted with the VM):');
       for (const l of lines) { this.out.plain(`    • ${l}`); }
@@ -316,8 +351,7 @@ export class RemoteSession {
 
   /** y/N the first time per credential kind; --yes skips; non-TTY without consent refuses. */
   private async consent(creds: LocalCredentials, given: Record<string, boolean>): Promise<boolean> {
-    const kinds = [...(creds.github ? ['github'] : []), ...(creds.providerFiles.length ? [creds.provider] : [])];
-    const missing = kinds.filter((k) => !given[k]);
+    const missing = consentKinds(creds).filter((k) => !given[k]);
     if (!missing.length || this.opts.yes) { return true; }
     const interactive = (!!process.stdin.isTTY && (!!process.stderr.isTTY || !!process.stdout.isTTY)) || process.env['AUTODEV_REMOTE_PROMPT_STDIN'] === '1';
     if (!interactive) {
@@ -333,7 +367,7 @@ export class RemoteSession {
   }
 
   /** SSH in, forward the logins + bundle over stdin, then POST client-ready. */
-  private async deliver(run: RemoteRun, key: string, creds: LocalCredentials, bundle: BundleResult | null): Promise<RemoteRun> {
+  private async deliver(run: RemoteRun, key: string, creds: LocalCredentials, bundle: BundleResult | null, author: GitAuthor): Promise<RemoteRun> {
     const out = this.out;
     const c = run.client!;
     const user = c.user || 'headless';
@@ -369,6 +403,12 @@ export class RemoteSession {
     if (creds.defaults) {
       const r = await sshExec(t, REMOTE_CONFIG_MERGE_CMD, { input: JSON.stringify(creds.defaults), timeoutMs: 60_000 });
       if (r.code !== 0) { out.warn(`  ⚠ could not copy your default runner/model (${redactSecrets(r.stderr.trim()).slice(0, 200)})`); }
+    }
+    // Always replace the image's baked-in global identity: the agent's commits carry the user's author.
+    {
+      const r = await sshExec(t, REMOTE_GIT_IDENTITY_CMD, { input: `${author.name}\n${author.email}\n`, timeoutMs: 60_000 });
+      if (r.code === 0) { out.plain(`  ✓ Git author set: ${author.name} <${author.email}>`); }
+      else { out.warn(`  ⚠ could not set the git author on the VM (${redactSecrets(r.stderr.trim()).slice(0, 200)})`); }
     }
     if (bundle) {
       const size = fs.statSync(bundle.file).size;

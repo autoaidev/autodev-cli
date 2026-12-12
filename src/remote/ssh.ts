@@ -108,6 +108,9 @@ export function remoteWriteFileCmd(rel: string): string {
 /** gh login on the VM with the token read from stdin. */
 export const REMOTE_GH_LOGIN_CMD = 'umask 077; gh auth login --hostname github.com --with-token && gh auth setup-git --hostname github.com';
 
+/** Set the VM's GLOBAL git identity; stdin = "<name>\n<email>\n" (values never in argv). */
+export const REMOTE_GIT_IDENTITY_CMD = 'IFS= read -r n && IFS= read -r e && [ -n "$n" ] && [ -n "$e" ] && git config --global user.name "$n" && git config --global user.email "$e"';
+
 /** Merge the whitelisted default runner/model keys (JSON on stdin) into ~/.autodev/config.json. */
 const MERGE_SCRIPT = [
   'const fs=require("fs"),os=require("os"),path=require("path");',

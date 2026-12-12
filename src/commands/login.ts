@@ -8,7 +8,7 @@ import { log } from '../logger';
 import { DEFAULT_BASE_URL, loadUserConfig, saveUserConfig } from '../core/userConfig';
 import { preflight } from '../core/officeAuth';
 import { redactSecrets, redactUrl } from '../core/redactSecrets';
-import { loadRemoteConfig, saveRemoteConfig, workspaceServerUrl } from '../remote/remoteConfig';
+import { loadRemoteConfig, resolveRemoteAuth, saveRemoteConfig, workspaceServerUrl } from '../remote/remoteConfig';
 
 // ---------------------------------------------------------------------------
 // `autodev login` — authenticate to a pixel-office server ONCE and store a
@@ -147,6 +147,25 @@ async function mintToken(base: string, email: string, password: string, name: st
   return token;
 }
 
+/** Read all of stdin (for --token-stdin / --password-stdin). */
+function readStdin(): Promise<string> {
+  return new Promise((resolve) => {
+    if (process.stdin.isTTY) { resolve(''); return; }
+    const chunks: Buffer[] = [];
+    process.stdin.on('data', (c: Buffer) => chunks.push(c));
+    process.stdin.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    process.stdin.on('error', () => resolve(''));
+  });
+}
+
+/** Print a redacted login failure (plain or JSON) and exit 1. */
+function failLogin(json: boolean | undefined, message: string): void {
+  const msg = redactSecrets(redactUrl(message));
+  if (json) { process.stdout.write(JSON.stringify({ loggedIn: false, error: msg }) + '\n'); }
+  else { log.error(`✗ ${msg}`); }
+  process.exit(1);
+}
+
 export function loginCommand(program: Command): void {
   program
     .command('login')
@@ -155,19 +174,37 @@ export function loginCommand(program: Command): void {
     .option('--email <email>', 'Account email (else prompted)')
     .option('--password <password>', 'Account password (else prompted, hidden)')
     .option('--token <pat_…>', 'Store a pasted personal-access token instead of email/password')
+    .option('--token-stdin', 'Read the personal-access token from stdin (keeps it out of argv)')
+    .option('--password-stdin', 'Read the password from stdin (with --email; keeps it out of argv)')
     .option('--name <name>', 'Name for the minted token', `autodev-cli ${os.hostname()}`.slice(0, 100))
-    .action(async (opts: { url?: string; email?: string; password?: string; token?: string; name: string }) => {
+    .option('--status', 'Show whether you are logged in (never prints the token)')
+    .option('--json', 'Machine-readable output (with --status, and for the login result)')
+    .action(async (opts: { url?: string; email?: string; password?: string; token?: string; tokenStdin?: boolean; passwordStdin?: boolean; name: string; status?: boolean; json?: boolean }) => {
+      if (opts.status) {
+        const auth = resolveRemoteAuth();
+        const st = { loggedIn: !!auth, url: auth?.url ?? null, defaultOffice: loadRemoteConfig().defaultOffice ?? null };
+        if (opts.json) { process.stdout.write(JSON.stringify(st) + '\n'); return; }
+        if (st.loggedIn) { log.success(`✓ logged in to ${redactUrl(st.url ?? '')}${st.defaultOffice ? ` · default office ${st.defaultOffice}` : ''}`); }
+        else { log.warn('not logged in — run `autodev login`'); }
+        return;
+      }
+      if (opts.tokenStdin && opts.passwordStdin) { failLogin(opts.json, 'Use either --token-stdin or --password-stdin, not both.'); return; }
+      if (opts.passwordStdin && !opts.email) { failLogin(opts.json, '--password-stdin needs --email.'); return; }
+      if (opts.tokenStdin) { opts.token = (await readStdin()).trim(); if (!opts.token) { failLogin(opts.json, 'No token on stdin.'); return; } }
+      if (opts.passwordStdin) { opts.password = (await readStdin()).replace(/\r?\n$/, ''); if (!opts.password) { failLogin(opts.json, 'No password on stdin.'); return; } }
       const stored = loadUserConfig();
       // --url → $AUTODEV_SERVER_URL → this workspace's office binding → the last login → the default.
       const known = opts.url || workspaceServerUrl(process.cwd()) || stored.baseUrl || loadRemoteConfig().url;
       let base = String(known || DEFAULT_BASE_URL).replace(/\/+$/, '');
-      if (!known && process.stdin.isTTY) {
+      if (!known && process.stdin.isTTY && !opts.tokenStdin && !opts.passwordStdin) {
         const typed = (await ask(`Pixel-office URL [${DEFAULT_BASE_URL}]: `)).replace(/\/+$/, '');
         if (typed) { base = typed; }
       }
 
-      log.section('🔐 AutoAIDev — Login');
-      log.info(`Server: ${redactUrl(base)}`);
+      if (!opts.json) {
+        log.section('🔐 AutoAIDev — Login');
+        log.info(`Server: ${redactUrl(base)}`);
+      }
 
       let token: string;
       try {
@@ -190,22 +227,24 @@ export function loginCommand(program: Command): void {
         }
       } catch (err) {
         // Error text can quote the URL or a server response — mask credentials.
-        log.error(`✗ ${redactSecrets(redactUrl((err as Error).message))}`);
-        process.exit(1);
+        failLogin(opts.json, (err as Error).message);
         return;
       }
 
       // Preflight BEFORE persisting: don't store a token we can't use.
       const pf = await preflight(base, token);
       if (!pf.ok) {
-        log.error(`✗ ${pf.reason} — check --url and credentials.`);
-        process.exit(1);
+        failLogin(opts.json, `${pf.reason} — check --url and credentials.`);
         return;
       }
 
       // Never print the token.
       saveUserConfig({ baseUrl: base, token });
       saveRemoteConfig({ url: base, token });
+      if (opts.json) {
+        process.stdout.write(JSON.stringify({ loggedIn: true, url: base, who: pf.who ?? null, offices: pf.offices ?? null }) + '\n');
+        return;
+      }
       const who = pf.who ? `as ${pf.who} ` : '';
       const nOffices = typeof pf.offices === 'number' ? `· ${pf.offices} office${pf.offices === 1 ? '' : 's'}` : '';
       log.success(`✓ connected ${who}${nOffices}`.trim());

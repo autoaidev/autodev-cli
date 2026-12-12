@@ -38,6 +38,11 @@ autodev start --remote --task-file task.md --yes --json
      Your default model carries over as a default, not as `-m`. Nothing else from that
      file is sent.
 
+   - Git author: your git identity (`git config user.name` / `user.email`, as resolved in
+     the checkout), else `AutoDev Agent <autodev-agent@users.noreply.github.com>`. It
+     replaces the VM image's built-in global identity, so the agent's commits carry your
+     name. This is always set, including with `--managed-creds`, and needs no consent.
+
    If a login is missing locally, the run uses the connection saved in Pixel Office and
    says so. `--managed-creds` uses only those.
 4. **Key.** `ssh-keygen` creates an ed25519 key for this run in a 0700 temp dir. Only the
@@ -53,6 +58,7 @@ autodev start --remote --task-file task.md --yes --json
    - `gh auth login --with-token && gh auth setup-git`;
    - `umask 077; … cat >` for each provider file (0600);
    - a small `node -e` merge for the config keys;
+   - `git config --global user.name/user.email`, with the values read from stdin;
    - the bundle goes to `~/.autodev-remote/repo.bundle`.
 
    Then `POST …/client-ready {repo_source, bundle_ref?, forwarded}`. If a login can't be
@@ -62,6 +68,17 @@ autodev start --remote --task-file task.md --yes --json
    PR URL. Exit `0` when the outcome is `succeeded` and there is a PR, else `1`.
    `--json` prints one object: `{runId, office, status, outcome, branch, pullRequest,
    error, exitCode}`.
+
+`--dry-run` stops after the plan. It makes no office call, creates no VM, writes no
+bundle and saves nothing, then exits 0. `--dry-run --json` prints `{office, repo, base,
+provider, model, localState:{mode:'bundle'|'github', summary}, forward:{github:{login}|null,
+provider:{label, file}|null, gitAuthor:{name, email, source}, defaults}, notes,
+consentNeeded}` for the desktop app's confirm dialog. With no login or office, it reports
+that in `notes` and still exits 0. It reads your `gh` login, which asks GitHub for your
+username.
+
+For the app, `autodev login --token-stdin` / `--password-stdin` keep secrets out of argv.
+`autodev login --status --json` returns `{loggedIn, url, defaultOffice}`.
 
 Ctrl-C or SIGTERM sends `POST …/cancel` once, removes the temp dir, and exits 130 / 143
 through the shared shutdown path (`core/shutdown.ts`).

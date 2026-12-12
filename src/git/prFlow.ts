@@ -122,6 +122,9 @@ export const SCAFFOLD_PATHS: readonly string[] = [
   'SOUL.md', 'JOURNAL.md', 'CONTRACTS.md', 'AGENTS.md', 'CLAUDE.md', 'GROK.md',
   '.autodev-journal/', '.claude/', '.grok/', '.mcp.json', 'opencode.json', '.opencode.json',
   '.github/copilot-instructions.md', '.copilot-instructions.md', '.vscode/mcp.json', '.openai.json',
+  // Written AFTER prepare by the opencode dispatcher (live hook events), so it
+  // must be a scaffold pattern, not just baseline dirt (seen in the first E2E).
+  '.opencode/plugins/autodev-hooks.ts',
 ];
 
 // ── validation ──────────────────────────────────────────────────────────────

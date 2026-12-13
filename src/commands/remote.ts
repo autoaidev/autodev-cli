@@ -29,6 +29,7 @@ export function addRemoteRunOptions(cmd: Command, { withProviderModel }: { withP
     .option('--managed-creds', 'Do not forward local logins; use your Pixel Office saved connections')
     .option('--no-local-state', 'Ignore local uncommitted / unpushed work; the VM clones from GitHub')
     .option('--json', 'Print one final JSON object on stdout (progress goes to stderr)')
+    .option('--cancel-stdin', 'For apps: a "cancel" line on stdin (or stdin closing) cancels the run — works on Windows, where signals cannot be sent')
     .option('--dry-run', 'Show what would run and be forwarded (office, repo, base, local state, logins) — no office call, no VM; with --json for the app');
 }
 

@@ -6,7 +6,7 @@ import { log } from '../logger';
 import { redactSecrets } from '../core/redactSecrets';
 import { loadUserConfig } from '../core/userConfig';
 import { OFFICE_MARKER } from '../core/officeRoot';
-import { installShutdownSignals, onShutdown, requestShutdown } from '../core/shutdown';
+import { installShutdownSignals, isShuttingDown, onShutdown, requestShutdown } from '../core/shutdown';
 import { isSafeBranchName } from '../git/prFlow';
 import { ApiError, RemoteApi, RemoteRun, TERMINAL_STATUSES } from './api';
 import { GitAuthor, LocalCredentials, RemoteProvider, consentKinds, gatherLocalCredentials, localGitAuthor, providerFamily, providerLabel } from './credentials';
@@ -45,6 +45,13 @@ export interface RemoteRunOptions {
   json?: boolean;
   /** Resolve and print the plan only: no office call, no VM, no bundle, no writes. */
   dryRun?: boolean;
+  /**
+   * Control channel for apps driving the CLI: a `cancel` line on stdin cancels
+   * the run, and stdin closing (the parent went away) cancels it too. Needed on
+   * Windows, where a parent cannot deliver SIGINT/SIGTERM — `child.kill()` is a
+   * hard TerminateProcess that never reaches the cancel handler.
+   */
+  cancelStdin?: boolean;
 }
 
 const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
@@ -116,6 +123,8 @@ export class RemoteSession {
   finished = false;
   private cancelSent = false;
   private lastRun: RemoteRun | null = null;
+  /** The in-flight createRun, so a cancel that lands before the id is known still cancels it. */
+  private creating: Promise<RemoteRun | null> | null = null;
 
   constructor(private readonly cwd: string, private readonly opts: RemoteRunOptions) {
     this.out = new Out(!!opts.json);
@@ -137,10 +146,16 @@ export class RemoteSession {
     }
   }
 
-  /** Called from the shutdown path on SIGINT/SIGTERM. */
-  async onSignal(reason: string): Promise<void> {
-    if (this.finished || this.runId === null) { return; }
-    await this.cancelOnce();
+  /** Called from the shutdown path on SIGINT/SIGTERM (or a stdin `cancel`). */
+  async onSignal(reason: string, remainingMs = 3_000): Promise<void> {
+    if (this.finished) { return; }
+    if (this.runId === null && this.creating) {
+      // Cancelled while the office was creating the run: wait for its id, then cancel it.
+      const r = await this.creating;
+      if (r && this.runId === null) { this.runId = r.id; }
+    }
+    if (this.runId === null) { return; }
+    await this.cancelOnce(Math.max(1_000, Math.min(8_000, remainingMs - 500)));
     this.finished = true;
     this.out.result({ runId: this.runId, office: this.slug, status: 'cancelled', outcome: 'cancelled', pullRequest: null, error: `interrupted (${reason})`, exitCode: reason === 'SIGTERM' ? 143 : 130 });
   }
@@ -280,7 +295,11 @@ export class RemoteSession {
     if (o.keepVm) { body['keep_vm'] = true; }
     if (maxMinutes) { body['max_minutes'] = maxMinutes; }
     let run: RemoteRun;
-    try { run = await api2.createRun(slug, body); }
+    // A cancel that landed while we were planning/bundling: never create the run.
+    if (isShuttingDown()) { throw new UserError('cancelled before the run was created — no VM was requested'); }
+    const creating = api2.createRun(slug, body);
+    this.creating = creating.then((r) => r, () => null);
+    try { run = await creating; }
     catch (e) {
       if (e instanceof ApiError && e.errors) {
         const lines = Object.entries(e.errors).map(([k, v]) => `  ${k}: ${Array.isArray(v) ? v.join(' ') : String(v)}`);
@@ -353,7 +372,8 @@ export class RemoteSession {
   private async consent(creds: LocalCredentials, given: Record<string, boolean>): Promise<boolean> {
     const missing = consentKinds(creds).filter((k) => !given[k]);
     if (!missing.length || this.opts.yes) { return true; }
-    const interactive = (!!process.stdin.isTTY && (!!process.stderr.isTTY || !!process.stdout.isTTY)) || process.env['AUTODEV_REMOTE_PROMPT_STDIN'] === '1';
+    // With --cancel-stdin, stdin is the app's control channel — never a y/N prompt.
+    const interactive = !this.opts.cancelStdin && (!!process.stdin.isTTY && (!!process.stderr.isTTY || !!process.stdout.isTTY)) || process.env['AUTODEV_REMOTE_PROMPT_STDIN'] === '1';
     if (!interactive) {
       this.out.error(`✗ Forwarding your ${missing.join(' + ')} login to a remote VM needs your OK once — run this in a terminal, or pass --yes (or --managed-creds to use your Pixel Office saved connections).`);
       return false;
@@ -442,10 +462,13 @@ async function ghDefaultBranch(repoUrl: string): Promise<string> {
 export async function runRemoteCommand(workspacePath: string | undefined, opts: RemoteRunOptions): Promise<void> {
   const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
   const sess = new RemoteSession(cwd, opts);
-  installShutdownSignals();
-  onShutdown('remote-run: cancel', (reason) => sess.onSignal(reason));
+  // Cancelling needs room for an in-flight create + the cancel POST; the
+  // generic 3s budget is too tight (AUTODEV_SHUTDOWN_TIMEOUT_MS still wins).
+  installShutdownSignals(process.env['AUTODEV_SHUTDOWN_TIMEOUT_MS'] ? {} : { timeoutMs: REMOTE_SHUTDOWN_MS });
+  onShutdown('remote-run: cancel', (reason, remainingMs) => sess.onSignal(reason, remainingMs));
   onShutdown('remote-run: cleanup', () => sess.cleanup());
   process.on('exit', () => sess.cleanup());
+  const stopStdin = opts.cancelStdin ? watchStdinCancel(sess) : () => { /* no control channel */ };
   let code = 1;
   try {
     code = await sess.run();
@@ -460,5 +483,35 @@ export async function runRemoteCommand(workspacePath: string | undefined, opts: 
     code = 1;
   }
   sess.finished = true;
+  stopStdin();
   await requestShutdown('remote run finished', code);
+}
+
+const REMOTE_SHUTDOWN_MS = 12_000;
+
+/**
+ * `--cancel-stdin`: a `cancel` line → graceful cancel (exit 130); stdin EOF while
+ * the run is live → the parent is gone, cancel too (exit 143) so no VM is left
+ * running until its hard limit. Works the same on every OS.
+ */
+export function watchStdinCancel(sess: { finished: boolean }, input: NodeJS.ReadableStream = process.stdin): () => void {
+  let stopped = false;
+  const rl = readline.createInterface({ input, terminal: false });
+  rl.on('line', (line) => {
+    if (stopped || sess.finished) { return; }
+    if (line.trim().toLowerCase() === 'cancel') { void requestShutdown('cancel requested', 130); }
+  });
+  rl.on('close', () => {
+    if (stopped || sess.finished) { return; }
+    // The parent is gone, so its stdout/stderr pipes may be too: an EPIPE on a
+    // progress line must not crash us before the cancel POST goes out.
+    for (const s of [process.stdout, process.stderr]) { s.on('error', () => { /* reader gone */ }); }
+    void requestShutdown('SIGTERM', 143);
+  });
+  return () => {
+    if (stopped) { return; }
+    stopped = true;
+    rl.close();
+    try { (input as NodeJS.ReadStream).destroy?.(); } catch { /* ignore */ }
+  };
 }

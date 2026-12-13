@@ -83,6 +83,15 @@ For the app, `autodev login --token-stdin` / `--password-stdin` keep secrets out
 Ctrl-C or SIGTERM sends `POST …/cancel` once, removes the temp dir, and exits 130 / 143
 through the shared shutdown path (`core/shutdown.ts`).
 
+Apps should pass `--cancel-stdin` and keep stdin open. Then:
+
+- A `cancel` line on stdin cancels the run, the same as Ctrl-C (exit 130).
+- stdin closing while the run is live (the app quit or crashed) cancels it too (exit 143), so no VM is left running until its hard limit.
+
+Windows needs this channel: there, a parent can't send SIGINT/SIGTERM, and `child.kill()` kills the CLI before it can cancel.
+
+A cancel that arrives while the office is still creating the run waits for the run id and then cancels that run. A cancel that arrives before then means no run is created.
+
 ## Security
 
 - Tokens and login files are never logged, put in argv, or sent to the office API. Server

@@ -16,7 +16,8 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(HERE, '..', 'out', 'cli.js');
-const { resolveLeaderTarget, setOfficeLeader } = await import('../out/core/officeLeader.js');
+const { resolveLeaderTarget, setOfficeLeader, setLeaderBody, decideLeaderAction, normalizeOffice } = await import('../out/core/officeLeader.js');
+const { launchOnlyFlagsGiven } = await import('../out/commands/office.js');
 
 let pass = 0;
 const ok = async (name, fn) => { await fn(); console.log('  ✓', name); pass++; };
@@ -71,13 +72,15 @@ await ok('resolveLeaderTarget: not found lists the roster; empty roster says so'
 // ── mock pixel-office ───────────────────────────────────────────────────────
 const TOKEN = 'pat_test_set_leader_smoke';
 const SLUG = 'team-office';
-const state = { leader: null, patches: [], patchStatus: 200, race: null, agentsStatus: 200 };
+const state = { leader: null, withLeader: null, patches: [], patchStatus: 200, race: null, agentsStatus: 200, oldServer: false };
 function reset(over = {}) {
   state.leader = over.leader ?? null;
   state.patches = [];
   state.patchStatus = over.patchStatus ?? 200;
   state.race = over.race ?? null; // a leader id someone else set first
   state.agentsStatus = over.agentsStatus ?? 200;
+  state.withLeader = over.withLeader ?? null;
+  state.oldServer = over.oldServer ?? false; // a pixel-office without team leaders
 }
 const AGENTS = [
   { id: 'a1', slug: 'ada', name: 'Ada', isConnected: true, provider: 'dummy' },
@@ -95,6 +98,9 @@ const server = http.createServer((req, res) => {
       if (state.agentsStatus !== 200) { return send(state.agentsStatus, { message: 'nope' }); }
       return send(200, { success: true, data: AGENTS.map((a) => ({ ...a, isLeader: a.id === state.leader })) });
     }
+    if (req.method === 'GET' && p === `/api/offices/${SLUG}`) {
+      return send(200, { success: true, data: { office: { slug: SLUG, leaderAgentId: state.leader, withLeader: state.withLeader } } });
+    }
     if (req.method === 'PATCH' && p === `/api/offices/${SLUG}`) {
       let body = null;
       try { body = JSON.parse(raw); } catch { /* */ }
@@ -102,7 +108,9 @@ const server = http.createServer((req, res) => {
       if (state.patchStatus === 403) { return send(403, { success: false, error: 'Forbidden' }); }
       if (state.patchStatus === 422) { return send(422, { success: false, error: 'leaderAgentId must be the id of an agent in this office' }); }
       if (state.patchStatus !== 200) { return send(state.patchStatus, { message: 'Not Found' }); }
+      if (state.oldServer) { return send(200, { success: true, data: { office: { slug: SLUG, name: 'Team' } } }); }
       const want = body?.leaderAgentId ?? null;
+      if (typeof body?.withLeader === 'boolean') { state.withLeader = body.withLeader; }
       if (state.race !== null) {
         state.leader = state.race;
         return send(200, { success: true, data: { office: { slug: SLUG, leaderAgentId: state.leader }, leaderChanged: false, leaderApplied: false } });
@@ -131,7 +139,7 @@ try {
     assert.equal(state.patches.length, 1);
     assert.equal(state.patches[0].auth, `Bearer ${TOKEN}`);
     assert.match(state.patches[0].contentType, /application\/json/);
-    assert.deepEqual(state.patches[0].body, { leaderAgentId: 'a1' });
+    assert.deepEqual(state.patches[0].body, { leaderAgentId: 'a1', withLeader: true });
     assert.deepEqual(r, { code: 0, leaderAgentId: 'a1' });
     assert.ok(c.text().includes(`★ Ada is now the team leader of ${SLUG}.`), c.text());
     assert.ok(!c.text().includes(TOKEN), 'token never logged');
@@ -140,7 +148,7 @@ try {
   await ok('change to another character at any time (leader already set)', async () => {
     reset({ leader: 'a1' });
     const { r, c } = await run('BOB');
-    assert.deepEqual(state.patches[0].body, { leaderAgentId: 'b2' });
+    assert.deepEqual(state.patches[0].body, { leaderAgentId: 'b2', withLeader: true });
     assert.equal(r.code, 0);
     assert.ok(c.text().includes('★ Bob is now the team leader'), c.text());
   });
@@ -155,7 +163,7 @@ try {
   await ok('clear → PATCH {leaderAgentId:null}; says who stopped leading', async () => {
     reset({ leader: 'b2' });
     const { r, c } = await run(null);
-    assert.deepEqual(state.patches[0].body, { leaderAgentId: null });
+    assert.deepEqual(state.patches[0].body, { leaderAgentId: null, withLeader: false });
     assert.deepEqual(r, { code: 0, leaderAgentId: null });
     assert.match(c.text(), /Bob is no longer the team leader/);
     reset();
@@ -188,24 +196,57 @@ try {
     assert.match(c.text(), /isn't in this office any more/);
     reset({ patchStatus: 404 });
     ({ r, c } = await run('ada'));
-    assert.match(c.text(), /not found/);
+    assert.match(c.text(), /Office "team-office" is gone, or you no longer have access to it/);
+    reset({ patchStatus: 405 });
+    ({ r, c } = await run('ada'));
+    assert.match(c.text(), /doesn't support team leaders yet/);
     reset({ agentsStatus: 404 });
     ({ r, c } = await run('ada'));
     assert.equal(r.code, 1);
     assert.equal(state.patches.length, 0);
-    assert.match(c.text(), /Office "team-office" not found/);
+    assert.match(c.text(), /is gone, or you no longer have access/);
+  });
+
+  await ok('an old server (reply without leaderAgentId) is NOT a success', async () => {
+    reset({ oldServer: true });
+    const { r, c } = await run('ada');
+    assert.equal(r.code, 1);
+    assert.match(c.text(), /doesn't support team leaders yet/);
+    assert.ok(!/now the team leader/.test(c.text()), c.text());
+  });
+
+  await ok('clearing turns the office preference off, so the next plain launch adds no leader', async () => {
+    reset({ leader: 'a1', withLeader: true });
+    assert.deepEqual(setLeaderBody(null), { leaderAgentId: null, withLeader: false });
+    assert.deepEqual(setLeaderBody('x'), { leaderAgentId: 'x', withLeader: true });
+    await run(null);
+    assert.equal(state.withLeader, false);
+    // What `autodev office <slug>` (no flag) decides next: no ensure.
+    const office = normalizeOffice({ success: true, data: { office: { leaderAgentId: state.leader, withLeader: state.withLeader } } });
+    assert.equal(decideLeaderAction({ flag: undefined, office }), 'none');
+    // Setting one turns it back on.
+    await run('bob');
+    assert.equal(state.withLeader, true);
+  });
+
+  await ok('launchOnlyFlagsGiven: only flags typed on the command line count', () => {
+    const src = { provider: 'cli', interval: 'default', watch: 'cli', baseDir: undefined, url: 'cli', model: 'env' };
+    assert.deepEqual(launchOnlyFlagsGiven((n) => src[n]), ['-p/--provider', '--no-watch']);
+    assert.deepEqual(launchOnlyFlagsGiven(() => 'default'), []);
   });
 
   // ── end-to-end: the real command against the mock ─────────────────────────
   const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-office-setleader-'));
   const HOME = path.join(TMP, 'home');
   fs.mkdirSync(HOME, { recursive: true });
-  const OFFICE_DIR = path.join(TMP, 'office');
+  // Where `autodev office` would put the workspaces (no --base-dir: that flag is
+  // refused together with --set-leader).
+  const OFFICE_DIR = path.join(HOME, '.autodev', 'offices', SLUG);
   const runCli = (extra) => new Promise((resolve, reject) => {
     const env = { ...process.env, HOME, USERPROFILE: HOME, NO_COLOR: '1' };
     for (const k of ['AUTODEV_SERVER_URL', 'AUTODEV_OFFICE_TOKEN', 'AUTODEV_PAT', 'AUTODEV_WORKSPACE_ROOT']) { delete env[k]; }
     const child = spawn(process.execPath, [CLI, 'office', SLUG, '--url', BASE, '--token', TOKEN,
-      '--base-dir', OFFICE_DIR, ...extra], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      ...extra], { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { out += d; });
@@ -217,7 +258,7 @@ try {
     reset();
     const { code, out } = await runCli(['--set-leader', 'Ada']);
     assert.equal(code, 0, out);
-    assert.deepEqual(state.patches.map((x) => x.body), [{ leaderAgentId: 'a1' }], out);
+    assert.deepEqual(state.patches.map((x) => x.body), [{ leaderAgentId: 'a1', withLeader: true }], out);
     assert.ok(out.includes('★ Ada is now the team leader'), out);
     assert.ok(!fs.existsSync(OFFICE_DIR), 'no office folder was created');
     assert.ok(!/Run the whole office/.test(out), out);
@@ -228,7 +269,7 @@ try {
     reset({ leader: 'a1' });
     let r = await runCli(['--clear-leader']);
     assert.equal(r.code, 0, r.out);
-    assert.deepEqual(state.patches.map((x) => x.body), [{ leaderAgentId: null }]);
+    assert.deepEqual(state.patches.map((x) => x.body), [{ leaderAgentId: null, withLeader: false }]);
     assert.match(r.out, /Ada is no longer the team leader/);
     reset();
     r = await runCli(['--set-leader', 'ada', '--clear-leader']);
@@ -236,6 +277,12 @@ try {
     assert.match(r.out, /either --set-leader/);
     r = await runCli(['--set-leader', 'ada', '--leader']);
     assert.equal(r.code, 1);
+    assert.equal(state.patches.length, 0);
+    for (const extra of [['-p', 'dummy'], ['--base-dir', path.join(TMP, 'x')], ['--interval', '5'], ['--no-watch']]) {
+      r = await runCli(['--set-leader', 'ada', ...extra]);
+      assert.equal(r.code, 1, `${extra.join(' ')}: ${r.out}`);
+      assert.match(r.out, /apply|applies/, r.out);
+    }
     assert.equal(state.patches.length, 0);
     r = await runCli(['--set-leader', 'nobody']);
     assert.equal(r.code, 1);

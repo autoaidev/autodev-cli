@@ -205,6 +205,19 @@ export function resolveLeaderTarget(roster: RosterAgent[], query: string): Leade
   };
 }
 
+/** Copy for an office server without team leaders (older pixel-office). */
+export const LEADER_UNSUPPORTED = 'This office server doesn\'t support team leaders yet — update Pixel Office to use them.';
+
+/**
+ * The PATCH body for a leader change. The office's "include a team leader"
+ * preference rides along — on when a leader is picked, OFF when it is cleared — so
+ * the next plain `autodev office <slug>` (or the app's Spawn) doesn't ensure a new
+ * leader right after the user removed it.
+ */
+export function setLeaderBody(agentId: string | null): { leaderAgentId: string | null; withLeader: boolean } {
+  return { leaderAgentId: agentId, withLeader: agentId !== null };
+}
+
 export interface SetLeaderOutcome {
   /** 0 = done (or already so), 1 = failed / someone else's change won. */
   code: number;
@@ -231,7 +244,7 @@ export async function setOfficeLeader(opts: {
   } catch (err) {
     const status = err instanceof HttpError ? err.status : 0;
     if (target !== null) {
-      if (status === 404) { return fail(`Office "${slug}" not found.`); }
+      if (status === 404) { return fail(`Office "${slug}" is gone, or you no longer have access to it.`); }
       if (status === 401 || status === 403) { return fail('Not allowed — check your token (`autodev login`).'); }
       return fail(`Couldn't read the office roster (${(err as Error).message.slice(0, 160)}).`);
     }
@@ -249,19 +262,22 @@ export async function setOfficeLeader(opts: {
 
   let res: Record<string, unknown>;
   try {
-    const json = await patchJsonAuth<Record<string, unknown>>(officeUrl, token, { leaderAgentId: agentId });
+    const json = await patchJsonAuth<Record<string, unknown>>(officeUrl, token, setLeaderBody(agentId));
     res = json && json.data && typeof json.data === 'object' ? json.data as Record<string, unknown> : (json ?? {});
   } catch (err) {
     const status = err instanceof HttpError ? err.status : 0;
     if (status === 403) { return fail('Only the office owner can change the team leader.'); }
     if (status === 422) { return fail('That character isn\'t in this office any more — list the office and try again.'); }
-    if (status === 404) { return fail(`Office "${slug}" not found.`); }
+    if (status === 404) { return fail(`Office "${slug}" is gone, or you no longer have access to it.`); }
+    if (status === 405) { return fail(LEADER_UNSUPPORTED); }
     if (status === 401) { return fail('Not signed in — run `autodev login`.'); }
     return fail(`Couldn't change the team leader (${(err as Error).message.slice(0, 160)}).`);
   }
 
   const office = res.office && typeof res.office === 'object' ? res.office as Record<string, unknown> : null;
-  const storedRaw = office && 'leaderAgentId' in office ? office.leaderAgentId : agentId;
+  // No leaderAgentId field = a server without team leaders: it ignored the request.
+  if (!office || !('leaderAgentId' in office)) { return fail(LEADER_UNSUPPORTED); }
+  const storedRaw = office.leaderAgentId;
   const stored = storedRaw != null && String(storedRaw).trim() ? String(storedRaw) : null;
   const applied = typeof res.leaderApplied === 'boolean' ? res.leaderApplied : stored === agentId;
   const changed = typeof res.leaderChanged === 'boolean' ? res.leaderChanged : applied;

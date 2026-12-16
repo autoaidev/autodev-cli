@@ -86,6 +86,17 @@ function pipePrefixed(stream: NodeJS.ReadableStream | null, name: string, sink: 
   stream.on('end', () => { if (buf.trim()) { sink(`[${name}] ${buf}`); } });
 }
 
+/** Flags that only matter when the office is STARTED (as typed on the command line). */
+const LAUNCH_ONLY_FLAGS: Array<[string, string]> = [
+  ['provider', '-p/--provider'], ['model', '-m/--model'], ['baseDir', '--base-dir'],
+  ['interval', '--interval'], ['watch', '--no-watch'], ['leader', '--leader/--no-leader'],
+];
+
+/** Which launch-only flags the user passed (commander's value source is 'cli'). */
+export function launchOnlyFlagsGiven(sourceOf: (name: string) => string | undefined): string[] {
+  return LAUNCH_ONLY_FLAGS.filter(([name]) => sourceOf(name) === 'cli').map(([, flag]) => flag);
+}
+
 export function officeCommand(program: Command): void {
   program
     .command('office <slug>')
@@ -107,7 +118,7 @@ export function officeCommand(program: Command): void {
     .action(async (slug: string, opts: {
       url?: string; token?: string; baseDir?: string; provider?: string; model?: string; interval: string; watch: boolean;
       leader?: boolean; setLeader?: string; clearLeader?: boolean;
-    }) => {
+    }, cmd: Command) => {
       // Flags (and their env defaults) win; otherwise fall back to the stored
       // `autodev login` config (~/.autodev/config.json), then the prod default URL.
       const stored = loadUserConfig();
@@ -125,8 +136,11 @@ export function officeCommand(program: Command): void {
           log.error('Use either --set-leader <agent> or --clear-leader, not both.');
           process.exit(1);
         }
-        if (opts.leader !== undefined) {
-          log.error('--leader / --no-leader apply when starting the office; don\'t combine them with --set-leader / --clear-leader.');
+        // Launch-only flags mean nothing here — refuse them rather than silently
+        // ignore them (the user may think the office is being started).
+        const launchOnly = launchOnlyFlagsGiven((name) => cmd.getOptionValueSource(name));
+        if (launchOnly.length) {
+          log.error(`${launchOnly.join(', ')} ${launchOnly.length === 1 ? 'applies' : 'apply'} when starting the office; --set-leader / --clear-leader only change the leader and exit. Run them separately.`);
           process.exit(1);
         }
         if (opts.setLeader !== undefined && !opts.setLeader.trim()) {

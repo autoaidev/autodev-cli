@@ -307,14 +307,15 @@ child per character, and keep polling for new characters.
 | `--leader` | | Before spawning, make sure the office has a team leader: an existing one is kept, else the server picks the best-suited character or adds a dedicated **Lead** (which is then started like the rest). Remembered on the office. Owner-only |
 | `--no-leader` | | Don't add a team leader. An existing leader is kept (change or clear it with `--set-leader` / `--clear-leader`, the web UI or the app) |
 | `--set-leader <agent>` | | Make this character the team leader and **exit** (no workspace, no loops). `<agent>` is a name, slug or id, case-insensitive; a name two characters share is refused with the list. Owner-only. Exit `1` on any failure, or when someone else changed the leader first |
-| `--clear-leader` | | Remove the team leader and exit. Owner-only |
+| `--clear-leader` | | Remove the team leader and exit. Also turns the office's "include a team leader" preference off, so the next plain `autodev office <slug>` doesn't add a new one. Owner-only |
 
 With neither `--leader` nor `--no-leader`, the office's saved preference decides: a leader
 is ensured only when the office has `withLeader` set to true, otherwise nothing happens.
 The leader step never stops the launch; a failure (not the owner, an older server) prints a
 warning and the office runs without one. The leader is marked with `★` in the output.
 `--set-leader` / `--clear-leader` change the leader at any time; they can't be combined with
-each other or with `--leader` / `--no-leader`. Running loops are not restarted; the server
+each other or with the launch-only flags (`-p`, `-m`, `--base-dir`, `--interval`,
+`--no-watch`, `--leader` / `--no-leader`), which are refused rather than ignored. Running loops are not restarted; the server
 tells the old and the new leader. See [office.md](office.md#the-leader-agent).
 
 Ctrl+C sends SIGINT to every loop, waits for each one's graceful shutdown (loops

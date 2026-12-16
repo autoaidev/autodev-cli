@@ -196,16 +196,21 @@ leader and **exit**: nothing is spawned and no workspace is created.
   (`GET /api/offices/<slug>/agents`): id first, then slug, then display name. A name that
   two characters share is refused with both listed; use the slug or id. An unknown name
   lists the characters.
-- The change is `PATCH /api/offices/<slug>` with `{"leaderAgentId": "<id>"}` (or `null` to
-  clear). Only the office owner may do it: a 403 prints "Only the office owner can change
-  the team leader.", a 422 means the character left the office.
+- The change is `PATCH /api/offices/<slug>` with `{"leaderAgentId": "<id>", "withLeader": true}`,
+  or `{"leaderAgentId": null, "withLeader": false}` to clear. The preference rides along so a
+  cleared leader stays cleared: the next plain `autodev office <slug>` (or the app's Spawn)
+  doesn't ensure a new one. Only the office owner may do it: a 403 prints "Only the office
+  owner can change the team leader.", a 422 means the character left the office, a 404 that
+  the office is gone or no longer shared with you. A server without team leaders (its reply
+  has no `leaderAgentId`) is reported as unsupported, never as done.
 - Running loops are **not** restarted. The server steers the old and the new leader and
   posts one line in the Room, so the agents learn about the change on their own.
 - If someone else changed the leader at the same moment, their change stays; the command
   says who leads now and exits `1`. Setting the current leader again is a no-op (exit `0`).
 
-`--set-leader` and `--clear-leader` can't be combined with each other or with `--leader` /
-`--no-leader`.
+`--set-leader` and `--clear-leader` can't be combined with each other or with the flags that
+only matter when starting the office (`-p`, `-m`, `--base-dir`, `--interval`, `--no-watch`,
+`--leader` / `--no-leader`); those are refused with an error rather than silently ignored.
 
 On the CLI side a leader is an ordinary agent: it runs the same loop and reaches these tools
 through the `pixel-office` MCP server. Don't confuse it with the **grok leader**

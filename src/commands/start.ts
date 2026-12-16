@@ -9,7 +9,7 @@ import { TODO_TEMPLATE } from './init';
 import { installHooks, areHooksInstalled } from '../hooksManager';
 import { clearUserStopped } from '../core/stopMarker';
 import { attachedPaths, ensureAttachedIgnoreConfirmed, isAttachedRoot, liveSessionBridge, LOOP_ROOT_ENV, resolveTodoPath } from '../core/attachedFolder';
-import { gitIgnoreModeOf } from '../core/projectGitignore';
+import { ATTACHED_PRIVATE_FILES, gitIgnoreModeOf, gitTrackedUnder } from '../core/projectGitignore';
 import { hasExplicitSetting, loadSettingsForRoot, mergeSettingsForRoot } from '../core/settingsLoader';
 import { loadUserConfig } from '../core/userConfig';
 import { modelKeyForProvider, registerRuntimeModel, resolveRunnerModel, resolveRunnerProvider, runnerDefaultsFromConfig } from '../core/runnerDefaults';
@@ -202,6 +202,13 @@ export async function runLoopProcess(cwd: string, opts: LoopProcessOptions, hook
     if (!ex.ok) {
       log.error(`✖ Not starting: ${ex.reason}. This is an attached folder (your own project) and its .autodev/ holds the agent key — make git ignore it first.`);
       process.exit(1);
+    }
+    // A team may commit some of AutoDev's files under .autodev/ (SOUL.md,
+    // skills/…) on purpose — fine, but this loop updates them: say so.
+    const teamFiles = (gitTrackedUnder(cwd) ?? []).filter((f) => !ATTACHED_PRIVATE_FILES.includes(f.replace(/^\.autodev\//, '')));
+    if (teamFiles.length) {
+      const few = teamFiles.length <= 2 ? teamFiles.join(', ') : `${teamFiles.slice(0, 2).join(', ')} and ${teamFiles.length - 2} more`;
+      log.gray(`  This repo commits some of AutoDev's files (${few}); the loop will update them.`);
     }
     const ap = attachedPaths(cwd);
     process.env['OPENCODE_CONFIG'] = ap.opencodeConfig;

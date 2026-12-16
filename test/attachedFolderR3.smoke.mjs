@@ -36,7 +36,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const OUT = path.join(HERE, '..', 'out');
 const imp = (p) => import(path.join(OUT, p));
 const AF = await imp('core/attachedFolder.js');
-const { gitConfirmsIgnored } = await imp('core/projectGitignore.js');
+const { gitConfirmsIgnored, gitTrackedUnder, ATTACHED_PRIVATE_FILES } = await imp('core/projectGitignore.js');
 const { saveProjectUserMcp, saveAttachedRemoteMcp, AttachedFolderWriteError } = await imp('core/projectMcp.js');
 const { ConfigManager } = await imp('configManager.js');
 const { restoreAgentBackup, createAgentBackup } = await imp('agentBackup/index.js');
@@ -84,8 +84,61 @@ await ok('cli-repro 1b: fail closed — git TRACKS .autodev/ → not confirmed; 
   git(repo, 'add', '.'); commit(repo);
   const r = AF.ensureAttachedIgnoreConfirmed(repo, 'exclude');
   assert.equal(r.ok, false);
-  assert.match(r.reason, /git tracks files under \.autodev\//);
+  assert.match(r.reason, /git tracks \.autodev\/settings\.json in this repo \(untrack with: git rm --cached -- \.autodev\/settings\.json\)/);
   assert.deepEqual(AF.ensureAttachedIgnoreConfirmed(dir('plain'), 'off'), { ok: true });
+});
+
+// A repo that COMMITS a team's AutoDev files on purpose (the user's real repo:
+// .autodev/SOUL.md, CONTRACTS.md, JOURNAL.md, skills/*/SKILL.md tracked, with
+// `.autodev/` in its .gitignore) — only AutoDev's private files must be untracked.
+const teamRepo = (name) => {
+  const repo = dir(name); git(repo, 'init', '-q');
+  write(path.join(repo, 'src', 'a.js'), '1');
+  for (const f of ['CONTRACTS.md', 'JOURNAL.md', 'SOUL.md', 'skills/scope/SKILL.md']) { write(path.join(repo, '.autodev', f), `# ${f}\n`); }
+  git(repo, 'add', '-f', '.');
+  write(path.join(repo, '.gitignore'), '.autodev/\n'); git(repo, 'add', '.gitignore');
+  commit(repo);
+  return repo;
+};
+
+await ok('tracked team files: SOUL.md & co committed under .autodev/ + an ignored settings.json → confirmed (attach / start proceed)', () => {
+  const repo = teamRepo('team-a');
+  write(path.join(repo, '.autodev', 'settings.json'), JSON.stringify({ attachedFolder: true, serverApiKey: 'agt_FAKE' }));
+  assert.deepEqual(AF.ensureAttachedIgnoreConfirmed(repo, 'exclude'), { ok: true });
+  assert.deepEqual(gitConfirmsIgnored(repo), { ok: true, repo: true });
+  assert.deepEqual(gitTrackedUnder(repo), ['.autodev/CONTRACTS.md', '.autodev/JOURNAL.md', '.autodev/SOUL.md', '.autodev/skills/scope/SKILL.md']);
+  write(path.join(repo, '.autodev', 'office-mcp.json'), '{}');
+  write(path.join(repo, '.autodev', 'opencode', 'opencode.json'), '{}');
+  assert.equal(git(repo, 'status', '--porcelain', '-uall').trim(), '', 'new AutoDev files stay out of git');
+});
+
+await ok('tracked team files + a TRACKED private file (settings.json / a provider config) → refused, naming exactly those', () => {
+  const repo = teamRepo('team-b');
+  write(path.join(repo, '.autodev', 'settings.json'), '{}');
+  write(path.join(repo, '.autodev', 'claude-mcp.json'), '{}');
+  git(repo, 'add', '-f', '.autodev/settings.json', '.autodev/claude-mcp.json'); commit(repo);
+  const r = AF.ensureAttachedIgnoreConfirmed(repo, 'exclude');
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /git tracks \.autodev\/claude-mcp\.json and \.autodev\/settings\.json/);
+  assert.ok(!/SOUL/.test(r.reason), 'team files are not blamed');
+  git(repo, 'rm', '-q', '--cached', '--', '.autodev/settings.json', '.autodev/claude-mcp.json');
+  assert.deepEqual(AF.ensureAttachedIgnoreConfirmed(repo, 'exclude'), { ok: true }, 'fine once untracked');
+});
+
+await ok('private list: covers the key file + every per-provider config the attached loop writes (parity with the app)', () => {
+  for (const f of ['settings.json', 'office-mcp.json', 'mcp-remote.json', 'claude-mcp.json', 'claude-settings.json', 'copilot-mcp.json', 'opencode/opencode.json', 'opencode-acp.json']) {
+    assert.ok(ATTACHED_PRIVATE_FILES.includes(f), f);
+  }
+  const ap = AF.attachedPaths('/r');
+  for (const k of ['claudeMcp', 'claudeSettings', 'opencodeConfig', 'officeMcp', 'mcpRemote']) {
+    assert.ok(ATTACHED_PRIVATE_FILES.includes(path.relative('/r/.autodev', ap[k]).split(path.sep).join('/')), k);
+  }
+  const app = path.join(HERE, '..', '..', 'autodev-app', 'src', 'main', 'characterFolders.ts');
+  if (fs.existsSync(app)) {
+    const m = read(app).match(/ATTACHED_PRIVATE_FILES: readonly string\[\] = \[([\s\S]*?)\]/);
+    assert.ok(m, 'app list found');
+    assert.deepEqual([...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]), [...ATTACHED_PRIVATE_FILES]);
+  }
 });
 
 // ── cli-repro 2: mcp_update in an attached folder ─────────────────────────

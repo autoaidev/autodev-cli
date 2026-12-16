@@ -195,24 +195,71 @@ export function ensureGitExclude(root: string, entries: readonly string[] = ATTA
 }
 
 /**
- * Is `<root>/<rel>` (a folder) certainly invisible to git? true outside a repo.
- * Inside one: nothing under it may be tracked (`git ls-files`), and a file in it
- * must be ignored (`git check-ignore --no-index`). Without a usable git binary
- * the exclude file must carry the anchored pattern. Used to fail CLOSED before
- * a secret is written there.
+ * The files AutoDev writes under an attached folder's `.autodev/` that hold a
+ * secret (the agent key, MCP tokens) or per-machine state (launcher paths, hook
+ * commands, session ids, event logs). These — and only these — must never be
+ * tracked. Anything else a team commits under `.autodev/` on purpose (SOUL.md,
+ * CONTRACTS.md, skills/…) is fine; the anchored exclude still keeps every NEW
+ * file there out of git. Mirrored in the app's characterFolders.ts (parity-tested).
  */
-export function gitConfirmsIgnored(root: string, rel = '.autodev'): { ok: true; repo: boolean } | { ok: false; reason: string } {
-  const target = gitExcludeTarget(root);
-  if (!target) { return { ok: true, repo: false }; }
-  const probe = `${rel.replace(/\/$/, '')}/settings.json`;
+export const ATTACHED_PRIVATE_FILES: readonly string[] = [
+  'settings.json', 'office-mcp.json', 'mcp-remote.json', 'mcp-disabled.json',
+  'claude-mcp.json', 'claude-settings.json', 'copilot-mcp.json',
+  'opencode-acp.json', 'opencode/opencode.json',
+  'harness.json', 'session-state.json', 'session-bridge.json', 'leader.json',
+  'hooks-events.jsonl', 'pending-steers.jsonl',
+];
+
+/** "a, b and 2 more" for a reason sentence. */
+function fewPaths(paths: string[], max = 2): string {
+  if (paths.length <= max) { return paths.join(' and '); }
+  return `${paths.slice(0, max).join(', ')} and ${paths.length - max} more`;
+}
+
+/**
+ * Files git tracks under `<root>/<rel>/` (paths relative to `root`), or null when
+ * git can't tell. Outside a repo: [].
+ */
+export function gitTrackedUnder(root: string, rel = '.autodev'): string[] | null {
+  if (!gitExcludeTarget(root)) { return []; }
   try {
-    const tracked = execFileSync('git', ['ls-files', '-z', '--', rel], {
+    const out = execFileSync('git', ['ls-files', '-z', '--', rel], {
       cwd: root, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'], env: gitEnv(),
     });
-    if (tracked.replace(/\0/g, '').trim()) { return { ok: false, reason: `git tracks files under ${rel}/ in this repo` }; }
-    const r = spawnSync('git', ['check-ignore', '-q', '--no-index', '--', probe], { cwd: root, timeout: 5000, stdio: 'ignore', env: gitEnv() });
-    if (r.status === 0) { return { ok: true, repo: true }; }
-    if (r.status === 1) { return { ok: false, reason: `${rel}/ is not ignored by git (could not add it to ${target.file})` }; }
+    return out.split('\0').map((x) => x.trim()).filter(Boolean);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Are AutoDev's private files in `<root>/<rel>/` (`files`, default
+ * ATTACHED_PRIVATE_FILES) certainly invisible to git? true outside a repo.
+ * Inside one: none of them may be tracked (`git ls-files`), and each must be
+ * ignored (`git check-ignore --no-index`). Other tracked files under `<rel>/`
+ * don't matter. Without a usable git binary the exclude file must carry the
+ * anchored pattern. Used to fail CLOSED before a secret is written there.
+ */
+export function gitConfirmsIgnored(root: string, rel = '.autodev', files: readonly string[] = ATTACHED_PRIVATE_FILES): { ok: true; repo: boolean } | { ok: false; reason: string } {
+  const target = gitExcludeTarget(root);
+  if (!target) { return { ok: true, repo: false }; }
+  const dir = rel.replace(/\/$/, '');
+  const priv = files.map((f) => `${dir}/${f}`);
+  try {
+    const tracked = execFileSync('git', ['ls-files', '-z', '--', ...priv], {
+      cwd: root, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'], env: gitEnv(),
+    }).split('\0').map((x) => x.trim()).filter(Boolean);
+    if (tracked.length) {
+      return { ok: false, reason: `git tracks ${fewPaths(tracked)} in this repo (untrack with: git rm --cached -- ${tracked.join(' ')})` };
+    }
+    // Prints the paths that ARE ignored; exit 1 = none of them (no -z: only valid with --stdin).
+    const r = spawnSync('git', ['check-ignore', '--no-index', '--', ...priv], { cwd: root, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'], env: gitEnv() });
+    if (r.status === 0 || r.status === 1) {
+      const ignored = new Set(String(r.stdout ?? '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean));
+      const visible = priv.filter((p) => !ignored.has(p));
+      if (!visible.length) { return { ok: true, repo: true }; }
+      return { ok: false, reason: `${fewPaths(visible)} ${visible.length === 1 ? 'is' : 'are'} not ignored by git (could not add ${dir}/ to ${target.file})` };
+    }
   } catch { /* no usable git — fall back to the exclude file */ }
   try {
     const want = anchored(target.prefix, `${rel.replace(/\/$/, '')}/`).replace(/^\//, '').replace(/\/$/, '');

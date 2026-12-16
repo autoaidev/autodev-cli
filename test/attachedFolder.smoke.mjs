@@ -496,7 +496,7 @@ async function officePlacement() {
     assert.ok(!/▶ .*Sam/.test(out1));
   });
   await ok('office: fail closed — a folder whose .autodev/ git tracks is refused, the key never written', () => {
-    assert.ok(/Tia: not started — git tracks files under \.autodev\//.test(out1), out1);
+    assert.ok(/Tia: not started — git tracks \.autodev\/settings\.json in this repo/.test(out1), out1);
     assert.equal(read(path.join(trackedDir, '.autodev', 'settings.json')), '{ "note": "committed" }\n');
     assert.ok(!fs.existsSync(path.join(T, 'office', 'tia')));
   });

@@ -197,6 +197,12 @@ export interface AutodevSettings {
    */
   resetSessionEveryNTurns: number;
   /**
+   * Where AutoDev's ignore entries go: 'gitignore' (append to .gitignore, the
+   * default), 'exclude' (the repo's .git/info/exclude — set for a user's own
+   * project an office character is attached to) or 'off' (no ignore file).
+   */
+  gitIgnoreMode: 'gitignore' | 'exclude' | 'off';
+  /**
    * How many times the loop will dispatch the same task before giving up and
    * force-marking it done. Prevents a single stuck task from blocking the queue
    * indefinitely. Default: 3. Set to 0 to disable (never force-done).
@@ -364,6 +370,7 @@ export const SETTINGS_DEFAULTS: AutodevSettings = {
   opencodeTimeout: 0,
   opencodeChunkTimeout: 0,
   resetSessionEveryNTurns: 0,
+  gitIgnoreMode: 'gitignore',
   maxTaskAttempts: 3,
   maxProviderRetries: 10,
   maxStrandRetries: 3,

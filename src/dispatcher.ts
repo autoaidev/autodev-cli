@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { ensureProjectGitignore } from './core/projectGitignore';
+import { ensureProjectIgnore, gitIgnoreModeOf } from './core/projectGitignore';
 import { ProviderId, PROVIDERS } from './providers';
 import { IProcessLauncher } from './core/adapters';
 import { getSessionId, captureAndSaveSessionId, getSessionClearedAt, AGENT_PROFILE_FILE, newMessageOutput, autodevDir } from './sessionState';
@@ -84,9 +84,10 @@ export async function sendPromptToAi(
     // -replacing the profile filename — that broke when AGENT_PROFILE.md → program.md).
     const messageFile = messageFilePath ?? path.join(root, '.autodev', 'MESSAGE.md');
     autodevDir(root);
-    ensureProjectGitignore(root);
-
     const settings = loadSettingsForRoot(root);
+    // .gitignore by default; `.git/info/exclude` (or nothing) for a user's own
+    // project an office character is attached to (settings.gitIgnoreMode).
+    ensureProjectIgnore(root, gitIgnoreModeOf(settings.gitIgnoreMode));
     // Default/--model resolution for roots an `autodev start` registered (no-op
     // otherwise): fills settings.<family>Model in THIS in-memory copy only.
     applyRuntimeModel(settings, providerId, root);

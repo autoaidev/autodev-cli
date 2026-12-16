@@ -11,6 +11,8 @@ import { DEFAULT_BASE_URL, loadUserConfig } from '../core/userConfig';
 import { isUserStopped } from '../core/stopMarker';
 import { parseRosterResponse, planRosterChanges, type RosterAgent } from '../core/officeRoster';
 import { prepareOfficeDir, resolveOfficeLocation, safeSeg } from '../core/officeRoot';
+import { characterFolderFor } from '../core/characterFolders';
+import { ensureGitExclude } from '../core/projectGitignore';
 import { mergeSettingsForRoot } from '../core/settingsLoader';
 import { redactSecrets, redactUrl } from '../core/redactSecrets';
 import { modelKeyForProvider, resolveRunnerProvider, runnerDefaultsFromConfig } from '../core/runnerDefaults';
@@ -211,17 +213,33 @@ export function officeCommand(program: Command): void {
         return ws.toString();
       };
 
+      // A character's workspace: the folder the user attached it to in the app
+      // (~/.autodev/character-folders.json, by agent id), else <office>/<slug>.
+      const workspaceFor = (a: RosterAgent): string =>
+        characterFolderFor(slug, a.id, a.slug)?.path ?? path.join(root, safeSeg(a.slug));
+      const isDir = (p: string): boolean => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
+
       const startAgent = async (a: RosterAgent): Promise<void> => {
         if (children.has(a.id) || starting.has(a.id)) return; // already running / in flight
         starting.set(a.id, a.name);
         cancelledStarts.delete(a.id);
         try {
-          const dir = path.join(root, safeSeg(a.slug));
-          // Sandbox-escape guard: the workspace must stay under root.
-          const resolved = path.resolve(dir);
-          if (resolved !== root && !resolved.startsWith(root + path.sep)) {
-            log.error(`  ${a.name}: refused workspace path outside base dir (${resolved})`);
-            return;
+          const attached = characterFolderFor(slug, a.id, a.slug);
+          const dir = attached?.path ?? path.join(root, safeSeg(a.slug));
+          if (attached) {
+            // The user's own folder (chosen in the app): never create it, never
+            // move it — a missing one is reported, not recreated.
+            if (!isDir(dir)) {
+              log.error(`  ${a.name}: its folder ${dir} doesn't exist any more — choose another folder (or reset to the default) in the AutoDev app.`);
+              return;
+            }
+          } else {
+            // Sandbox-escape guard: the workspace must stay under root.
+            const resolved = path.resolve(dir);
+            if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+              log.error(`  ${a.name}: refused workspace path outside base dir (${resolved})`);
+              return;
+            }
           }
           // Runner precedence: -p > the character's own provider > the user's
           // default runner (~/.autodev/config.json, set by the app or
@@ -233,7 +251,7 @@ export function officeCommand(program: Command): void {
             builtIn: 'claude-cli',
           }).provider;
           try {
-            fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+            if (!attached) { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); }
             // Fetch this character's credentials → ready-made wsUrl (token+endpoint).
             const credsRes = await fetchJsonAuth<{ success?: boolean; data?: CredentialsData; error?: string }>(
               `${base}/api/offices/${encodeURIComponent(slug)}/agents/${encodeURIComponent(a.id)}/credentials`,
@@ -253,6 +271,14 @@ export function officeCommand(program: Command): void {
             // .autodev/settings.json, installs hooks, wires the office MCP server,
             // grants MCP permissions AND marks the workspace Claude-trusted.
             applyWsUrl(dir, wsUrl);
+            if (attached) {
+              // Attached to the user's own project: keep AutoDev's files out of git
+              // via .git/info/exclude (or not at all) — never by editing .gitignore.
+              // Same setting the app writes; the dispatcher honours it every turn.
+              const mode = attached.gitExclude === false ? 'off' : 'exclude';
+              mergeSettingsForRoot(dir, { gitIgnoreMode: mode });
+              if (mode === 'exclude') { ensureGitExclude(dir); }
+            }
             // The character's own model (set in the office) is a per-agent setting:
             // persist it under the runner's model key, exactly like the app's
             // spawnOffice writeModel. Empty → left alone, so the child `start` falls
@@ -279,7 +305,7 @@ export function officeCommand(program: Command): void {
             stdio: ['ignore', 'pipe', 'pipe'],
           });
           children.set(a.id, { child, name: a.name });
-          log.success(`  ▶ ${star(a)}${a.name} (${provider}) → ${dir}`);
+          log.success(`  ▶ ${star(a)}${a.name} (${provider}) → ${dir}${attached ? ' (its own folder)' : ''}`);
           pipePrefixed(child.stdout, a.name, (line) => log.plain(line));
           pipePrefixed(child.stderr, a.name, (line) => log.gray(line));
           child.on('exit', (code, sig) => {
@@ -355,7 +381,7 @@ export function officeCommand(program: Command): void {
         if (stopping) { return; }
 
         const plan = planRosterChanges(roster, [...children.keys(), ...starting.keys()], {
-          isStopped: (a) => isUserStopped(path.join(root, safeSeg(a.slug))),
+          isStopped: (a) => isUserStopped(workspaceFor(a)),
         });
 
         // ── Removals ──

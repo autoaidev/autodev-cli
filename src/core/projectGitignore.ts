@@ -52,3 +52,89 @@ export function ensureProjectGitignore(
     return [];
   }
 }
+
+/**
+ * Where a project keeps AutoDev's ignore entries (`.autodev/settings.json`
+ * `gitIgnoreMode`):
+ *  - 'gitignore' (default): append to `<root>/.gitignore` (historic behaviour).
+ *  - 'exclude'  : append to the repo's `.git/info/exclude` instead — the folder is
+ *                 the user's own project (an office character attached to it), so
+ *                 their tracked .gitignore is never edited. Not a git repo → nothing.
+ *  - 'off'      : touch no ignore file at all.
+ */
+export type GitIgnoreMode = 'gitignore' | 'exclude' | 'off';
+
+/**
+ * The smaller list used in 'exclude' mode: only what AutoDev itself creates in a
+ * user's project. Files the user may own and that AutoDev only adds a marked
+ * block to (AGENTS.md, CLAUDE.md, .claude/settings.json,
+ * .github/copilot-instructions.md) stay visible to git. Exclude never hides a
+ * TRACKED file. Mirrored by autodev-app/src/main/characterFolders.ts.
+ */
+export const ATTACHED_EXCLUDE_ENTRIES: readonly string[] = [
+  '.autodev/', '.autodev-journal/', '.mcp.json', '.claude/settings.local.json', '.claude/skills/autodev/',
+  'SOUL.md', 'TODO.md',
+];
+
+/** Coerce a raw settings value to a mode (unknown → 'gitignore'). */
+export function gitIgnoreModeOf(v: unknown): GitIgnoreMode {
+  return v === 'exclude' || v === 'off' ? v : 'gitignore';
+}
+
+/**
+ * The `info/exclude` file of the git repo whose work tree is `root`, or null when
+ * `root` has no `.git`. Handles a `.git` FILE (worktree / submodule: `gitdir: …`,
+ * with `commondir` for linked worktrees). Never creates anything.
+ */
+export function gitExcludeFile(root: string): string | null {
+  const dotGit = path.join(root, '.git');
+  let st: fs.Stats;
+  try { st = fs.statSync(dotGit); } catch { return null; }
+  let gitDir: string;
+  if (st.isDirectory()) {
+    gitDir = dotGit;
+  } else {
+    let txt = '';
+    try { txt = fs.readFileSync(dotGit, 'utf8'); } catch { return null; }
+    const m = txt.match(/^gitdir:\s*(.+)\s*$/m);
+    if (!m) { return null; }
+    gitDir = path.resolve(root, m[1].trim());
+    try {
+      const common = fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim();
+      if (common) { gitDir = path.resolve(gitDir, common); }
+    } catch { /* not a linked worktree */ }
+  }
+  try { if (!fs.statSync(gitDir).isDirectory()) { return null; } } catch { return null; }
+  return path.join(gitDir, 'info', 'exclude');
+}
+
+/**
+ * Append any missing `entries` to the repo's `.git/info/exclude` (creating
+ * `info/` + the file when needed — both are git-internal). Returns the entries
+ * added; [] when `root` isn't a git repo. Never throws.
+ */
+export function ensureGitExclude(root: string, entries: readonly string[] = ATTACHED_EXCLUDE_ENTRIES): string[] {
+  const file = gitExcludeFile(root);
+  if (!file) { return []; }
+  try {
+    let content = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    const norm = (s: string): string => s.trim().replace(/^\//, '').replace(/\/$/, '');
+    const present = new Set(content.split(/\r?\n/).map(norm).filter(Boolean));
+    const missing = entries.filter((e) => { const k = norm(e); if (present.has(k)) { return false; } present.add(k); return true; });
+    if (missing.length === 0) { return []; }
+    if (content.length > 0 && !content.endsWith('\n')) { content += '\n'; }
+    if (!content) { content = '# AutoDev (kept out of git without editing .gitignore)\n'; }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content + missing.join('\n') + '\n', 'utf8');
+    return missing;
+  } catch {
+    return [];
+  }
+}
+
+/** Keep AutoDev's files out of git the way this project asked (see GitIgnoreMode). */
+export function ensureProjectIgnore(root: string, mode: GitIgnoreMode): string[] {
+  if (mode === 'off') { return []; }
+  if (mode === 'exclude') { return ensureGitExclude(root); }
+  return ensureProjectGitignore(root);
+}

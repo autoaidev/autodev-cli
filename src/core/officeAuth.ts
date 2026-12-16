@@ -17,8 +17,8 @@ export class HttpError extends Error {
   }
 }
 
-/** One authed JSON request (built-in http/https, no deps). Shared by GET and POST. */
-function requestJsonAuth<T>(method: 'GET' | 'POST', url: string, token: string, body: unknown, timeoutMs: number): Promise<T> {
+/** One authed JSON request (built-in http/https, no deps). Shared by GET, POST and PATCH. */
+function requestJsonAuth<T>(method: 'GET' | 'POST' | 'PATCH', url: string, token: string, body: unknown, timeoutMs: number): Promise<T> {
   return new Promise((resolve, reject) => {
     let parsed: URL;
     try { parsed = new URL(url); }
@@ -66,6 +66,11 @@ export function fetchJsonAuth<T>(url: string, token: string, timeoutMs = 15_000)
 /** POST a JSON body with a `pat_` Bearer token; resolves the parsed JSON response. Non-2xx rejects with HttpError. */
 export function postJsonAuth<T>(url: string, token: string, body: unknown, timeoutMs = 15_000): Promise<T> {
   return requestJsonAuth<T>('POST', url, token, body, timeoutMs);
+}
+
+/** PATCH a JSON body with a `pat_` Bearer token; resolves the parsed JSON response. Non-2xx rejects with HttpError. */
+export function patchJsonAuth<T>(url: string, token: string, body: unknown, timeoutMs = 15_000): Promise<T> {
+  return requestJsonAuth<T>('PATCH', url, token, body, timeoutMs);
 }
 
 /** Count offices from the assorted shapes /api/offices can return. */

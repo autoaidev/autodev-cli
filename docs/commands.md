@@ -305,13 +305,18 @@ child per character, and keep polling for new characters.
 | `--interval <seconds>` | `15` | Poll interval for new characters; `0` disables the watcher |
 | `--no-watch` | | Don't watch for new characters after the first launch |
 | `--leader` | | Before spawning, make sure the office has a team leader: an existing one is kept, else the server picks the best-suited character or adds a dedicated **Lead** (which is then started like the rest). Remembered on the office. Owner-only |
-| `--no-leader` | | Don't add a team leader. An existing leader is kept (change or clear it in the web UI) |
+| `--no-leader` | | Don't add a team leader. An existing leader is kept (change or clear it with `--set-leader` / `--clear-leader`, the web UI or the app) |
+| `--set-leader <agent>` | | Make this character the team leader and **exit** (no workspace, no loops). `<agent>` is a name, slug or id, case-insensitive; a name two characters share is refused with the list. Owner-only. Exit `1` on any failure, or when someone else changed the leader first |
+| `--clear-leader` | | Remove the team leader and exit. Also turns the office's "include a team leader" preference off, so the next plain `autodev office <slug>` doesn't add a new one. Owner-only |
 
 With neither `--leader` nor `--no-leader`, the office's saved preference decides: a leader
 is ensured only when the office has `withLeader` set to true, otherwise nothing happens.
 The leader step never stops the launch; a failure (not the owner, an older server) prints a
-warning and the office runs without one. The leader is marked with `★` in the output. See
-[office.md](office.md#the-leader-agent).
+warning and the office runs without one. The leader is marked with `★` in the output.
+`--set-leader` / `--clear-leader` change the leader at any time; they can't be combined with
+each other or with the launch-only flags (`-p`, `-m`, `--base-dir`, `--interval`,
+`--no-watch`, `--leader` / `--no-leader`), which are refused rather than ignored. Running loops are not restarted; the server
+tells the old and the new leader. See [office.md](office.md#the-leader-agent).
 
 Ctrl+C sends SIGINT to every loop, waits for each one's graceful shutdown (loops
 still running after `AUTODEV_SHUTDOWN_TIMEOUT_MS` + 2 s are killed), then exits; a second
@@ -322,6 +327,8 @@ autodev office my-team
 autodev office my-team -p grok-acp --interval 30
 autodev office my-team --base-dir /srv/agents/my-team --no-watch
 autodev office my-team --leader
+autodev office my-team --set-leader ada      # Ada leads from now on
+autodev office my-team --clear-leader        # no leader
 ```
 
 ### `autodev connect [path]`

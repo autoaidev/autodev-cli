@@ -90,7 +90,8 @@ export function attachedByEnv(env: NodeJS.ProcessEnv = process.env): boolean {
 
 // Cached by settings.json mtime+size so hot paths (per-mapping archive reads, the
 // file browser) can ask cheaply.
-const _cache = new Map<string, { key: string; attached: boolean }>();
+// attached: null = settings.json parses but has no `attachedFolder` (the map decides).
+const _cache = new Map<string, { key: string; attached: boolean | null }>();
 let _listed: { key: string; paths: Set<string> } | null = null;
 
 function canon(p: string): string {
@@ -112,9 +113,13 @@ export function isListedCharacterFolder(root: string, file: string = characterFo
 /**
  * True when `root` is an attached folder (the user's own project). FAILS CLOSED:
  *  - AUTODEV_ATTACHED=1 in this process's env → attached;
- *  - `.autodev/settings.json` parses → its `attachedFolder === true`;
+ *  - `.autodev/settings.json` parses → its `attachedFolder` when it has one;
+ *    WITHOUT the key (e.g. a team's TRACKED settings.json that AutoDev never
+ *    writes — the session-reuse case) → the folder map decides, below;
  *  - settings missing OR unparseable → attached iff the folder is listed in
  *    ~/.autodev/character-folders.json (as a current entry or a released one).
+ * The map only ever counts as a POSITIVE match: an unreadable/corrupt map lists
+ * nothing, so it never makes a normal folder attached.
  */
 export function isAttachedRoot(root: string | null | undefined): boolean {
   if (!root) { return false; }
@@ -125,12 +130,15 @@ export function isAttachedRoot(root: string | null | undefined): boolean {
   if (st) {
     const key = `${st.size}:${st.mtimeMs}`;
     const hit = _cache.get(file);
-    if (hit && hit.key === key) { return hit.attached; }
-    const r = readJsonConfig(file);
-    if (r.ok) {
-      const attached = r.value['attachedFolder'] === true;
-      _cache.set(file, { key, attached });
-      return attached;
+    if (hit && hit.key === key) {
+      if (hit.attached !== null) { return hit.attached; }
+    } else {
+      const r = readJsonConfig(file);
+      if (r.ok) {
+        const attached = Object.prototype.hasOwnProperty.call(r.value, 'attachedFolder') ? r.value['attachedFolder'] === true : null;
+        _cache.set(file, { key, attached });
+        if (attached !== null) { return attached; }
+      }
     }
   }
   return isListedCharacterFolder(root);

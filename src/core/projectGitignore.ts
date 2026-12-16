@@ -205,10 +205,46 @@ export function ensureGitExclude(root: string, entries: readonly string[] = ATTA
 export const ATTACHED_PRIVATE_FILES: readonly string[] = [
   'settings.json', 'office-mcp.json', 'mcp-remote.json', 'mcp-disabled.json',
   'claude-mcp.json', 'claude-settings.json', 'copilot-mcp.json',
-  'opencode-acp.json', 'opencode/opencode.json',
-  'harness.json', 'session-state.json', 'session-bridge.json', 'leader.json',
-  'hooks-events.jsonl', 'pending-steers.jsonl',
+  'opencode-acp.json', 'opencode/opencode.json', 'opencode/plugins/',
+  'harness.json', 'harness.lock', 'harness/tasks.json',
+  'session-state.json', 'session-bridge.json', 'leader.json',
+  'current-turn.json', 'seen-deliveries.json', 'warnings.json',
+  'hooks-events*.jsonl', 'pending-steers.jsonl',
 ];
+// Entry syntax (same in the app): `dir/` = everything under it; `*` = any run of
+// characters except `/` (git's :(glob) meaning); anything else is an exact path.
+
+const reEscape = (x: string): string => x.replace(/[.+?^$()|[\]{}\\]/g, '\\$&');
+const globRe = (pat: string): RegExp => new RegExp('^' + pat.split('*').map(reEscape).join('[^/]*') + '$');
+
+/** Does `rel` (root-relative, e.g. `.autodev/settings.json`) name one of AutoDev's
+ *  private files under `dir` (default `.autodev`)? Case-insensitive when asked. */
+export function isAttachedPrivatePath(rel: string, icase = false, dir = '.autodev', files: readonly string[] = ATTACHED_PRIVATE_FILES): boolean {
+  const norm = (x: string): string => { const y = x.replace(/\\/g, '/'); return icase ? y.toLowerCase() : y; };
+  const r = norm(rel);
+  return files.some((f) => {
+    const pat = norm(`${dir}/${f}`);
+    if (pat.endsWith('/')) { return r.startsWith(pat); }
+    if (pat.includes('*')) { return globRe(pat).test(r); }
+    return r === pat;
+  });
+}
+
+/** Concrete paths to ask `git check-ignore` about — one per entry. */
+function privateProbePaths(dir: string, files: readonly string[]): string[] {
+  return files.map((f) => `${dir}/${f.endsWith('/') ? `${f}autodev-hooks.ts` : f.replace(/\*/g, '')}`);
+}
+
+/** Does git (or the filesystem) treat names case-insensitively in `root`'s repo?
+ *  Then `.autodev/Settings.json` IS the file the key is written into. */
+export function gitIgnoresCase(root: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform === 'win32' || platform === 'darwin') { return true; }
+  try {
+    return execFileSync('git', ['config', '--bool', 'core.ignorecase'], {
+      cwd: root, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'], env: gitEnv(),
+    }).trim() === 'true';
+  } catch { return false; }
+}
 
 /** "a, b and 2 more" for a reason sentence. */
 function fewPaths(paths: string[], max = 2): string {
@@ -218,12 +254,13 @@ function fewPaths(paths: string[], max = 2): string {
 
 /**
  * Files git tracks under `<root>/<rel>/` (paths relative to `root`), or null when
- * git can't tell. Outside a repo: [].
+ * git can't tell. Outside a repo: []. Case-insensitive repos match any case.
  */
 export function gitTrackedUnder(root: string, rel = '.autodev'): string[] | null {
   if (!gitExcludeTarget(root)) { return []; }
   try {
-    const out = execFileSync('git', ['ls-files', '-z', '--', rel], {
+    const spec = gitIgnoresCase(root) ? `:(icase)${rel}` : rel;
+    const out = execFileSync('git', ['ls-files', '-z', '--', spec], {
       cwd: root, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'], env: gitEnv(),
     });
     return out.split('\0').map((x) => x.trim()).filter(Boolean);
@@ -232,37 +269,51 @@ export function gitTrackedUnder(root: string, rel = '.autodev'): string[] | null
   }
 }
 
+/** Files a team commits under `<root>/.autodev/` on purpose (SOUL.md, skills/…):
+ *  tracked and NOT one of AutoDev's private files. [] outside a repo / unknown. */
+export function teamTrackedAutodevFiles(root: string): string[] {
+  const t = gitTrackedUnder(root, '.autodev');
+  if (!t || !t.length) { return []; }
+  const icase = gitIgnoresCase(root);
+  return t.filter((p) => !isAttachedPrivatePath(p, icase));
+}
+
+/** "a, b and 2 more" (for prose). */
+export function fewFiles(paths: string[], max = 2): string { return fewPaths(paths, max); }
+
 /**
  * Are AutoDev's private files in `<root>/<rel>/` (`files`, default
  * ATTACHED_PRIVATE_FILES) certainly invisible to git? true outside a repo.
- * Inside one: none of them may be tracked (`git ls-files`), and each must be
- * ignored (`git check-ignore --no-index`). Other tracked files under `<rel>/`
- * don't matter. Without a usable git binary the exclude file must carry the
- * anchored pattern. Used to fail CLOSED before a secret is written there.
+ * Inside one: none of them may be tracked (`git ls-files`, any case when git or
+ * the disk ignores case), and each must be ignored (`git check-ignore
+ * --no-index`). Other tracked files under `<rel>/` don't matter. Without a
+ * usable git binary the exclude file must carry the anchored pattern. Used to
+ * fail CLOSED before a secret is written there.
  */
 export function gitConfirmsIgnored(root: string, rel = '.autodev', files: readonly string[] = ATTACHED_PRIVATE_FILES): { ok: true; repo: boolean } | { ok: false; reason: string } {
   const target = gitExcludeTarget(root);
   if (!target) { return { ok: true, repo: false }; }
   const dir = rel.replace(/\/$/, '');
-  const priv = files.map((f) => `${dir}/${f}`);
-  try {
-    const tracked = execFileSync('git', ['ls-files', '-z', '--', ...priv], {
-      cwd: root, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'], env: gitEnv(),
-    }).split('\0').map((x) => x.trim()).filter(Boolean);
-    if (tracked.length) {
-      return { ok: false, reason: `git tracks ${fewPaths(tracked)} in this repo (untrack with: git rm --cached -- ${tracked.join(' ')})` };
+  const tracked = gitTrackedUnder(root, dir);
+  if (tracked) {
+    const icase = gitIgnoresCase(root);
+    const priv = tracked.filter((p) => isAttachedPrivatePath(p, icase, dir, files));
+    if (priv.length) {
+      return { ok: false, reason: `git tracks ${fewPaths(priv)} in this repo (untrack with: git rm --cached -- ${priv.join(' ')})` };
     }
+    const probes = privateProbePaths(dir, files);
     // Prints the paths that ARE ignored; exit 1 = none of them (no -z: only valid with --stdin).
-    const r = spawnSync('git', ['check-ignore', '--no-index', '--', ...priv], { cwd: root, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'], env: gitEnv() });
+    const r = spawnSync('git', ['check-ignore', '--no-index', '--', ...probes], { cwd: root, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'], env: gitEnv() });
     if (r.status === 0 || r.status === 1) {
-      const ignored = new Set(String(r.stdout ?? '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean));
-      const visible = priv.filter((p) => !ignored.has(p));
+      const ignored = new Set(String(r.stdout ?? '').split(/\r?\n/).map((x) => x.trim().toLowerCase()).filter(Boolean));
+      const visible = probes.filter((p) => !ignored.has(p.toLowerCase()));
       if (!visible.length) { return { ok: true, repo: true }; }
       return { ok: false, reason: `${fewPaths(visible)} ${visible.length === 1 ? 'is' : 'are'} not ignored by git (could not add ${dir}/ to ${target.file})` };
     }
-  } catch { /* no usable git — fall back to the exclude file */ }
+  }
+  // No usable git — fall back to the exclude file.
   try {
-    const want = anchored(target.prefix, `${rel.replace(/\/$/, '')}/`).replace(/^\//, '').replace(/\/$/, '');
+    const want = anchored(target.prefix, `${dir}/`).replace(/^\//, '').replace(/\/$/, '');
     const lines = fs.readFileSync(target.file, 'utf8').split(/\r?\n/).map((l) => l.trim().replace(/^\//, '').replace(/\/$/, ''));
     if (lines.includes(want)) { return { ok: true, repo: true }; }
   } catch { /* unreadable */ }

@@ -36,7 +36,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const OUT = path.join(HERE, '..', 'out');
 const imp = (p) => import(path.join(OUT, p));
 const AF = await imp('core/attachedFolder.js');
-const { gitConfirmsIgnored, gitTrackedUnder, ATTACHED_PRIVATE_FILES } = await imp('core/projectGitignore.js');
+const { gitConfirmsIgnored, gitTrackedUnder, ATTACHED_PRIVATE_FILES, isAttachedPrivatePath, gitIgnoresCase, teamTrackedAutodevFiles } = await imp('core/projectGitignore.js');
+const { attachedFolderRules } = await imp('messageBuilder.js');
 const { saveProjectUserMcp, saveAttachedRemoteMcp, AttachedFolderWriteError } = await imp('core/projectMcp.js');
 const { ConfigManager } = await imp('configManager.js');
 const { restoreAgentBackup, createAgentBackup } = await imp('agentBackup/index.js');
@@ -139,6 +140,61 @@ await ok('private list: covers the key file + every per-provider config the atta
     assert.ok(m, 'app list found');
     assert.deepEqual([...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]), [...ATTACHED_PRIVATE_FILES]);
   }
+});
+
+await ok('review fix: globbed / per-session private files (hook logs, opencode plugins) are private; team files are not', () => {
+  for (const p of ['.autodev/hooks-events.jsonl', '.autodev/hooks-events-ses_9.jsonl', '.autodev/opencode/plugins/autodev-hooks.ts', '.autodev/current-turn.json',
+    '.autodev/seen-deliveries.json', '.autodev/harness.lock', '.autodev/harness/tasks.json', '.autodev/warnings.json']) {
+    assert.ok(isAttachedPrivatePath(p), p);
+  }
+  for (const p of ['.autodev/SOUL.md', '.autodev/skills/a/SKILL.md', '.autodev/hooks-events/x.jsonl', '.autodev/Settings.json']) { assert.ok(!isAttachedPrivatePath(p), p); }
+  assert.ok(isAttachedPrivatePath('.AutoDev/Settings.json', true));
+  const repo = teamRepo('team-glob');
+  write(path.join(repo, '.autodev', 'hooks-events-ses_9.jsonl'), '{}\n');
+  git(repo, 'add', '-f', '.autodev/hooks-events-ses_9.jsonl'); commit(repo);
+  const r = gitConfirmsIgnored(repo);
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /git tracks \.autodev\/hooks-events-ses_9\.jsonl/);
+});
+
+await ok('review fix: core.ignorecase=true — a tracked .autodev/Settings.json is caught (:(icase) + lower-cased compare)', () => {
+  const repo = teamRepo('team-icase');
+  git(repo, 'config', 'core.ignorecase', 'true');
+  write(path.join(repo, '.autodev', 'Settings.json'), '{}');
+  git(repo, '-c', 'core.ignorecase=true', 'add', '-f', '.autodev/Settings.json'); commit(repo);
+  assert.equal(gitIgnoresCase(repo, 'linux'), true);
+  const r = gitConfirmsIgnored(repo);
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /git tracks \.autodev\/Settings\.json/);
+  assert.deepEqual(teamTrackedAutodevFiles(repo), ['.autodev/CONTRACTS.md', '.autodev/JOURNAL.md', '.autodev/SOUL.md', '.autodev/skills/scope/SKILL.md']);
+  assert.equal(gitIgnoresCase(teamRepo('team-cs'), 'linux'), false);
+  assert.equal(gitIgnoresCase(repo, 'win32'), true);
+});
+
+await ok('review fix: isAttachedRoot — a parseable settings.json WITHOUT attachedFolder (a team\'s tracked one) defers to the folder map (positive match only)', () => {
+  const repo = teamRepo('team-root');
+  write(path.join(repo, '.autodev', 'settings.json'), JSON.stringify({ team: 'shared' }));
+  const prev = fs.existsSync(CF) ? read(CF) : null;
+  try {
+    fs.writeFileSync(CF, JSON.stringify({ version: 1, offices: {} }));
+    assert.equal(AF.isAttachedRoot(repo), false, 'not in the map → normal');
+    fs.writeFileSync(CF, JSON.stringify({ version: 1, offices: { o: { a9: { path: repo, slug: 'ceo', mode: 'session' } } } }));
+    assert.equal(AF.isAttachedRoot(repo), true, 'listed → attached guards stay on');
+    fs.writeFileSync(CF, '{ broken');
+    assert.equal(AF.isAttachedRoot(repo), false, 'a corrupt map never makes a folder attached');
+    write(path.join(repo, '.autodev', 'settings.json'), JSON.stringify({ team: 'shared', attachedFolder: false }));
+    fs.writeFileSync(CF, JSON.stringify({ version: 1, offices: { o: { a9: { path: repo, slug: 'ceo' } } } }));
+    assert.equal(AF.isAttachedRoot(repo), false, 'an explicit attachedFolder still decides');
+  } finally { if (prev === null) { fs.rmSync(CF, { force: true }); } else { fs.writeFileSync(CF, prev); } }
+});
+
+await ok('review fix: attachedFolderRules says which .autodev files the team commits instead of claiming .autodev/ is git-excluded', () => {
+  const repo = teamRepo('team-rules');
+  const rules = attachedFolderRules(repo);
+  assert.match(rules, /Some \.autodev files \(CONTRACTS\.md, JOURNAL\.md, SOUL\.md and 1 more\) are committed by this team; changes to them will show in git/);
+  assert.ok(!rules.includes('(`.autodev/` is git-excluded)'));
+  const plain = dir('plain-rules'); git(plain, 'init', '-q');
+  assert.match(attachedFolderRules(plain), /Never commit or stage AutoDev files \(`\.autodev\/` is git-excluded\)/);
 });
 
 // ── cli-repro 2: mcp_update in an attached folder ─────────────────────────

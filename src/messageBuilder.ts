@@ -9,6 +9,7 @@ import { loadSettingsForRoot } from './core/settingsLoader';
 import { ensureSoulSkeleton } from './connect';
 import { attachedPaths, isAttachedRoot, soulFilePath, soulRelPath } from './core/attachedFolder';
 import { removeCozempicHooks } from './cozempicHooks';
+import { fewFiles, teamTrackedAutodevFiles } from './core/projectGitignore';
 
 // ---------------------------------------------------------------------------
 // File path constants — all files live under <workspace>/.autodev/
@@ -226,6 +227,12 @@ export function parseFrontmatter(content: string): { meta: ProfileMeta; body: st
  */
 export function attachedFolderRules(root: string, todoRel = '.autodev/TODO.md'): string {
   const skillsProse = fs.existsSync(attachedPaths(root).skillsProse) ? ' Office skills for non-Claude runners: `.autodev/SKILLS.md`.' : '';
+  // A team may commit some .autodev files on purpose (SOUL.md, skills/…): then
+  // `.autodev/` is NOT entirely git-excluded — say so instead of claiming it is.
+  const team = teamTrackedAutodevFiles(root).map((f) => f.replace(/^\.autodev\//i, ''));
+  const gitRule = team.length
+    ? `- Some .autodev files (${fewFiles(team, 3)}) are committed by this team; changes to them will show in git. Don't stage or commit them unless your task asks for it, and never commit or stage any other AutoDev file (the rest of \`.autodev/\` is git-excluded).`
+    : '- Never commit or stage AutoDev files (`.autodev/` is git-excluded).';
   return [
     '## Attached folder — low-footprint rules (override the profile where they conflict)',
     '',
@@ -234,7 +241,7 @@ export function attachedFolderRules(root: string, todoRel = '.autodev/TODO.md'):
     '- Keep EVERY AutoDev note under `.autodev/` (SUMMARY, LESSONS, CONTRACTS, JOURNAL, DONE, PROJECT, TROUBLESHOOTING, CHANGELOG, SETUP, MEMORY, scratch files) — never create or edit them in the repo.',
     '- Do not edit AGENTS.md, CLAUDE.md, GROK.md, .github/copilot-instructions.md, .gitignore, .mcp.json, opencode.json, .claude/, .vscode/, .grok/ or other config for AutoDev\'s own purposes.',
     `- Skills you create or update go to \`.autodev/claude/.claude/skills/<slug>/SKILL.md\`, never the repo's .claude/skills/.${skillsProse}`,
-    '- Never commit or stage AutoDev files (`.autodev/` is git-excluded).',
+    gitRule,
   ].join('\n');
 }
 

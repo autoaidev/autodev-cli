@@ -4,7 +4,9 @@ import * as http from 'http';
 import * as https from 'https';
 import { URL } from 'url';
 import { log } from './logger';
-import { AutodevSettings, SETTINGS_DEFAULTS, parseWsUrl, loadSettingsForRoot, omitDefaultedKeys, readRawSettings, settingsFileUnparseable } from './core/settingsLoader';
+import { AutodevSettings, SETTINGS_DEFAULTS, parseWsUrl, loadSettingsForRoot, omitDefaultedKeys, readRawSettings, settingsReadPath } from './core/settingsLoader';
+import { ConfigJsoncError, ConfigParseError, readJsonConfig, refusalMessage } from './core/jsoncFile';
+import { clearWarning, recordWarning } from './core/warnings';
 import { isAttachedRoot, soulFilePath } from './core/attachedFolder';
 import { skillsRelDir } from './core/projectSkills';
 import { writeFileSecure } from './core/secureFile';
@@ -320,14 +322,26 @@ function saveSettings(cwd: string, settings: AutodevSettings): void {
  * rewrite would silently drop every key in it. Refuse loudly instead.
  */
 function assertSettingsParseable(cwd: string): void {
-  const bad = settingsFileUnparseable(cwd);
-  if (bad) {
-    throw new Error(`${configWritePath(cwd)} does not parse (${bad}) — fix it by hand; AutoDev will not overwrite it`);
+  // The bind rewrites the file as a full JSON dump: refuse (and tell the user,
+  // via .autodev/warnings.json) both an unparseable file AND a JSONC one — the
+  // dump would drop its comments, and an attached folder whose JSONC file the
+  // attach-merge already refused would otherwise come out attachedFolder:false.
+  const file = settingsReadPath(cwd);
+  const r = readJsonConfig(file);
+  if (!r.ok || !r.plainJson) {
+    const err = !r.ok ? new ConfigParseError(file, r.error) : new ConfigJsoncError(file);
+    recordWarning(cwd, 'config-unparseable', file, refusalMessage(err, file));
+    throw err;
   }
+  clearWarning(cwd, 'config-unparseable', file);
 }
 
 function loadOrDefault(cwd: string): AutodevSettings {
-  return { ...SETTINGS_DEFAULTS, ...loadSettingsForRoot(cwd) };
+  const s = { ...SETTINGS_DEFAULTS, ...loadSettingsForRoot(cwd) };
+  // Never lose attached mode on a bind: an attached folder (settings flag, the
+  // AUTODEV_ATTACHED env, or the character-folders placement) stays attached.
+  if (isAttachedRoot(cwd)) { s.attachedFolder = true; }
+  return s;
 }
 
 /** Fetch JSON from a URL using the built-in http/https module (no deps). */

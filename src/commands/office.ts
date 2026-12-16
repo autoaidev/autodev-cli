@@ -13,7 +13,7 @@ import { parseRosterResponse, planRosterChanges, type RosterAgent } from '../cor
 import { prepareOfficeDir, resolveOfficeLocation, safeSeg } from '../core/officeRoot';
 import { characterFolderEntry, characterFolderMode, characterFoldersPath, readCharacterFoldersStrict, type CharacterFolderEntry } from '../core/characterFolders';
 import { ATTACHED_ENV, ensureAttachedIgnoreConfirmed } from '../core/attachedFolder';
-import { mergeSettingsForRoot } from '../core/settingsLoader';
+import { loadSettingsForRoot, mergeSettingsForRoot } from '../core/settingsLoader';
 import { redactSecrets, redactUrl } from '../core/redactSecrets';
 import { modelKeyForProvider, resolveRunnerProvider, runnerDefaultsFromConfig } from '../core/runnerDefaults';
 import { installShutdownSignals, onShutdown, shutdownTimeoutMs } from '../core/shutdown';
@@ -218,7 +218,11 @@ export function officeCommand(program: Command): void {
 
       // agentId → running child loop. Presence in this map means "we started it";
       // it gates both duplicate spawns and the block-if-already-running check.
-      const children = new Map<string, { child: ChildProcess; name: string }>();
+      const children = new Map<string, { child: ChildProcess; name: string; dir: string; attachedPath: string | null }>();
+      // Loops stopped because their PLACEMENT changed, still shutting down. They
+      // count as running for the plan, so the new placement starts only after
+      // the old loop has gone (never two loops on one slug at once).
+      const draining = new Map<string, ChildProcess>();
       // Reserved WHILE a character's async bind is in flight (before it lands in
       // `children`). The watcher's setInterval does not await the prior poll, so a
       // slow creds fetch could let the next poll see children.has()===false and
@@ -355,6 +359,13 @@ export function officeCommand(program: Command): void {
               // never edited; no auto-start of a loop by the extension (M6).
               const mode = attached.gitExclude === false ? 'off' : 'exclude';
               mergeSettingsForRoot(dir, { attachedFolder: true, gitIgnoreMode: mode, autoStartLoop: false });
+              // FAIL CLOSED: the merge refuses (and swallows) a JSONC / unparseable
+              // settings.json. Without attached mode ON DISK, the bind below would
+              // run in normal mode in the user's folder — skip with no writes.
+              if (loadSettingsForRoot(dir).attachedFolder !== true) {
+                skipOnce(a, 'settings', `  ${a.name}: not started — ${path.join(dir, '.autodev', 'settings.json')} couldn't be updated (it has comments or doesn't parse), so AutoDev can't mark the folder as attached. Fix or remove that file; nothing else was written.`);
+                return;
+              }
             }
             // Bind the workspace with the EXISTING single-agent machinery: writes
             // .autodev/settings.json, installs hooks, wires the office MCP server.
@@ -391,7 +402,7 @@ export function officeCommand(program: Command): void {
             env: { ...childEnv, AUTODEV_EXIT_WITH_PARENT: '1', ...(attached ? { [ATTACHED_ENV]: '1' } : {}) },
             stdio: ['ignore', 'pipe', 'pipe'],
           });
-          children.set(a.id, { child, name: a.name });
+          children.set(a.id, { child, name: a.name, dir, attachedPath: attached ? attached.path : null });
           log.success(`  ▶ ${star(a)}${a.name} (${provider}) → ${dir}${attached ? ' (its own folder)' : ''}`);
           pipePrefixed(child.stdout, a.name, (line) => log.plain(line));
           pipePrefixed(child.stderr, a.name, (line) => log.gray(line));
@@ -422,13 +433,17 @@ export function officeCommand(program: Command): void {
       // the ChildProcess handle (by PID — never a name/pattern kill) so the loop
       // shuts down gracefully and reaps its provider; SIGKILL if it is still alive
       // after the grace period. The workspace folder is left untouched.
-      const stopRemoved = (id: string): void => {
+      const stopLoop = (id: string, why: string, drain = false): void => {
         const entry = children.get(id);
         if (entry) {
           const { child, name } = entry;
           children.delete(id);
           removedChildren.add(child);
-          log.warn(`  ⏹ ${name} was removed from the office — stopped its loop`);
+          if (drain) {
+            draining.set(id, child);
+            child.once('exit', () => { if (draining.get(id) === child) { draining.delete(id); } });
+          }
+          log.warn(`  ⏹ ${name} ${why}`);
           try { child.kill('SIGINT'); } catch { /* already gone */ }
           const t = setTimeout(() => {
             if (child.exitCode === null && child.signalCode === null) {
@@ -441,6 +456,37 @@ export function officeCommand(program: Command): void {
           return;
         }
         if (starting.has(id)) { cancelledStarts.add(id); } // startAgent logs + bails
+      };
+      const stopRemoved = (id: string): void => { stopLoop(id, 'was removed from the office — stopped its loop'); };
+
+      // The app changed WHERE a running character works (~/.autodev/
+      // character-folders.json, re-read every poll): switched to "your own
+      // session", attached to another folder, detached, or newly attached. Stop
+      // its loop (by handle, SIGKILL after the grace) — the folder is left
+      // untouched. A later poll starts it per the NEW placement exactly like a
+      // fresh character: session mode → no loop; detached → its default folder;
+      // another folder → there. An unreadable mapping changes nothing for
+      // running loops (we can't tell what the user meant).
+      const reconcilePlacements = (roster: RosterAgent[]): void => {
+        const byId = new Map(roster.map((a) => [a.id, a]));
+        for (const [id, entry] of [...children]) {
+          const a = byId.get(id);
+          if (!a) { continue; } // removals are handled by the plan
+          const p = placementFor(a);
+          if (p.kind === 'corrupt') { continue; }
+          const now = p.kind === 'attached' ? p.entry : null;
+          const same = (x: string | null, y: string | null): boolean => (x === null || y === null) ? x === y : path.resolve(x) === path.resolve(y);
+          if (now && characterFolderMode(now) === 'session') {
+            stopLoop(id, `is now operated by your own session in ${now.path} — stopped its loop (folder left as is)`, true);
+          } else if (!same(entry.attachedPath, now ? now.path : null)) {
+            const why = !now
+              ? `was detached from ${entry.attachedPath} — stopped its loop there (folder left as is); it continues in its default folder`
+              : entry.attachedPath
+                ? `moved from ${entry.attachedPath} to ${now.path} — stopped its loop (old folder left as is); it restarts in the new folder`
+                : `was attached to ${now.path} — stopped its loop in the default folder; it restarts in that folder`;
+            stopLoop(id, why, true);
+          }
+        }
       };
 
       const poll = async (initial = false): Promise<void> => {
@@ -467,7 +513,8 @@ export function officeCommand(program: Command): void {
         }
         if (stopping) { return; }
 
-        const plan = planRosterChanges(roster, [...children.keys(), ...starting.keys()], {
+        reconcilePlacements(roster);
+        const plan = planRosterChanges(roster, [...children.keys(), ...starting.keys(), ...draining.keys()], {
           isStopped: (a) => isUserStopped(workspaceFor(a)),
         });
 
@@ -550,9 +597,11 @@ export function officeCommand(program: Command): void {
       log.gray(watch ? 'Press Ctrl+C to stop all loops. Watching for new characters…\n' : 'Press Ctrl+C to stop all loops.\n');
 
       if (watch) {
-        const timer = setInterval(() => { void poll(); }, intervalSec * 1000);
-        timer.unref?.();
-        // Keep the process alive even if every child temporarily exits.
+        // NOT unref'd: this timer is what keeps the watcher alive when every
+        // child has exited (e.g. all stopped by a placement change / removal and
+        // about to be restarted) — a pending promise alone does not hold the
+        // event loop open. Shutdown exits via the signal handlers.
+        setInterval(() => { void poll(); }, intervalSec * 1000);
         await new Promise<never>(() => { /* runs until SIGINT */ });
       } else {
         // No watcher: stay alive while children run so SIGINT can reap them.

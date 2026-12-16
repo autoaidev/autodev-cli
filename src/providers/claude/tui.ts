@@ -11,6 +11,7 @@
 import * as fs from 'fs';
 import { RateLimitDetector } from '../../rateLimit';
 import { buildTaskProtocolBlock } from '../../messageBuilder';
+import { claudeAttachedArgs } from '../../core/attachedFolder';
 import { killProcessTree } from '../../core/killProcessTree';
 import { CANCELLED_EXIT_CODE, cancelBudget, cancelGraceMs, waitUntil, withTimeout } from '../base/cancel';
 
@@ -224,6 +225,7 @@ async function getOrCreateClient(
   // the extra key on the Record<string, unknown> config is inert, never a crash.
   let appendSystemPrompt: string | undefined;
   try { appendSystemPrompt = buildTaskProtocolBlock(); } catch { appendSystemPrompt = undefined; }
+  const attachedArgs = claudeAttachedArgs(root);
 
   const client = await lib.ClaudeClient.init({
     cwd: root,
@@ -238,6 +240,10 @@ async function getOrCreateClient(
     env: { CI: 'true', ...(process.env['MCP_TIMEOUT'] ? { MCP_TIMEOUT: process.env['MCP_TIMEOUT'] } : {}) },
     ...(appendSystemPrompt ? { appendSystemPrompt } : {}),
     ...(model ? { model: model.replace(/-1m$/i, '') } : {}),
+    // Attached folder (the user's own project): the loop's hooks/permissions,
+    // MCP set (strict — one office connection) and skills come from per-process
+    // files under .autodev/, never from the repo's tracked config.
+    ...(attachedArgs.length ? { args: attachedArgs } : {}),
   });
 
   _clients.set(root, client);

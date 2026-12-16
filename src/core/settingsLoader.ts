@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { ProviderId } from '../providers';
 import { writeFileSecure } from './secureFile';
+import { readJsonConfig, updateJsonConfig } from './jsoncFile';
 
 // ---------------------------------------------------------------------------
 // AutoDev settings — pure Node.js loader (no VS Code dependency).
@@ -203,6 +204,14 @@ export interface AutodevSettings {
    */
   gitIgnoreMode: 'gitignore' | 'exclude' | 'off';
   /**
+   * The workspace is the USER'S OWN folder an office character was attached to
+   * (written by the desktop app / `autodev office`). Low-footprint mode: AutoDev
+   * keeps everything it writes under `.autodev/`, never edits tracked files and
+   * hands provider config to the loop's own processes only. See
+   * core/attachedFolder.ts.
+   */
+  attachedFolder: boolean;
+  /**
    * How many times the loop will dispatch the same task before giving up and
    * force-marking it done. Prevents a single stuck task from blocking the queue
    * indefinitely. Default: 3. Set to 0 to disable (never force-done).
@@ -371,6 +380,7 @@ export const SETTINGS_DEFAULTS: AutodevSettings = {
   opencodeChunkTimeout: 0,
   resetSessionEveryNTurns: 0,
   gitIgnoreMode: 'gitignore',
+  attachedFolder: false,
   maxTaskAttempts: 3,
   maxProviderRetries: 10,
   maxStrandRetries: 3,
@@ -436,8 +446,8 @@ export function hasExplicitSetting(root: string, key: keyof AutodevSettings): bo
   try {
     const file = settingsReadPath(root);
     if (!fs.existsSync(file)) { return false; }
-    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
-    return Object.prototype.hasOwnProperty.call(raw, key);
+    const r = readJsonConfig(file);
+    return r.ok && Object.prototype.hasOwnProperty.call(r.value, key);
   } catch { return false; }
 }
 
@@ -478,8 +488,8 @@ export function readRawSettings(root: string): Record<string, unknown> {
   try {
     const file = settingsReadPath(root);
     if (!fs.existsSync(file)) { return {}; }
-    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
+    const r = readJsonConfig(file);
+    return r.ok ? r.value : {};
   } catch { return {}; }
 }
 
@@ -543,10 +553,12 @@ export function markExplicitSetting(root: string, key: string): void {
     const raw = readRawSettings(root);
     const cur = Array.isArray(raw[EXPLICIT_SETTINGS_MARKER]) ? raw[EXPLICIT_SETTINGS_MARKER] as unknown[] : [];
     if (cur.includes(key)) { return; }
-    raw[EXPLICIT_SETTINGS_MARKER] = [...cur, key];
-    const file = settingsWritePath(root);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    writeFileSecure(file, JSON.stringify(raw, null, 2) + '\n');
+    if (settingsReadPath(root) !== settingsWritePath(root)) {
+      mergeSettingsForRoot(root, { [EXPLICIT_SETTINGS_MARKER]: [...cur, key] });
+      return;
+    }
+    // Refuses an unparseable file (never rewrites it from `{}`).
+    updateJsonConfig(settingsWritePath(root), (cfg) => { cfg[EXPLICIT_SETTINGS_MARKER] = [...cur, key]; }, { secure: true });
   } catch { /* best effort */ }
 }
 
@@ -628,7 +640,11 @@ export function loadSettingsForRoot(root: string): AutodevSettings {
   try {
     const file = settingsReadPath(root);
     if (!fs.existsSync(file)) { return { ...SETTINGS_DEFAULTS }; }
-    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<AutodevSettings>;
+    // JSONC-aware (comments / trailing commas are fine). An unparseable file
+    // falls back to the defaults for READING only — every writer refuses it.
+    const r = readJsonConfig(file);
+    if (!r.ok) { return { ...SETTINGS_DEFAULTS }; }
+    const raw = r.value as Partial<AutodevSettings>;
     const merged = { ...SETTINGS_DEFAULTS, ...raw };
 
     // Fold in the documented-but-unread names before anything derives from them.
@@ -666,25 +682,32 @@ export function loadSettingsForRoot(root: string): AutodevSettings {
  */
 export function mergeSettingsForRoot(root: string, partial: Record<string, unknown>): AutodevSettings {
   const writePath = settingsWritePath(root);
-  let raw: Record<string, unknown> = {};
+  const readPath = settingsReadPath(root);
   try {
-    const readPath = settingsReadPath(root);
-    if (fs.existsSync(readPath)) {
-      raw = JSON.parse(fs.readFileSync(readPath, 'utf8')) as Record<string, unknown>;
+    if (readPath !== writePath) {
+      // Legacy .vscode/autodev.json → migrate to the canonical path (never edit the legacy file).
+      const legacy = readJsonConfig(readPath);
+      if (!legacy.ok) { throw new Error(`refusing to migrate ${readPath}: it does not parse (${legacy.error})`); }
+      fs.mkdirSync(path.dirname(writePath), { recursive: true });
+      // settings.json holds serverApiKey + the wsUrl token — owner-only.
+      writeFileSecure(writePath, JSON.stringify({ ...legacy.value, ...partial }, null, 2) + '\n');
+    } else {
+      // Refuses (writes nothing) when the file exists but does not parse — a
+      // corrupt settings.json is never replaced by just `partial` (B1).
+      updateJsonConfig(writePath, (cfg) => { Object.assign(cfg, partial); }, { secure: true });
     }
-  } catch {
-    raw = {};
-  }
-  const merged = { ...raw, ...partial };
-  try {
-    fs.mkdirSync(path.dirname(writePath), { recursive: true });
-    // settings.json holds serverApiKey + the wsUrl token — owner-only.
-    writeFileSecure(writePath, JSON.stringify(merged, null, 2) + '\n');
-  } catch {
+  } catch (e) {
     // Never throw out of a frame handler — a failed persist just means the
     // live-applied change won't survive a restart; the caller still logs.
+    try { process.stderr.write(`[autodev] settings not saved: ${(e as Error).message}\n`); } catch { /* ignore */ }
   }
   return loadSettingsForRoot(root);
+}
+
+/** True when `<root>/.autodev/settings.json` (or the legacy file) exists but does not parse. */
+export function settingsFileUnparseable(root: string): string | null {
+  const r = readJsonConfig(settingsReadPath(root));
+  return r.ok ? null : r.error;
 }
 
 /**

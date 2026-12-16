@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { ensureProjectIgnore, gitIgnoreModeOf } from './core/projectGitignore';
+import { ensureAttachedIgnore, isAttachedRoot } from './core/attachedFolder';
 import { ProviderId, PROVIDERS } from './providers';
 import { IProcessLauncher } from './core/adapters';
 import { getSessionId, captureAndSaveSessionId, getSessionClearedAt, AGENT_PROFILE_FILE, newMessageOutput, autodevDir } from './sessionState';
@@ -87,7 +88,10 @@ export async function sendPromptToAi(
     const settings = loadSettingsForRoot(root);
     // .gitignore by default; `.git/info/exclude` (or nothing) for a user's own
     // project an office character is attached to (settings.gitIgnoreMode).
-    ensureProjectIgnore(root, gitIgnoreModeOf(settings.gitIgnoreMode));
+    // An attached folder (the user's own project) never gets .gitignore edits and
+    // always has `.autodev/` in .git/info/exclude (it holds secrets).
+    if (isAttachedRoot(root)) { ensureAttachedIgnore(root, gitIgnoreModeOf(settings.gitIgnoreMode)); }
+    else { ensureProjectIgnore(root, gitIgnoreModeOf(settings.gitIgnoreMode)); }
     // Default/--model resolution for roots an `autodev start` registered (no-op
     // otherwise): fills settings.<family>Model in THIS in-memory copy only.
     applyRuntimeModel(settings, providerId, root);

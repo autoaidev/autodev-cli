@@ -60,7 +60,7 @@ export class CopilotCliProvider extends ProviderManager {
       return {};
     }
 
-    let cmd = buildCopilotCliCommand(req.combinedFile, req.resolvedSessionId, launch.model, launch.sessionName, launch.mcpConfigFile);
+    let cmd = buildCopilotCliCommand(req.combinedFile, req.resolvedSessionId, launch.model, launch.sessionName, launch.mcpConfigFile, launch.disableMcpServers);
     cmd = teeCommand(cmd, req.stdoutFile);
     if (req.settings.hooksEnabled) {
       cmd = wrapWithSyntheticHooks(cmd, 'copilot-cli', req.root, path.basename(req.root));

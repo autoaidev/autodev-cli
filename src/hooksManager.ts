@@ -1,5 +1,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { updateJsonConfig, readJsonConfig } from './core/jsoncFile';
+import { attachedPaths, isAttachedRoot, LOOP_ROOT_ENV } from './core/attachedFolder';
+import { ensureGitExclude } from './core/projectGitignore';
 
 // ---------------------------------------------------------------------------
 // Hooks manager — installs/removes autodev command hooks for both:
@@ -111,8 +114,29 @@ const HOOK_SCRIPTS_MARKER = '// __autodev_hooks_script__';
  *        WRITE time (docs/HARNESS-API-PLAN.md §4.5); never fail the hook.
  *   v3 — ignore a current-turn.json whose writer `pid` is dead (a SIGKILLed
  *        loop must not leave a stale task stamped on every later line).
+ *   v4 — attached folder (`.autodev/settings.json` attachedFolder:true): drop
+ *        every event not coming from a process the AutoDev loop started
+ *        (AUTODEV_LOOP_ROOT = this workspace), so the user's own Claude /
+ *        Copilot sessions in their project never report to the office.
+ *        Non-attached workspaces: unchanged.
  */
-export const HOOK_SCRIPTS_VERSION = 3;
+export const HOOK_SCRIPTS_VERSION = 4;
+
+/**
+ * Shared JS (embedded in both scripts): the attached-folder gate. Reads the raw
+ * settings text (no JSON parse — a hand-edited/JSONC file must not flip it) next
+ * to the JSONL sink; only an `"attachedFolder": true` workspace is gated, and
+ * there only a process carrying AUTODEV_LOOP_ROOT=<this root> may write.
+ */
+const HOOK_LOOP_GATE_JS = `function loopAllowed(jsonlPath) {
+  let txt = '';
+  try { txt = fs.readFileSync(p.join(p.dirname(jsonlPath), 'settings.json'), 'utf8'); } catch { return true; }
+  if (!/"attachedFolder"\\s*:\\s*true/.test(txt)) { return true; }
+  const env = process.env['${LOOP_ROOT_ENV}'] || '';
+  if (!env) { return false; }
+  const canon = (x) => { let r = p.resolve(x); try { r = fs.realpathSync(r); } catch { } return process.platform === 'win32' ? r.toLowerCase().replace(/\\\\/g, '/') : r; };
+  return canon(env) === canon(p.dirname(p.dirname(jsonlPath)));
+}`;
 
 /**
  * Shared JS (embedded in both scripts): read `<dir of jsonlPath>/current-turn.json`
@@ -149,9 +173,11 @@ const require = createRequire(import.meta.url);
 const fs = require('fs'), p = require('path');
 const [,, jsonlPath, injectEvent, injectProvider] = process.argv;
 ${HOOK_TURN_STAMP_JS}
+${HOOK_LOOP_GATE_JS}
 let s = '';
 process.stdin.on('data', c => s += c).on('end', () => {
   try {
+    if (!loopAllowed(jsonlPath)) { return; }
     let d;
     try { d = JSON.parse(s); } catch (e) { d = null; }
     if (!d || typeof d !== 'object' || Array.isArray(d)) { d = { _raw: s.replace(/[\\r\\n]+/g, ' ') }; }
@@ -178,7 +204,9 @@ const require = createRequire(import.meta.url);
 const fs = require('fs'), p = require('path');
 const [,, jsonlPath, payloadFile] = process.argv;
 ${HOOK_TURN_STAMP_JS}
+${HOOK_LOOP_GATE_JS}
 try {
+  if (!loopAllowed(jsonlPath)) { throw 0; }
   const d = JSON.parse(fs.readFileSync(payloadFile, 'utf8'));
   d.timestamp = new Date().toISOString();
   stampTurn(d, jsonlPath);
@@ -396,9 +424,10 @@ function claudeSettingsPath(workspaceRoot: string): string {
   return path.join(workspaceRoot, '.claude', 'settings.json');
 }
 
+/** JSONC-aware READ (unparseable/missing → {}). Never write its result back — use updateJsonConfig, which refuses an unparseable file. */
 function readJson(filePath: string): any {
-  try { return JSON.parse(fs.readFileSync(filePath, 'utf8')); }
-  catch { return {}; }
+  const r = readJsonConfig(filePath);
+  return r.ok ? r.value : {};
 }
 
 /** Hook events that were once registered by autodev but have since been removed from Claude Code. */
@@ -441,9 +470,13 @@ export function areClaudeHooksInstalled(workspaceRoot: string): boolean {
   // Silently clean up obsolete entries whenever we check
   const hadObsolete = OBSOLETE_HOOK_EVENTS.some(ev => (hooks[ev] ?? []).some((g: any) => g[AUTODEV_MARKER]));
   if (hadObsolete && raw?.hooks) {
-    purgeObsoleteHooks(raw.hooks);
-    if (Object.keys(raw.hooks).length === 0) { delete raw.hooks; }
-    try { fs.writeFileSync(filePath, JSON.stringify(raw, null, 2), 'utf8'); } catch { /* ignore */ }
+    try {
+      updateJsonConfig(filePath, (cfg: any) => {
+        if (!cfg.hooks) { return false; }
+        purgeObsoleteHooks(cfg.hooks);
+        if (Object.keys(cfg.hooks).length === 0) { delete cfg.hooks; }
+      }, { trailingNewline: false });
+    } catch { /* unparseable / unwritable — leave it */ }
   }
 
   // Collect every autodev-marked group across all events
@@ -460,16 +493,10 @@ export function areClaudeHooksInstalled(workspaceRoot: string): boolean {
   return current;
 }
 
-export function installClaudeHooks(workspaceRoot: string): void {
-  ensureHookScripts(workspaceRoot);
-  const filePath = claudeSettingsPath(workspaceRoot);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-
-  const raw = readJson(filePath);
-  const hooks = raw.hooks ?? {};
-
+/** Put AutoDev's hook groups (one per Claude event) into a settings object's `hooks`. */
+function addClaudeHookGroups(cfg: any, workspaceRoot: string): void {
+  const hooks = cfg.hooks ?? {};
   purgeObsoleteHooks(hooks);
-
   const claudeCmd = claudeHookCommand(workspaceRoot);
   for (const ev of CLAUDE_HOOK_EVENTS) {
     const groups = ((hooks[ev] ?? []) as any[]).filter(g => !g[AUTODEV_MARKER]);
@@ -480,26 +507,34 @@ export function installClaudeHooks(workspaceRoot: string): void {
     });
     hooks[ev] = groups;
   }
+  cfg.hooks = hooks;
+}
 
-  raw.hooks = hooks;
-  fs.writeFileSync(filePath, JSON.stringify(raw, null, 2), 'utf8');
+/** Remove AutoDev's hook groups from a settings object. Returns false when there were none. */
+function removeClaudeHookGroups(cfg: any): boolean {
+  if (!cfg.hooks) { return false; }
+  const had = JSON.stringify(cfg.hooks).includes(AUTODEV_MARKER);
+  purgeObsoleteHooks(cfg.hooks);
+  for (const ev of CLAUDE_HOOK_EVENTS) {
+    if (!cfg.hooks[ev]) { continue; }
+    cfg.hooks[ev] = (cfg.hooks[ev] as any[]).filter(g => !g[AUTODEV_MARKER]);
+    if (cfg.hooks[ev].length === 0) { delete cfg.hooks[ev]; }
+  }
+  if (Object.keys(cfg.hooks).length === 0) { delete cfg.hooks; }
+  return had;
+}
+
+export function installClaudeHooks(workspaceRoot: string): void {
+  ensureHookScripts(workspaceRoot);
+  // JSONC-aware; refuses (throws ConfigParseError) an unparseable settings.json
+  // instead of replacing it with just our hooks.
+  updateJsonConfig(claudeSettingsPath(workspaceRoot), (cfg) => { addClaudeHookGroups(cfg, workspaceRoot); }, { trailingNewline: false });
 }
 
 export function uninstallClaudeHooks(workspaceRoot: string): void {
   const filePath = claudeSettingsPath(workspaceRoot);
-  const raw = readJson(filePath);
-  if (!raw.hooks) { return; }
-
-  purgeObsoleteHooks(raw.hooks);
-
-  for (const ev of CLAUDE_HOOK_EVENTS) {
-    if (!raw.hooks[ev]) { continue; }
-    raw.hooks[ev] = (raw.hooks[ev] as any[]).filter(g => !g[AUTODEV_MARKER]);
-    if (raw.hooks[ev].length === 0) { delete raw.hooks[ev]; }
-  }
-
-  if (Object.keys(raw.hooks).length === 0) { delete raw.hooks; }
-  fs.writeFileSync(filePath, JSON.stringify(raw, null, 2), 'utf8');
+  if (!fs.existsSync(filePath)) { return; }
+  updateJsonConfig(filePath, (cfg) => (removeClaudeHookGroups(cfg) ? undefined : false), { trailingNewline: false });
 }
 
 // ---------------------------------------------------------------------------
@@ -564,14 +599,9 @@ export function areCopilotHooksInstalled(workspaceRoot: string): boolean {
   return current;
 }
 
-export function installCopilotHooks(workspaceRoot: string): void {
-  ensureHookScripts(workspaceRoot);
-  const filePath = copilotSettingsPath(workspaceRoot);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-
-  const raw = readJson(filePath);
-  const hooks = raw.hooks ?? {};
-
+/** Put AutoDev's Copilot hook entries into a settings object's `hooks`. */
+function addCopilotHookEntries(cfg: any, workspaceRoot: string): void {
+  const hooks = cfg.hooks ?? {};
   for (const ev of COPILOT_HOOK_EVENTS) {
     const existing = ((hooks[ev] ?? []) as any[]).filter(e => !isAutodevCopilotEntry(e));
     existing.push({
@@ -585,24 +615,82 @@ export function installCopilotHooks(workspaceRoot: string): void {
     });
     hooks[ev] = existing;
   }
+  cfg.hooks = hooks;
+}
 
-  raw.hooks = hooks;
-  fs.writeFileSync(filePath, JSON.stringify(raw, null, 2), 'utf8');
+function removeCopilotHookEntries(cfg: any): boolean {
+  if (!cfg.hooks) { return false; }
+  let had = false;
+  for (const ev of COPILOT_HOOK_EVENTS) {
+    if (!cfg.hooks[ev]) { continue; }
+    const kept = (cfg.hooks[ev] as any[]).filter(e => !isAutodevCopilotEntry(e));
+    if (kept.length !== cfg.hooks[ev].length) { had = true; }
+    cfg.hooks[ev] = kept;
+    if (cfg.hooks[ev].length === 0) { delete cfg.hooks[ev]; }
+  }
+  if (Object.keys(cfg.hooks).length === 0) { delete cfg.hooks; }
+  return had;
+}
+
+export function installCopilotHooks(workspaceRoot: string): void {
+  ensureHookScripts(workspaceRoot);
+  updateJsonConfig(copilotSettingsPath(workspaceRoot), (cfg) => { addCopilotHookEntries(cfg, workspaceRoot); }, { trailingNewline: false });
 }
 
 export function uninstallCopilotHooks(workspaceRoot: string): void {
   const filePath = copilotSettingsPath(workspaceRoot);
-  const raw = readJson(filePath);
-  if (!raw.hooks) { return; }
+  if (!fs.existsSync(filePath)) { return; }
+  updateJsonConfig(filePath, (cfg) => (removeCopilotHookEntries(cfg) ? undefined : false), { trailingNewline: false });
+}
 
-  for (const ev of COPILOT_HOOK_EVENTS) {
-    if (!raw.hooks[ev]) { continue; }
-    raw.hooks[ev] = (raw.hooks[ev] as any[]).filter(e => !isAutodevCopilotEntry(e));
-    if (raw.hooks[ev].length === 0) { delete raw.hooks[ev]; }
+// ---------------------------------------------------------------------------
+// Attached folder (the user's own project) — hooks for the LOOP's processes only
+//
+//   Claude : hooks go into `.autodev/claude-settings.json`, handed to the loop's
+//            claude with `--settings` — the tracked .claude/settings.json and
+//            .claude/settings.local.json are never written.
+//   Copilot: Copilot has no per-process settings flag, so (only when the loop
+//            runs a copilot provider) the hooks go into the LOCAL, git-excluded
+//            `.github/copilot/settings.local.json`, never the tracked
+//            settings.json. The user's own copilot sessions also load that
+//            file, but the v4 hook script drops every event not carrying
+//            AUTODEV_LOOP_ROOT, so they never report to the office.
+// Any AutoDev hook entries an older CLI left in the TRACKED settings files of
+// an attached folder are removed (only when present — otherwise untouched).
+// ---------------------------------------------------------------------------
+
+const COPILOT_LOCAL_SETTINGS_REL = '.github/copilot/settings.local.json';
+
+export function installAttachedHooks(workspaceRoot: string, opts: { copilot?: boolean } = {}): void {
+  ensureHookScripts(workspaceRoot);
+  updateJsonConfig(attachedPaths(workspaceRoot).claudeSettings, (cfg) => { addClaudeHookGroups(cfg, workspaceRoot); }, { secure: true });
+  if (opts.copilot) {
+    ensureGitExclude(workspaceRoot, [COPILOT_LOCAL_SETTINGS_REL]);
+    updateJsonConfig(path.join(workspaceRoot, COPILOT_LOCAL_SETTINGS_REL), (cfg) => { addCopilotHookEntries(cfg, workspaceRoot); }, { trailingNewline: false });
   }
+  // Clean up a previous (pre-low-footprint) install in the tracked files.
+  for (const [file, remove] of [
+    [claudeSettingsPath(workspaceRoot), removeClaudeHookGroups],
+    [copilotSettingsPath(workspaceRoot), removeCopilotHookEntries],
+  ] as const) {
+    if (!fs.existsSync(file)) { continue; }
+    try { updateJsonConfig(file, (cfg) => (remove(cfg) ? undefined : false), { trailingNewline: false }); } catch { /* leave it */ }
+  }
+}
 
-  if (Object.keys(raw.hooks).length === 0) { delete raw.hooks; }
-  fs.writeFileSync(filePath, JSON.stringify(raw, null, 2), 'utf8');
+export function areAttachedHooksInstalled(workspaceRoot: string, opts: { copilot?: boolean } = {}): boolean {
+  const raw = readJson(attachedPaths(workspaceRoot).claudeSettings);
+  const groups = CLAUDE_HOOK_EVENTS.flatMap(ev => ((raw?.hooks?.[ev] ?? []) as any[]).filter(g => g[AUTODEV_MARKER] === true));
+  if (groups.length === 0 || !groups.every(g => isCurrentClaudeEntry(g, workspaceRoot))) { return false; }
+  if (opts.copilot) {
+    const c = readJson(path.join(workspaceRoot, COPILOT_LOCAL_SETTINGS_REL));
+    const entries = COPILOT_HOOK_EVENTS.flatMap(ev => ((c?.hooks?.[ev] ?? []) as any[]).filter(isAutodevCopilotEntry));
+    if (entries.length === 0 || !entries.every(e => isCurrentCopilotEntry(e, workspaceRoot))) { return false; }
+  }
+  // Tracked files must carry no AutoDev hooks in an attached folder.
+  if (JSON.stringify(readJson(claudeSettingsPath(workspaceRoot))?.hooks ?? {}).includes(AUTODEV_MARKER)) { return false; }
+  refreshHookScriptsIfStale(workspaceRoot);
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -613,18 +701,26 @@ export function uninstallCopilotHooks(workspaceRoot: string): void {
 export function installHooks(scope: 'project' | 'global', workspaceRoot: string): void {
   // Scope arg kept for backwards compatibility — always project now.
   void scope;
+  if (isAttachedRoot(workspaceRoot)) { installAttachedHooks(workspaceRoot); return; }
   installClaudeHooks(workspaceRoot);
   installCopilotHooks(workspaceRoot);
 }
 
 export function uninstallHooks(scope: 'project' | 'global', workspaceRoot: string): void {
   void scope;
+  if (isAttachedRoot(workspaceRoot)) {
+    const f = attachedPaths(workspaceRoot).claudeSettings;
+    if (fs.existsSync(f)) { try { updateJsonConfig(f, (cfg) => (removeClaudeHookGroups(cfg) ? undefined : false), { secure: true }); } catch { /* ignore */ } }
+    const c = path.join(workspaceRoot, COPILOT_LOCAL_SETTINGS_REL);
+    if (fs.existsSync(c)) { try { updateJsonConfig(c, (cfg) => (removeCopilotHookEntries(cfg) ? undefined : false), { trailingNewline: false }); } catch { /* ignore */ } }
+  }
   uninstallClaudeHooks(workspaceRoot);
   uninstallCopilotHooks(workspaceRoot);
 }
 
 export function areHooksInstalled(scope: 'project' | 'global', workspaceRoot: string): boolean {
   void scope;
+  if (isAttachedRoot(workspaceRoot)) { return areAttachedHooksInstalled(workspaceRoot); }
   // Either side counts as "installed" — the UI shows a single combined state.
   return areClaudeHooksInstalled(workspaceRoot) || areCopilotHooksInstalled(workspaceRoot);
 }

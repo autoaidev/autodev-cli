@@ -65,16 +65,16 @@ export function ensureProjectGitignore(
 export type GitIgnoreMode = 'gitignore' | 'exclude' | 'off';
 
 /**
- * The smaller list used in 'exclude' mode: only what AutoDev itself creates in a
- * user's project. Files the user may own and that AutoDev only adds a marked
- * block to (AGENTS.md, CLAUDE.md, .claude/settings.json,
- * .github/copilot-instructions.md) stay visible to git. Exclude never hides a
- * TRACKED file. Mirrored by autodev-app/src/main/characterFolders.ts.
+ * The list used in 'exclude' mode (an office character attached to the user's
+ * own project): only what AutoDev itself creates there. In attached mode the CLI
+ * keeps everything it writes under `.autodev/` (the loop's TODO/SOUL/notes, the
+ * per-process provider configs, AutoDev + office skills) — it no longer creates
+ * root TODO.md/SOUL.md/.mcp.json/.claude/* there — so a user's own untracked
+ * TODO.md / .mcp.json is not hidden from `git status`. Exclude never hides a
+ * TRACKED file. `.autodev/` is excluded even in 'off' mode (it holds secrets):
+ * see core/attachedFolder.ensureAttachedIgnore.
  */
-export const ATTACHED_EXCLUDE_ENTRIES: readonly string[] = [
-  '.autodev/', '.autodev-journal/', '.mcp.json', '.claude/settings.local.json', '.claude/skills/autodev/',
-  'SOUL.md', 'TODO.md',
-];
+export const ATTACHED_EXCLUDE_ENTRIES: readonly string[] = ['.autodev/'];
 
 /** Coerce a raw settings value to a mode (unknown → 'gitignore'). */
 export function gitIgnoreModeOf(v: unknown): GitIgnoreMode {

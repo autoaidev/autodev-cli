@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { resolveWithinRoot } from './pathSafe';
+import { attachedPaths, isAttachedRoot } from './attachedFolder';
 
 // ---------------------------------------------------------------------------
 // projectSkills — receive side of the "Skills management" feature.
@@ -53,6 +54,16 @@ const MAX_TOTAL_BYTES  = 4 * 1024 * 1024;  // 4 MB across all skills
 const SKILLS_REL_DIR   = path.posix.join('.claude', 'skills');
 const MANIFEST_REL     = path.join('.autodev', 'synced-skills.json');
 
+/**
+ * Workspace-relative (posix) skills dir: `.claude/skills`, or — in an attached
+ * folder (the user's own project) — `.autodev/claude/.claude/skills`, handed to
+ * the loop's claude with `--add-dir .autodev/claude` so office/AutoDev skills
+ * never land in (or shadow) the user's own `.claude/skills/`.
+ */
+export function skillsRelDir(root: string): string {
+  return isAttachedRoot(root) ? path.posix.join('.autodev', 'claude', SKILLS_REL_DIR) : SKILLS_REL_DIR;
+}
+
 /** True for providers that natively load `.claude/skills/<slug>/SKILL.md` (Claude only). */
 export function providerConsumesSkills(provider: string | undefined): boolean {
   return provider === 'claude-cli' || provider === 'claude-tui';
@@ -96,7 +107,7 @@ export function sanitizeRemoteSkills(
     // Path-safety: the composed target must resolve INSIDE the workspace, even
     // after symlink resolution. (The slug regex already blocks ../ and /, this
     // is belt-and-suspenders + symlink defence.)
-    const target = resolveWithinRoot(root, path.posix.join(SKILLS_REL_DIR, rawName, 'SKILL.md'), false);
+    const target = resolveWithinRoot(root, path.posix.join(skillsRelDir(root), rawName, 'SKILL.md'), false);
     if (!target) { rejected.push({ name: rawName, reason: 'path escapes workspace' }); continue; }
 
     if (safe.length >= MAX_SKILLS) { rejected.push({ name: rawName, reason: `over skill count cap (${MAX_SKILLS})` }); continue; }
@@ -146,14 +157,20 @@ export function saveProjectSkills(
   safeSkills: SafeSkill[],
 ): { written: string[]; removed: string[] } {
   const prev = _readManifest(root);
+  const owned = new Set(prev);
   const nextSet = new Set(safeSkills.map(s => s.name));
   const written: string[] = [];
   const removed: string[] = [];
+  const relDir = skillsRelDir(root);
 
   // Write / overwrite each safe skill.
   for (const s of safeSkills) {
-    const target = resolveWithinRoot(root, path.posix.join(SKILLS_REL_DIR, s.name, 'SKILL.md'), false);
+    const target = resolveWithinRoot(root, path.posix.join(relDir, s.name, 'SKILL.md'), false);
     if (!target) { continue; } // defensive — sanitizer already validated
+    // M8: never overwrite a skill AutoDev did not write — a slug that already
+    // exists on disk and is not in our manifest is the user's (or the bundled
+    // set's) own; skip it.
+    if (!owned.has(s.name) && fs.existsSync(path.dirname(target))) { continue; }
     try {
       const dir = path.dirname(target);
       if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
@@ -167,7 +184,7 @@ export function saveProjectSkills(
   for (const slug of prev) {
     if (nextSet.has(slug)) { continue; }
     if (!SKILL_NAME_RE.test(slug)) { continue; } // defensive
-    const target = resolveWithinRoot(root, path.posix.join(SKILLS_REL_DIR, slug, 'SKILL.md'), false);
+    const target = resolveWithinRoot(root, path.posix.join(relDir, slug, 'SKILL.md'), false);
     if (!target) { continue; }
     try {
       if (fs.existsSync(target)) { fs.unlinkSync(target); }
@@ -200,7 +217,9 @@ const SKILLS_FOLD_RE    = /\n*<!-- autodev:skills:begin -->[\s\S]*?<!-- autodev:
  */
 export function foldSkillsIntoProfile(root: string, safeSkills: SafeSkill[]): void {
   if (!root) { return; }
-  const target = path.join(root, 'AGENTS.md');
+  // Attached folder: never the user's AGENTS.md — a loop-only `.autodev/SKILLS.md`
+  // (pointed at by the per-turn attached-folder reminder) instead.
+  const target = isAttachedRoot(root) ? attachedPaths(root).skillsProse : path.join(root, 'AGENTS.md');
 
   let block = '';
   if (safeSkills.length > 0) {

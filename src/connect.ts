@@ -4,7 +4,9 @@ import * as http from 'http';
 import * as https from 'https';
 import { URL } from 'url';
 import { log } from './logger';
-import { AutodevSettings, SETTINGS_DEFAULTS, parseWsUrl, loadSettingsForRoot, omitDefaultedKeys, readRawSettings } from './core/settingsLoader';
+import { AutodevSettings, SETTINGS_DEFAULTS, parseWsUrl, loadSettingsForRoot, omitDefaultedKeys, readRawSettings, settingsFileUnparseable } from './core/settingsLoader';
+import { isAttachedRoot, soulFilePath } from './core/attachedFolder';
+import { skillsRelDir } from './core/projectSkills';
 import { writeFileSecure } from './core/secureFile';
 import { installHooks, areHooksInstalled } from './hooksManager';
 import { ConfigManager } from './configManager';
@@ -103,7 +105,9 @@ function minimalSoulHeader(): string {
 export function ensureSoulSkeleton(root: string): boolean {
   try {
     if (!root) { return false; }
-    const soulPath = path.join(root, 'SOUL.md');
+    // `<root>/SOUL.md`, or `.autodev/SOUL.md` in an attached folder (the user's
+    // own project — AutoDev's notes never land in the repo root there).
+    const soulPath = soulFilePath(root);
     if (fs.existsSync(soulPath)) { return false; }
     const dir = path.dirname(soulPath);
     if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
@@ -139,7 +143,7 @@ export function applyPersonaToSoul(root: string, persona?: AgentPersona | null):
     const hasPrompt = typeof persona.prompt === 'string' && persona.prompt.trim().length > 0;
     const isGeneral = !hasPrompt || persona.id === 'general';
 
-    const soulPath = path.join(root, 'SOUL.md');
+    const soulPath = soulFilePath(root);
     const exists = fs.existsSync(soulPath);
     const blockRe = new RegExp(
       `\\n*${escapeRegExp(PERSONA_BEGIN)}[\\s\\S]*?${escapeRegExp(PERSONA_END)}\\n*`,
@@ -207,7 +211,7 @@ const SKILLS_END   = '<!-- autodev:skills:end -->';
 function upsertMarkedSoulBlock(root: string, begin: string, end: string, block: string | null): boolean {
   try {
     if (!root) { return false; }
-    const soulPath = path.join(root, 'SOUL.md');
+    const soulPath = soulFilePath(root);
     const exists = fs.existsSync(soulPath);
     const blockRe = new RegExp(`\\n*${escapeRegExp(begin)}[\\s\\S]*?${escapeRegExp(end)}\\n*`);
 
@@ -281,7 +285,7 @@ export function applySkillsToSoul(root: string, slugs?: string[] | null): boolea
           SKILLS_BEGIN,
           '## Skills',
           '',
-          ...list.map(slug => `file://./.claude/skills/${slug}/SKILL.md`),
+          ...list.map(slug => `file://./${skillsRelDir(root)}/${slug}/SKILL.md`),
           SKILLS_END,
         ].join('\n')
       : null;
@@ -308,6 +312,18 @@ function saveSettings(cwd: string, settings: AutodevSettings): void {
   omitDefaultedKeys(settings, readRawSettings(cwd));
   // settings.json holds serverApiKey + the wsUrl token — write owner-only.
   writeFileSecure(file, JSON.stringify(settings, null, 2) + '\n');
+}
+
+/**
+ * B1: a bind rewrites .autodev/settings.json from `{...defaults, ...loaded}`.
+ * When the file exists but does not parse, `loaded` is just the defaults — the
+ * rewrite would silently drop every key in it. Refuse loudly instead.
+ */
+function assertSettingsParseable(cwd: string): void {
+  const bad = settingsFileUnparseable(cwd);
+  if (bad) {
+    throw new Error(`${configWritePath(cwd)} does not parse (${bad}) — fix it by hand; AutoDev will not overwrite it`);
+  }
 }
 
 function loadOrDefault(cwd: string): AutodevSettings {
@@ -378,6 +394,7 @@ export function applyWsUrl(cwd: string, wsUrl: string, opts: BindOpts = {}): voi
   if (!parsed) {
     throw new Error(`--connect URL must be a ws:// or wss:// URL with token & endpoint params, got: ${redactUrl(wsUrl)}`);
   }
+  assertSettingsParseable(cwd);
   const settings = loadOrDefault(cwd);
   const previousWsUrl    = settings.wsUrl;
   settings.wsUrl         = wsUrl;
@@ -385,9 +402,11 @@ export function applyWsUrl(cwd: string, wsUrl: string, opts: BindOpts = {}): voi
   settings.serverApiKey  = parsed.serverApiKey;
   settings.webhookSlug   = parsed.webhookSlug;
   // Connecting to pixel-office implies we want hook events flowing back AND
-  // the agent to auto-start when the IDE opens this workspace.
+  // the agent to auto-start when the IDE opens this workspace — EXCEPT in an
+  // attached folder (the user's own project, where their own VS Code may run):
+  // the extension must never auto-start a loop there (M6).
   settings.hooksEnabled  = true;
-  settings.autoStartLoop = true;
+  settings.autoStartLoop = !(settings.attachedFolder === true);
   if (opts.reenableOfficeMcp) { reenableOfficeMcp(settings, previousWsUrl); }
   saveSettings(cwd, settings);
   ensureHooksInstalled(cwd);
@@ -411,7 +430,9 @@ function ensureHooksInstalled(cwd: string): void {
   try {
     if (!areHooksInstalled('project', cwd)) {
       installHooks('project', cwd);
-      log.gray('  hooks installed (Claude + Copilot)');
+      log.gray(isAttachedRoot(cwd)
+        ? '  hooks installed for the AutoDev loop only (.autodev/claude-settings.json)'
+        : '  hooks installed (Claude + Copilot)');
     }
   } catch (err) {
     log.warn(`  hooks install skipped: ${(err as Error).message}`);
@@ -429,6 +450,7 @@ export async function applySetupUrl(cwd: string, setupUrl: string, opts: BindOpt
   if (!d.wsUrl) {
     throw new Error('Setup response did not include a wsUrl');
   }
+  assertSettingsParseable(cwd);
   const settings = loadOrDefault(cwd);
   const previousWsUrl = settings.wsUrl;
   settings.wsUrl = d.wsUrl;
@@ -442,7 +464,7 @@ export async function applySetupUrl(cwd: string, setupUrl: string, opts: BindOpt
   // Binding to pixel-office implies we want hook events flowing back AND
   // the agent to auto-start when the IDE opens this workspace.
   settings.hooksEnabled = true;
-  settings.autoStartLoop = true;
+  settings.autoStartLoop = !(settings.attachedFolder === true); // never in an attached folder (M6)
   if (opts.reenableOfficeMcp) { reenableOfficeMcp(settings, previousWsUrl); }
 
   saveSettings(cwd, settings);

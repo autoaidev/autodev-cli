@@ -9,6 +9,8 @@ import * as path from 'path';
 import { HookEventFactory } from '../base/factories';
 import type { HookEvent, TranscriptMsg } from '../base/types';
 import type { DummyCommand } from './commands';
+import { resolveTodoPath } from '../../core/attachedFolder';
+import { loadSettingsForRoot } from '../../core/settingsLoader';
 
 export interface DummyTurn {
   events: HookEvent[];
@@ -103,7 +105,9 @@ export function generateDummyTurn(root: string, cmd: DummyCommand, sessionId: st
       break;
     }
     case 'complete': {
-      const todoPath = path.join(root, 'TODO.md');
+      // The loop's queue (an explicit todoPath, else `.autodev/TODO.md` in an
+      // attached folder — never the user's own TODO.md — else ./TODO.md).
+      const todoPath = resolveTodoPath(root, loadSettingsForRoot(root).todoPath);
       try {
         const text = fs.readFileSync(todoPath, 'utf8');
         const next = text.replace(/^(\s*[-*]\s*)\[\s\](\s*.+)$/m, '$1[x]$2');

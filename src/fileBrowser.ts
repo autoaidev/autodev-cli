@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { resolveWithinRoot } from './core/pathSafe';
+import { isAttachedRoot } from './core/attachedFolder';
 
 // ---------------------------------------------------------------------------
 // fileBrowser — shared office file-browser request handler.
@@ -63,6 +64,14 @@ export function handleFbRequest(opts: HandleFbRequestOptions): void {
   // pointing outside must not let a remote fb_request read/write host files.
   const resolveSafe = (rel: string, allowRoot: boolean): string | null =>
     resolveWithinRoot(root, rel, allowRoot);
+
+  // Attached folder (the user's own project, M7): the office may browse and
+  // edit, but NEVER delete or rename anything there — even when the file
+  // browser is enabled. Checked before any path resolution.
+  if ((action === 'delete' || action === 'rename') && isAttachedRoot(root)) {
+    respond(false, { error: 'Delete and rename are disabled in an attached folder (the user\'s own project)' });
+    return;
+  }
 
   const MUTATING = new Set(['write', 'delete', 'rename', 'mkdir']);
   const allowRoot = !MUTATING.has(action);

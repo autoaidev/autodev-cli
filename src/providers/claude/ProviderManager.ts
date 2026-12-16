@@ -56,7 +56,7 @@ export class ClaudeCliProvider extends ProviderManager {
 
     let cmd = buildClaudeCliCommand(
       req.agentProfileFile, req.messageFile, req.resolvedSessionId,
-      req.includeProfile, req.settings.claudeModel || undefined,
+      req.includeProfile, req.settings.claudeModel || undefined, req.root,
     );
     cmd = teeCommand(cmd, req.stdoutFile);
     return { command: withExitFile(cmd, req.exitFile) };

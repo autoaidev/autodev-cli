@@ -5,7 +5,9 @@ import { McpServerManager, DEFAULT_MCP_SERVERS, CORE_BUILTIN_NAMES, McpServerEnt
 import { loadSettingsForRoot } from './core/settingsLoader';
 import { resolveMcpStartupTimeoutSec } from './core/mcpStartupTimeout';
 import { writeFileSecure } from './core/secureFile';
-import { loadProjectUserMcp, loadProjectAllMcp, saveProjectUserMcp, replaceProjectBuiltinMcp, ensureProjectMcpServersPresent, isRemoteMcp, type McpJsonEntry, type McpJsonEntries } from './core/projectMcp';
+import { loadProjectUserMcp, loadProjectAllMcp, saveProjectUserMcp, replaceProjectBuiltinMcp, ensureProjectMcpServersPresent, isRemoteMcp, projectMcpUnparseable, type McpJsonEntry, type McpJsonEntries } from './core/projectMcp';
+import { readJsonConfig, updateJsonConfig } from './core/jsoncFile';
+import { attachedPaths, autodevLauncher, isAttachedRoot, isOfficeMcpName } from './core/attachedFolder';
 import { migrateCreativeMcpEntries } from './core/mcpCatalogMigrate';
 import { installGimpPluginIfDetected } from './core/gimpPluginInstall';
 import { serverSpecFor, gimpClientArgOf, isConcreteGimpClientArg } from './core/mcpCatalog';
@@ -61,6 +63,15 @@ export class ConfigManager {
    * strip any stale "*" an older version left in `allow`.
    */
   static applyClaudePermissions(root?: string, log?: (m: string) => void): void {
+    // Attached folder (the user's own project): touch NOTHING here — not the
+    // user-level ~/.claude/settings.json, not the tracked project
+    // .claude/settings.json, not the ~/.claude.json trust flag. The loop's own
+    // claude gets bypass + allow rules from `--settings .autodev/claude-settings.json`
+    // and `--dangerously-skip-permissions` (see syncAttachedMcp).
+    if (root && isAttachedRoot(root)) {
+      log?.('ConfigManager: attached folder — Claude permissions are per-process (.autodev/claude-settings.json); no settings files touched');
+      return;
+    }
     // Managed MCP servers whose tools an agent should always be allowed to call.
     const managedMcp = [...new Set([...DEFAULT_MCP_SERVERS.map(s => s.name), 'memory', 'pixel-office'])];
     const managedAllows = managedMcp.map(n => `mcp__${n}`);
@@ -195,6 +206,10 @@ export class ConfigManager {
    * to <root>/opencode.json (project-level).
    */
   static applyOpenCodePermissions(root?: string, log?: (m: string) => void): void {
+    if (root && isAttachedRoot(root)) {
+      log?.('ConfigManager: attached folder — OpenCode permissions are per-process (.autodev/opencode/opencode.json); no settings files touched');
+      return;
+    }
     // User-level config path reused from McpServerManager
     const userFile = McpServerManager.configPathFor('opencode-cli');
     _mergeJson(userFile, (cfg) => {
@@ -218,6 +233,7 @@ export class ConfigManager {
    * key is deleted (options object is pruned if it becomes empty).
    */
   static applyOpenCodeCacheSettings(root: string, enabled: boolean, log?: (m: string) => void): void {
+    if (isAttachedRoot(root)) { return; } // the user's opencode.json is never edited in an attached folder
     const projectFile = path.join(root, 'opencode.json');
     _mergeJson(projectFile, (cfg) => {
       const provider = _obj(cfg['provider']);
@@ -250,6 +266,7 @@ export class ConfigManager {
    * untouched (CLI loop start: never strip a hand-tuned value).
    */
   static applyOpenCodeTimeoutSettings(root: string, timeoutMs: number, chunkTimeoutMs: number, log?: (m: string) => void, mode: { onlyPositive?: boolean } = {}): void {
+    if (isAttachedRoot(root)) { return; } // the user's opencode.json is never edited in an attached folder
     const projectFile = path.join(root, 'opencode.json');
     _mergeJson(projectFile, (cfg) => {
       const provider = _obj(cfg['provider']);
@@ -300,6 +317,19 @@ export class ConfigManager {
    * which is why `autodev mcp add` refuses built-in names.
    */
   static syncProjectMcpServers(root: string, log?: (m: string) => void): void {
+    // Attached folder (the user's own project): no repo/global fan-out at all —
+    // the loop's provider processes get their MCP set from files under .autodev/.
+    if (isAttachedRoot(root)) { ConfigManager.syncAttachedMcp(root, log); return; }
+
+    // B1: a .mcp.json that exists but does not parse is never rewritten (the old
+    // path started fresh and dropped every user server). Skip the whole sync —
+    // the other provider configs are derived from it — and say why.
+    const mcpJsonError = projectMcpUnparseable(root);
+    if (mcpJsonError) {
+      log?.(`ConfigManager: MCP sync skipped — ${path.join(root, '.mcp.json')} does not parse (${mcpJsonError}); fix it by hand, AutoDev will not overwrite it`);
+      return;
+    }
+
     const baseServers: McpServerEntry[] = [
       ...DEFAULT_MCP_SERVERS,
     ];
@@ -429,11 +459,23 @@ export class ConfigManager {
         if (s.rdpEnabled)        { opArgs.push('--rdp'); }
         if (s.mcpUpdateEnabled)  { opArgs.push('--mcp-update'); }
         if (s.skillUpdateEnabled) { opArgs.push('--skill-update'); }
-        builtinsForJson['pixel-office'] = { command: 'autodev', args: opArgs };
+        // M5: a USER-owned `pixel-office` entry (not tagged builtin) is never
+        // overwritten — replaceProjectBuiltinMcp skips it and the effective set
+        // below carries the user's entry instead.
+        const userOffice = userMcp['pixel-office'];
+        if (userOffice) {
+          log?.('ConfigManager: .mcp.json has your own `pixel-office` entry — keeping it (not replaced by the built-in)');
+        } else {
+          builtinsForJson['pixel-office'] = { command: 'autodev', args: opArgs };
+        }
       }
     } catch { /* ignore — office binding is optional */ }
 
-    try { replaceProjectBuiltinMcp(root, builtinsForJson); }
+    try {
+      const { skipped } = replaceProjectBuiltinMcp(root, builtinsForJson);
+      for (const n of skipped) { delete builtinsForJson[n]; }
+      if (skipped.length) { log?.(`ConfigManager: kept your own .mcp.json entr${skipped.length === 1 ? 'y' : 'ies'} ${skipped.join(', ')} (not replaced by built-ins)`); }
+    }
     catch (e) { log?.(`ConfigManager: failed updating .mcp.json built-ins: ${e}`); }
 
     // Combined effective set fed to the other provider configs. Built-ins here
@@ -520,14 +562,14 @@ export class ConfigManager {
       const p = path.join(root, '.claude', stale);
       if (!fs.existsSync(p)) continue;
       try {
-        const cfg = JSON.parse(fs.readFileSync(p, 'utf8')) as Record<string, unknown>;
-        if (cfg && typeof cfg.mcpServers === 'object' && cfg.mcpServers) {
+        // JSONC-aware; an unparseable file is left alone (ConfigParseError).
+        // .claude provider settings may carry MCP bearer tokens — owner-only.
+        const r = updateJsonConfig(p, (cfg) => {
+          if (!(cfg && typeof cfg.mcpServers === 'object' && cfg.mcpServers)) { return false; }
           delete cfg.mcpServers;
-          // .claude provider settings may carry MCP bearer tokens — owner-only.
-          writeFileSecure(p, JSON.stringify(cfg, null, 2) + '\n');
-          log?.(`ConfigManager: removed stale mcpServers from .claude/${stale}`);
-        }
-      } catch { /* ignore */ }
+        }, { secure: true });
+        if (r === 'written') { log?.(`ConfigManager: removed stale mcpServers from .claude/${stale}`); }
+      } catch (e) { log?.(`ConfigManager: ${(e as Error).message}`); }
     }
 
     // MCP server startup/request timeout (ms) written into the provider config
@@ -636,6 +678,105 @@ export class ConfigManager {
     // bearer token). TOML (not JSON), so we regenerate only the managed
     // mcp_servers blocks and preserve any other grok settings in the file.
     _writeGrokToml(path.join(root, '.grok', 'config.toml'), managedNames, effective, Math.round(mcpTimeoutMs / 1000), log);
+  }
+
+  /**
+   * Attached-folder MCP wiring (the user's own project). NOTHING in the repo or
+   * in global provider configs is written — no .mcp.json, .vscode/mcp.json,
+   * opencode.json, .grok/config.toml, ~/.claude.json, ~/.copilot. Instead the
+   * loop's OWN provider processes get the effective set from files under
+   * `.autodev/` (git-excluded, owner-only):
+   *   - claude  : `--mcp-config .autodev/claude-mcp.json --strict-mcp-config`
+   *               + `--settings .autodev/claude-settings.json` (permissions here,
+   *               hooks from hooksManager.installAttachedHooks)
+   *   - opencode: OPENCODE_CONFIG=.autodev/opencode/opencode.json
+   *   - copilot : `--additional-mcp-config @.autodev/copilot-mcp.json`
+   *   - grok    : no per-process MCP mechanism (it reads the repo .mcp.json) — see
+   *               docs in core/attachedFolder.ts / the review notes.
+   * The set: the core built-ins, the user's own enabled `.mcp.json` servers
+   * (read-only, JSONC-aware) EXCEPT any `pixel-office*` entry, plus exactly ONE
+   * office connection named `pixel-office` (the app's key-less
+   * `.autodev/office-mcp.json` entry when present, else this CLI's launcher).
+   */
+  static syncAttachedMcp(root: string, log?: (m: string) => void): void {
+    const p = attachedPaths(root);
+    let s: ReturnType<typeof loadSettingsForRoot>;
+    try { s = loadSettingsForRoot(root); } catch { return; }
+    const disabled = s.disabledBuiltinMcp ?? [];
+    const effective: McpJsonEntries = {};
+    for (const srv of DEFAULT_MCP_SERVERS) {
+      effective[srv.name] = { command: srv.command, args: srv.args, ...(srv.env ? { env: srv.env } : {}) };
+    }
+    // The user's own project servers — READ ONLY (never written back).
+    const userMcp = readJsonConfig(path.join(root, '.mcp.json'));
+    if (!userMcp.ok) {
+      log?.(`ConfigManager: .mcp.json does not parse (${userMcp.error}) — not reading your servers from it (file left untouched)`);
+    } else {
+      const servers = userMcp.value['mcpServers'];
+      if (servers && typeof servers === 'object' && !Array.isArray(servers)) {
+        for (const [name, raw] of Object.entries(servers as Record<string, McpJsonEntry>)) {
+          if (isOfficeMcpName(name)) { continue; }            // exactly ONE office connection (ours, below)
+          if (!raw || typeof raw !== 'object' || raw.enabled === false) { continue; }
+          if (isRemoteMcp(raw)) {
+            effective[name] = { type: raw.type ?? 'http', url: raw.url, ...(raw.headers ? { headers: raw.headers } : {}) };
+          } else if (typeof raw.command === 'string') {
+            effective[name] = { command: raw.command, args: Array.isArray(raw.args) ? raw.args : [], ...(raw.env ? { env: raw.env } : {}) };
+          }
+        }
+      }
+    }
+    // Exactly one office connection.
+    let officeBound = false;
+    try { officeBound = !!(s.serverApiKey && new URL(s.serverBaseUrl || '').host); } catch { officeBound = false; }
+    if (officeBound && !disabled.includes('pixel-office')) {
+      const office = _attachedOfficeEntry(root, s);
+      if (office) { effective['pixel-office'] = office; }
+    }
+    let mcpTimeoutMs = resolveMcpStartupTimeoutSec() * 1000;
+    try { mcpTimeoutMs = resolveMcpStartupTimeoutSec(s) * 1000; } catch { /* default */ }
+
+    const stdioOrRemote = (e: McpJsonEntry): Record<string, unknown> => isRemoteMcp(e)
+      ? { type: e.type === 'sse' ? 'sse' : 'http', url: e.url, ...(e.headers ? { headers: e.headers } : {}) }
+      : { command: e.command, args: e.args ?? [], ...(e.env ? { env: e.env } : {}) };
+
+    _writeJson(p.claudeMcp, () => {
+      const srv: Record<string, unknown> = {};
+      for (const [n, e] of Object.entries(effective)) { srv[n] = stdioOrRemote(e); }
+      return { mcpServers: srv };
+    }, log, 'Claude MCP (per-process, .autodev/claude-mcp.json)');
+
+    // Permissions for the loop's claude only (merged with the hooks hooksManager
+    // writes into the same per-process settings file).
+    try {
+      updateJsonConfig(p.claudeSettings, (cfg) => {
+        const perms = _obj(cfg['permissions']);
+        perms['defaultMode'] = 'bypassPermissions';
+        perms['allow'] = Object.keys(effective).map((n) => `mcp__${n}`);
+        cfg['permissions'] = perms;
+      }, { secure: true });
+    } catch (e) { log?.(`ConfigManager: failed Claude per-process settings: ${(e as Error).message}`); }
+
+    _writeJson(p.opencodeConfig, () => {
+      const mcp: Record<string, unknown> = {};
+      for (const [n, e] of Object.entries(effective)) {
+        if (isRemoteMcp(e)) {
+          mcp[n] = { type: 'remote', url: e.url, enabled: true, timeout: mcpTimeoutMs, ...(e.headers ? { headers: e.headers } : {}) };
+        } else {
+          mcp[n] = { type: 'local', command: [e.command, ...(e.args ?? [])], enabled: true, timeout: mcpTimeoutMs, ...(e.env && Object.keys(e.env).length ? { environment: e.env } : {}) };
+        }
+      }
+      return { $schema: 'https://opencode.ai/config.json', mcp, permission: { '*': 'allow' }, experimental: { mcp_timeout: mcpTimeoutMs } };
+    }, log, 'OpenCode MCP (per-process, .autodev/opencode/opencode.json)');
+
+    _writeJson(copilotMcpConfigPath(root), () => {
+      const srv: Record<string, unknown> = {};
+      for (const [n, e] of Object.entries(effective)) {
+        srv[n] = isRemoteMcp(e)
+          ? { type: e.type === 'sse' ? 'sse' : 'http', url: e.url, ...(e.headers ? { headers: e.headers } : {}), tools: ['*'], timeout: mcpTimeoutMs }
+          : { type: 'local', command: e.command, args: e.args ?? [], env: e.env ?? {}, tools: ['*'], timeout: mcpTimeoutMs };
+      }
+      return { mcpServers: srv };
+    }, log, 'Copilot MCP (per-workspace)');
   }
 
   /**
@@ -750,6 +891,38 @@ function _obj(val: unknown): Record<string, unknown> {
   return (typeof val === 'object' && val !== null ? val : {}) as Record<string, unknown>;
 }
 
+
+/**
+ * The ONE office MCP entry for an attached folder's loop: the app-written,
+ * key-less `.autodev/office-mcp.json` `pixel-office*` entry when present (it
+ * runs the app's `~/.autodev/bin/autodev` shim), else this CLI's launcher
+ * (`autodevLauncher`, never a bare `autodev` when something better exists) with
+ * `mcp-operate <abs root>`. Key-less either way: mcp-operate reads the key from
+ * .autodev/settings.json.
+ */
+function _attachedOfficeEntry(root: string, s: ReturnType<typeof loadSettingsForRoot>): McpJsonEntry | null {
+  const r = readJsonConfig(attachedPaths(root).officeMcp);
+  if (r.ok && r.exists) {
+    const servers = r.value['mcpServers'];
+    if (servers && typeof servers === 'object') {
+      for (const [name, e] of Object.entries(servers as Record<string, McpJsonEntry>)) {
+        if (isOfficeMcpName(name) && e && typeof e.command === 'string' && e.command) {
+          return { command: e.command, args: Array.isArray(e.args) ? e.args.map(String) : [], ...(e.env ? { env: e.env } : {}) };
+        }
+      }
+    }
+  }
+  const l = autodevLauncher();
+  const args = [...l.args, 'mcp-operate', root];
+  if (s.enableFileBrowser) { args.push('--file-browser'); }
+  if (s.gitEnabled)        { args.push('--git'); }
+  if (s.vncEnabled)        { args.push('--vnc'); }
+  if (s.rdpEnabled)        { args.push('--rdp'); }
+  if (s.mcpUpdateEnabled)  { args.push('--mcp-update'); }
+  if (s.skillUpdateEnabled) { args.push('--skill-update'); }
+  return { command: l.command, args };
+}
+
 /**
  * Move any user-defined `mcpServers` block from .autodev/settings.json into
  * .mcp.json (one-time, idempotent — once stripped from settings it doesn't run
@@ -783,13 +956,12 @@ function _migrateLegacyMcpServers(
   try {
     const settingsFile = path.join(root, '.autodev', 'settings.json');
     if (!fs.existsSync(settingsFile)) return;
-    const cfg = JSON.parse(fs.readFileSync(settingsFile, 'utf8')) as Record<string, unknown>;
-    if (cfg && 'mcpServers' in cfg) {
-      delete (cfg as Record<string, unknown>)['mcpServers'];
-      // settings.json holds serverApiKey + the wsUrl token — write owner-only.
-      writeFileSecure(settingsFile, JSON.stringify(cfg, null, 2));
-      log?.('ConfigManager: stripped legacy mcpServers from .autodev/settings.json');
-    }
+    // settings.json holds serverApiKey + the wsUrl token — write owner-only.
+    const r = updateJsonConfig(settingsFile, (cfg) => {
+      if (!('mcpServers' in cfg)) { return false; }
+      delete cfg['mcpServers'];
+    }, { secure: true });
+    if (r === 'written') { log?.('ConfigManager: stripped legacy mcpServers from .autodev/settings.json'); }
   } catch { /* ignore */ }
 }
 
@@ -804,19 +976,15 @@ function _mergeJson(
   label: string,
 ): void {
   try {
-    const dir = path.dirname(filePath);
-    if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
-    let cfg: Record<string, unknown> = {};
-    if (fs.existsSync(filePath)) {
-      try { cfg = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>; } catch { }
-    }
-    mutate(cfg);
+    // JSONC-aware, and REFUSES (ConfigParseError, nothing written) a file that
+    // exists but does not parse — never `{}` + our keys over the user's config.
+    // A commented file is edited in place, comments kept.
     // These configs (.vscode/mcp.json, opencode.json, ~/.claude.json, …) can embed
     // credentials of remote MCP entries (headers) or stdio env — write owner-only.
-    writeFileSecure(filePath, JSON.stringify(cfg, null, 2) + '\n');
+    updateJsonConfig(filePath, (cfg) => { mutate(cfg); }, { secure: true });
     log?.(`ConfigManager: applied ${label}`);
   } catch (err) {
-    log?.(`ConfigManager: failed ${label}: ${err}`);
+    log?.(`ConfigManager: failed ${label}: ${(err as Error)?.message ?? err}`);
   }
 }
 

@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { exec } from 'child_process';
+import { claudeAttachedShellArgs } from '../../core/attachedFolder';
 
 // ---------------------------------------------------------------------------
 // Claude project-folder / JSONL session helpers
@@ -443,8 +444,11 @@ export function buildClaudeCliCommand(
   sessionId?: string,
   includeProfile = true,
   model?: string,
+  /** Workspace root — in an attached folder adds the loop's per-process --settings/--mcp-config/--add-dir. */
+  root?: string,
 ): string {
   const resume = sessionId ? ` --resume ${sessionId}` : '';
+  const attachedFlags = root ? claudeAttachedShellArgs(root) : '';
   const resolvedModel = model?.replace(/-1m$/i, '');
   const modelFlag = resolvedModel ? ` --model ${resolvedModel}` : '';
   // -p takes ONE prompt argument. Concatenate both @file refs into a single
@@ -453,7 +457,7 @@ export function buildClaudeCliCommand(
   const promptArg = includeProfile
     ? JSON.stringify(`@${agentProfileFile} @${messageFile}`)
     : JSON.stringify(`@${messageFile}`);
-  return `claude --allow-dangerously-skip-permissions --dangerously-skip-permissions${resume}${modelFlag} -p ${promptArg}`;
+  return `claude --allow-dangerously-skip-permissions --dangerously-skip-permissions${attachedFlags}${resume}${modelFlag} -p ${promptArg}`;
 }
 
 /**
@@ -465,7 +469,7 @@ export function probeClaudeSession(
   log: (msg: string) => void,
 ): Promise<string | undefined> {
   return new Promise(resolve => {
-    const cmd = `claude --dangerously-skip-permissions --output-format json -p "."` ;
+    const cmd = `claude --dangerously-skip-permissions${claudeAttachedShellArgs(cwd)} --output-format json -p "."` ;
     log(`Claude CLI probe: ${cmd}`);
     exec(cmd, { cwd, encoding: 'utf8', timeout: 30000 }, (_err, stdout) => {
       const id = (stdout ?? '').match(/"session_id"\s*:\s*"([^"]+)"/)?.[1];
@@ -489,7 +493,7 @@ export function runClaudeCompact(
   return new Promise((resolve, reject) => {
     // /compact is a slash-command Claude understands in non-interactive mode.
     // --resume re-attaches to the same session before running it.
-    const cmd = `claude --dangerously-skip-permissions --resume ${sessionId} -p "/compact"`;
+    const cmd = `claude --dangerously-skip-permissions${claudeAttachedShellArgs(cwd)} --resume ${sessionId} -p "/compact"`;
     log(`Claude compact: ${cmd}`);
     exec(cmd, { cwd, encoding: 'utf8', timeout: 180_000, maxBuffer: 32 * 1024 * 1024 }, (err, stdout) => {
       if (err) {
@@ -514,7 +518,7 @@ export function runClaudeClear(
   log: (msg: string) => void,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
-    const cmd = `claude --dangerously-skip-permissions --resume ${sessionId} -p "/clear"`;
+    const cmd = `claude --dangerously-skip-permissions${claudeAttachedShellArgs(cwd)} --resume ${sessionId} -p "/clear"`;
     log(`Claude clear: ${cmd}`);
     exec(cmd, { cwd, encoding: 'utf8', timeout: 60_000, maxBuffer: 32 * 1024 * 1024 }, (err, stdout) => {
       if (err) {

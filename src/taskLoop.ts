@@ -49,6 +49,9 @@ import { applyRuntimeModel } from './core/runnerDefaults';
 import { loadProjectUserMcp, saveProjectUserMcp, sanitizeRemoteMcpEntries } from './core/projectMcp';
 import { sanitizeRemoteSkills, saveProjectSkills, foldSkillsIntoProfile, providerConsumesSkills } from './core/projectSkills';
 import { applySkillsToSoul } from './connect';
+import { isAttachedRoot, resolveTodoPath } from './core/attachedFolder';
+import { attachedFolderReminder } from './messageBuilder';
+import { areAttachedHooksInstalled, installAttachedHooks } from './hooksManager';
 import { decideProfileInclusion, loadProfileTurns, saveProfileTurns, resetProfileTurns, DEFAULT_PROFILE_EVERY_N } from './core/profileCadence';
 import { ConfigManager } from './configManager';
 import { createAgentBackup, uploadAgentBackup, downloadAgentBackup, restoreAgentBackup, isTrustedDownloadUrl } from './agentBackup';
@@ -944,7 +947,20 @@ export class TaskLoopRunner implements LoopControl {
     // never gets written and opencode/copilot agents start with no send_message
     // tool. Office-bound only (sync auto-attaches the pixel-office server from
     // serverApiKey); harmless no-op otherwise.
-    if (settings.serverApiKey && settings.serverBaseUrl) {
+    // Attached folder (the user's own project): always (re)write the loop's
+    // per-process provider config under .autodev/ — the provider args point at
+    // it — and install hooks for the loop only (copilot ones only when this loop
+    // runs copilot). Nothing outside .autodev/ is written for this.
+    const attached = isAttachedRoot(root);
+    if (attached) {
+      try {
+        const copilot = String(settings.provider).startsWith('copilot');
+        if (settings.hooksEnabled && !areAttachedHooksInstalled(root, { copilot })) { installAttachedHooks(root, { copilot }); }
+      } catch (err) {
+        callbacks.log(`⚠️ attached-folder hooks not installed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if ((settings.serverApiKey && settings.serverBaseUrl) || attached) {
       try {
         ConfigManager.syncProjectMcpServers(root, (m) => callbacks.log(m));
         void ConfigManager.reportProjectMcp(root, (m) => callbacks.log(m));
@@ -1099,7 +1115,7 @@ export class TaskLoopRunner implements LoopControl {
       });
     }
 
-    const todoPath = settings.todoPath || path.join(root, 'TODO.md');
+    const todoPath = resolveTodoPath(root, settings.todoPath);
     // A6: a tombstone only guards an id that is still in TODO.md.
     this._pruneTombstones(todoPath);
 
@@ -1338,7 +1354,7 @@ export class TaskLoopRunner implements LoopControl {
       try { await bounded(Promise.resolve().then(() => opts.beforeDisconnect?.()), left()); }
       catch (e) { this._cb?.log(`Shutdown: closing provider sessions failed: ${e instanceof Error ? e.message : String(e)}`); }
       if (active) {
-        const todoPath = this._settings?.todoPath || (this._workspaceRoot ? path.join(this._workspaceRoot, 'TODO.md') : '');
+        const todoPath = this._workspaceRoot ? resolveTodoPath(this._workspaceRoot, this._settings?.todoPath) : (this._settings?.todoPath || '');
         if (todoPath && this._pendingSteers.length) {
           const n = this._pendingSteers.length;
           await bounded(this._drainPendingSteers(todoPath), left());
@@ -1828,7 +1844,7 @@ export class TaskLoopRunner implements LoopControl {
     // and flush at the next turn boundary (see _drainPendingSteers), where no run
     // is active. onDelivered is fired only after the durable append there, so the
     // server keeps the steer for reconnect-replay until it's really in TODO.
-    const todoPath = this._settings?.todoPath || (root ? path.join(root, 'TODO.md') : '');
+    const todoPath = root ? resolveTodoPath(root, this._settings?.todoPath) : (this._settings?.todoPath || '');
     if (!todoPath) {
       this._cb?.log(`⚡ Steer dropped — no TODO path (text: "${clean.slice(0, 80)}")`);
       onDelivered?.();
@@ -2238,7 +2254,7 @@ export class TaskLoopRunner implements LoopControl {
 
   /** TODO.md path for this loop ('' before start()). */
   private _todoFile(): string {
-    return this._settings?.todoPath || (this._workspaceRoot ? path.join(this._workspaceRoot, 'TODO.md') : '');
+    return this._workspaceRoot ? resolveTodoPath(this._workspaceRoot, this._settings?.todoPath) : (this._settings?.todoPath || '');
   }
 
   /** The parsed TODO line carrying `id`, if any. */
@@ -4282,7 +4298,7 @@ export class TaskLoopRunner implements LoopControl {
           this._notifyDiscord(`🔄 Session reset after ${resetInterval} tasks — summarising and starting fresh`);
           // Ask the agent to write a summary before the session is cleared
           try {
-            const summaryMsg = `Before this session ends, please summarise everything accomplished so far into a file called SUMMARY.md in the project root. Include: tasks completed, key decisions made, any issues found, and current project state. Write comprehensively so the next session can continue without context loss. Then stop — do not pick up any new tasks.`;
+            const summaryMsg = `Before this session ends, please summarise everything accomplished so far into a file called ${this._workspaceRoot && isAttachedRoot(this._workspaceRoot) ? '.autodev/SUMMARY.md (NOT the project root — this is the user\'s own repo)' : 'SUMMARY.md in the project root'}. Include: tasks completed, key decisions made, any issues found, and current project state. Write comprehensively so the next session can continue without context loss. Then stop — do not pick up any new tasks.`;
             const summaryFile = writeMessageFile(this._workspaceRoot!, summaryMsg);
             await this._cb!.sendToAi(summaryMsg, 'session-summary', false, summaryFile);
           } catch (rsErr) {
@@ -4345,7 +4361,12 @@ export class TaskLoopRunner implements LoopControl {
                 try { digest = action.preprocess(this._workspaceRoot) || ''; }
                 catch (ppErr) { this._cb?.log(`⚠️ Periodic pre-pass '${action.id}' failed (non-fatal): ${ppErr instanceof Error ? ppErr.message : String(ppErr)}`); }
               }
-              const finalPrompt = digest ? `${digest}\n\n${action.prompt}` : action.prompt;
+              let finalPrompt = digest ? `${digest}\n\n${action.prompt}` : action.prompt;
+              // Attached folder (the user's own project): AutoDev notes live under
+              // .autodev/, never the repo root — restate the folder rules too.
+              if (this._workspaceRoot && isAttachedRoot(this._workspaceRoot)) {
+                finalPrompt = `${attachedFolderReminder(this._workspaceRoot)}\n\n${finalPrompt.replace(/ in the project root/g, ' under .autodev/ (NOT the project root — this is the user\'s own repo)')}`;
+              }
               const msgFile = writeMessageFile(this._workspaceRoot!, finalPrompt);
               await this._cb!.sendToAi(finalPrompt, action.id, false, msgFile);
             }

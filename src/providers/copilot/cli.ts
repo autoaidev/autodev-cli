@@ -1,6 +1,9 @@
 import * as fs from 'fs';
 import { exec } from 'child_process';
+import * as path from 'path';
 import { copilotMcpConfigPath } from '../../configManager';
+import { isAttachedRoot, isOfficeMcpName } from '../../core/attachedFolder';
+import { readJsonConfig } from '../../core/jsoncFile';
 
 // ---------------------------------------------------------------------------
 // Per-agent launch options — ONE place that decides the model, session name and
@@ -17,6 +20,12 @@ export interface CopilotLaunchOptions {
   sessionName?: string;
   /** <root>/.autodev/copilot-mcp.json — only when the MCP sync has written it. */
   mcpConfigFile?: string;
+  /**
+   * Attached folder only: `pixel-office*` servers in the user's own .mcp.json
+   * (copilot loads workspace .mcp.json) — passed as `--disable-mcp-server` so the
+   * loop keeps exactly ONE office connection (ours, from mcpConfigFile).
+   */
+  disableMcpServers?: string[];
 }
 
 export function copilotLaunchOptions(
@@ -27,11 +36,19 @@ export function copilotLaunchOptions(
   const model = String(settings.copilotModel ?? '').trim();
   const sessionName = String(settings.sessionName ?? '').trim();
   const mcp = copilotMcpConfigPath(root);
+  let disableMcpServers: string[] | undefined;
+  if (isAttachedRoot(root)) {
+    const r = readJsonConfig(path.join(root, '.mcp.json'));
+    const srv = r.ok ? r.value['mcpServers'] : undefined;
+    const names = srv && typeof srv === 'object' ? Object.keys(srv).filter(isOfficeMcpName) : [];
+    if (names.length) { disableMcpServers = names; }
+  }
   return {
     model: model || undefined,
     sessionName: sessionName || undefined,
     // Only when the file exists, so a workspace whose sync hasn't run behaves as before.
     mcpConfigFile: fileExists(mcp) ? mcp : undefined,
+    ...(disableMcpServers ? { disableMcpServers } : {}),
   };
 }
 
@@ -54,6 +71,7 @@ export function buildCopilotCliCommand(
   model?: string,
   sessionName?: string,
   mcpConfigFile?: string,
+  disableMcpServers?: string[],
 ): string {
   const resumeFlag = sessionId ? ` --resume=${sessionId}` : '';
   const modelFlag  = model ? ` --model=${model}` : '';
@@ -67,7 +85,8 @@ export function buildCopilotCliCommand(
   // at a file inside the workspace keeps agents from fighting over one config.
   // (See copilotMcpConfigPath(); the `@` prefix means "read this path".)
   const mcpFlag = mcpConfigFile ? ` --additional-mcp-config ${JSON.stringify(`@${mcpConfigFile}`)}` : '';
-  const flags = `--autopilot --yolo --no-ask-user --allow-all --no-auto-update --allow-all-paths --allow-all-urls --allow-all-tools --enable-all-github-mcp-tools --no-color --max-autopilot-continues 2000${resumeFlag}${modelFlag}${nameFlag}${mcpFlag}`;
+  const disableFlags = (disableMcpServers ?? []).map((n) => ` --disable-mcp-server ${JSON.stringify(n)}`).join('');
+  const flags = `--autopilot --yolo --no-ask-user --allow-all --no-auto-update --allow-all-paths --allow-all-urls --allow-all-tools --enable-all-github-mcp-tools --no-color --max-autopilot-continues 2000${resumeFlag}${modelFlag}${nameFlag}${mcpFlag}${disableFlags}`;
   const fileRef = JSON.stringify(`@${combinedFile}`);
   return `copilot ${flags} -p ${fileRef}`;
 

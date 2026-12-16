@@ -12,7 +12,7 @@ import { isUserStopped } from '../core/stopMarker';
 import { parseRosterResponse, planRosterChanges, type RosterAgent } from '../core/officeRoster';
 import { prepareOfficeDir, resolveOfficeLocation, safeSeg } from '../core/officeRoot';
 import { characterFolderFor } from '../core/characterFolders';
-import { ensureGitExclude } from '../core/projectGitignore';
+import { ensureAttachedIgnore } from '../core/attachedFolder';
 import { mergeSettingsForRoot } from '../core/settingsLoader';
 import { redactSecrets, redactUrl } from '../core/redactSecrets';
 import { modelKeyForProvider, resolveRunnerProvider, runnerDefaultsFromConfig } from '../core/runnerDefaults';
@@ -267,18 +267,22 @@ export function officeCommand(program: Command): void {
               log.error(`  ${a.name}: refused unsafe wsUrl (not ws/wss)`);
               return;
             }
-            // Bind the workspace with the EXISTING single-agent machinery: writes
-            // .autodev/settings.json, installs hooks, wires the office MCP server,
-            // grants MCP permissions AND marks the workspace Claude-trusted.
-            applyWsUrl(dir, wsUrl);
             if (attached) {
-              // Attached to the user's own project: keep AutoDev's files out of git
-              // via .git/info/exclude (or not at all) — never by editing .gitignore.
-              // Same setting the app writes; the dispatcher honours it every turn.
+              // Attached to the user's own project → LOW-FOOTPRINT mode, marked
+              // BEFORE the bind so every step below honours it (same keys the app
+              // writes): .autodev/ goes into .git/info/exclude FIRST (it is about
+              // to hold the agent key) whatever gitIgnoreMode says; .gitignore is
+              // never edited; no auto-start of a loop by the extension (M6).
               const mode = attached.gitExclude === false ? 'off' : 'exclude';
-              mergeSettingsForRoot(dir, { gitIgnoreMode: mode });
-              if (mode === 'exclude') { ensureGitExclude(dir); }
+              ensureAttachedIgnore(dir, mode);
+              mergeSettingsForRoot(dir, { attachedFolder: true, gitIgnoreMode: mode, autoStartLoop: false });
             }
+            // Bind the workspace with the EXISTING single-agent machinery: writes
+            // .autodev/settings.json, installs hooks, wires the office MCP server.
+            // In an attached folder all of that stays under .autodev/ (per-process
+            // provider config); otherwise it also grants MCP permissions and marks
+            // the workspace Claude-trusted.
+            applyWsUrl(dir, wsUrl);
             // The character's own model (set in the office) is a per-agent setting:
             // persist it under the runner's model key, exactly like the app's
             // spawnOffice writeModel. Empty → left alone, so the child `start` falls

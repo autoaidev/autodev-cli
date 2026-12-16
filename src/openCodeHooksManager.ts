@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { attachedPaths, isAttachedRoot } from './core/attachedFolder';
 
 // ---------------------------------------------------------------------------
 // OpenCode hooks manager — installs/removes an OpenCode plugin that appends
@@ -27,6 +28,10 @@ export const OPENCODE_PLUGIN_VERSION = 3;
 const PLUGIN_VERSION_LINE = `${PLUGIN_MARKER} v${OPENCODE_PLUGIN_VERSION}`;
 
 function pluginDir(workspaceRoot: string): string {
+  // Attached folder (the user's own project): never `.opencode/` in the repo —
+  // the plugin lives in the loop's OPENCODE_CONFIG_DIR (.autodev/opencode/),
+  // which only the loop's opencode processes load (set by `autodev start`).
+  if (isAttachedRoot(workspaceRoot)) { return path.join(attachedPaths(workspaceRoot).opencodeDir, 'plugins'); }
   return path.join(workspaceRoot, '.opencode', 'plugins');
 }
 

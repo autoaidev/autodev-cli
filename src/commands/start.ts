@@ -8,7 +8,9 @@ import { acquireRootLockWaiting, checkRootLock } from '../core/rootLock';
 import { TODO_TEMPLATE } from './init';
 import { installHooks, areHooksInstalled } from '../hooksManager';
 import { clearUserStopped } from '../core/stopMarker';
-import { hasExplicitSetting, loadSettingsForRoot } from '../core/settingsLoader';
+import { attachedPaths, ensureAttachedIgnore, isAttachedRoot, LOOP_ROOT_ENV, resolveTodoPath } from '../core/attachedFolder';
+import { gitIgnoreModeOf } from '../core/projectGitignore';
+import { hasExplicitSetting, loadSettingsForRoot, mergeSettingsForRoot } from '../core/settingsLoader';
 import { loadUserConfig } from '../core/userConfig';
 import { modelKeyForProvider, registerRuntimeModel, resolveRunnerModel, resolveRunnerProvider, runnerDefaultsFromConfig } from '../core/runnerDefaults';
 import type { HarnessHandle } from '../harness/engine';
@@ -178,8 +180,27 @@ export async function runLoopProcess(cwd: string, opts: LoopProcessOptions, hook
   // --todo > workspace settings `todoPath` > <workspace>/TODO.md. Only an
   // explicit flag is forwarded to the loop (todoPath option); the settings
   // value is already honoured by the loop itself.
+  // In an attached folder (the user's own project) the default queue is
+  // `.autodev/TODO.md`, so a pre-existing user TODO.md is never consumed.
   const settingsTodo = String(loadSettingsForRoot(cwd).todoPath ?? '');
-  const todoFile = path.resolve(cwd, opts.todo || settingsTodo || 'TODO.md');
+  const attached = isAttachedRoot(cwd);
+  const todoFile = opts.todo ? path.resolve(cwd, opts.todo) : resolveTodoPath(cwd, settingsTodo);
+
+  // Mark every process this loop spawns (provider CLIs inherit our env) as the
+  // AutoDev loop's: in an attached folder the hook scripts drop events from any
+  // process without it, so the user's own sessions there never report.
+  process.env[LOOP_ROOT_ENV] = cwd;
+  if (attached) {
+    // opencode: the loop's MCP set + permission + hooks plugin + profile ref
+    // come from .autodev/opencode/ (OPENCODE_CONFIG / OPENCODE_CONFIG_DIR are
+    // merged with the user's own opencode config; their opencode.json is never
+    // written).
+    // `.autodev/` (it holds the agent key) out of git before anything is written.
+    ensureAttachedIgnore(cwd, gitIgnoreModeOf(loadSettingsForRoot(cwd).gitIgnoreMode));
+    const ap = attachedPaths(cwd);
+    process.env['OPENCODE_CONFIG'] = ap.opencodeConfig;
+    process.env['OPENCODE_CONFIG_DIR'] = ap.opencodeDir;
+  }
 
   // An explicit start is the user asking this workspace to RUN — clear any
   // "stay stopped" marker so this loop isn't treated as user-stopped and a
@@ -233,11 +254,8 @@ export async function runLoopProcess(cwd: string, opts: LoopProcessOptions, hook
   // and the loop injects it as _session_name for pixel-office.
   if (opts.sessionName) {
     try {
-      const sp = path.join(cwd, '.autodev', 'settings.json');
-      const cur = fs.existsSync(sp) ? JSON.parse(fs.readFileSync(sp, 'utf8')) : {};
-      cur.sessionName = opts.sessionName;
-      fs.mkdirSync(path.dirname(sp), { recursive: true });
-      fs.writeFileSync(sp, JSON.stringify(cur, null, 2) + '\n', 'utf8');
+      // JSONC-aware merge; refuses (writes nothing) an unparseable settings.json.
+      mergeSettingsForRoot(cwd, { sessionName: opts.sessionName });
       log.info(`Session name: ${opts.sessionName}`);
     } catch (e) { log.warn(`Could not persist session name: ${(e as Error).message}`); }
   }
@@ -256,8 +274,15 @@ export async function runLoopProcess(cwd: string, opts: LoopProcessOptions, hook
   // pieces are created; an existing TODO.md is never touched.
   if (!fs.existsSync(todoFile)) {
     try {
+      fs.mkdirSync(path.dirname(todoFile), { recursive: true });
       fs.writeFileSync(todoFile, TODO_TEMPLATE, 'utf8');
-      if (!areHooksInstalled('project', cwd)) { installHooks('project', cwd); }
+      try {
+        if (!areHooksInstalled('project', cwd)) { installHooks('project', cwd); }
+      } catch (e) {
+        // e.g. a .claude/settings.json that does not parse / has comments — it is
+        // never overwritten; the loop still runs (without AutoDev's hooks).
+        log.warn(`Hooks not installed: ${(e as Error).message}`);
+      }
       log.info(`No TODO.md found — created a starter scaffold at ${todoFile}`);
     } catch (e) {
       log.error(`No TODO.md at ${todoFile} and could not create one: ${(e as Error).message}`);
@@ -343,7 +368,7 @@ export async function runLoopProcess(cwd: string, opts: LoopProcessOptions, hook
       cwd,
       provider: resolvedProvider.provider as LoopStartOptions['provider'],
       ...(once ? { once: true } : {}),
-      ...(opts.todo ? { todoPath: todoFile } : {}),
+      ...(opts.todo || attached ? { todoPath: todoFile } : {}),
       ...(hooks.onHarness ? { onHarness: hooks.onHarness } : {}),
       ...(hooks.noOffice ? { noOffice: true } : {}),
       log: log.auto,

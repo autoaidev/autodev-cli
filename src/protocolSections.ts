@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { skillsRelDir } from './core/projectSkills';
 
 // ---------------------------------------------------------------------------
 // Protocol sections — for each MCP server enabled in settings, look up
@@ -111,7 +112,7 @@ export function applyAllSkills(root: string): void {
     const srcSkill = path.join(skillsMedia, name, 'SKILL.md');
     if (!fs.existsSync(srcSkill)) { continue; }
 
-    const destDir  = path.join(root, '.claude', 'skills', name);
+    const destDir  = path.join(root, skillsRelDir(root), name);
     const destSkill = path.join(destDir, 'SKILL.md');
 
     // Always deploy the skill file. mkdir is INSIDE the try — a corrupt/unexpected
@@ -157,7 +158,7 @@ export function applyMcpSkills(root: string, settings: SettingsLike | undefined)
     const srcSkill = path.join(skillsMedia, name, 'SKILL.md');
     if (!fs.existsSync(srcSkill)) { continue; }
 
-    const destDir  = path.join(root, '.claude', 'skills', name);
+    const destDir  = path.join(root, skillsRelDir(root), name);
     const destSkill = path.join(destDir, 'SKILL.md');
 
     if (_isEnabled(settings, name)) {

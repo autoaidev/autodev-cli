@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { readJsonConfig, updateJsonConfig } from './core/jsoncFile';
 
 // ---------------------------------------------------------------------------
 // McpServerManager — unified MCP server configuration across all CLI providers
@@ -165,18 +166,20 @@ function opencodeConfigPath(): string {
 // ---------------------------------------------------------------------------
 
 function readJson<T>(filePath: string, fallback: T): T {
-  try {
-    if (fs.existsSync(filePath)) {
-      return JSON.parse(fs.readFileSync(filePath, 'utf8')) as T;
-    }
-  } catch { /* treat missing / corrupt file as empty */ }
-  return fallback;
+  // JSONC-aware; missing / unparseable → fallback (READ only — writeJson refuses
+  // to overwrite an unparseable file, so the fallback is never written back).
+  const r = readJsonConfig(filePath);
+  return r.ok && r.exists ? (r.value as unknown as T) : fallback;
 }
 
 function writeJson(filePath: string, data: unknown): void {
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
-  fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  // Replace the file's content with `data`, but REFUSE (ConfigParseError) when
+  // the existing file does not parse, and keep a JSONC file's comments.
+  const next = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
+  updateJsonConfig(filePath, (cfg) => {
+    for (const k of Object.keys(cfg)) { if (!(k in next)) { delete cfg[k]; } }
+    Object.assign(cfg, JSON.parse(JSON.stringify(next)));
+  });
 }
 
 // ---------------------------------------------------------------------------

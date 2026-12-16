@@ -29,6 +29,8 @@ import { AcpSession, decodeAcpUpdateStandard } from '../acp/AcpSession';
 import type { AcpHostHooks, AcpLaunchSpec, AcpTurnResult } from '../acp/AcpSession';
 import { eventTypeFor } from '../base/ProviderNormalizer';
 import { recordHookEvent } from '../../core/hookSink';
+import { readJsonConfig } from '../../core/jsoncFile';
+import { attachedPaths, isAttachedRoot } from '../../core/attachedFolder';
 import { OpencodeProviderUsage } from './ProviderUsage';
 import { redactSecrets, redactDeep } from '../../core/redactSecrets';
 import { CANCELLED_EXIT_CODE, cancelBudget, cancelGraceMs, waitUntil } from '../base/cancel';
@@ -58,11 +60,12 @@ export const OPENCODE_ACP_SPEC: AcpLaunchSpec = {
  */
 function _writeAcpConfig(root: string, model: string | undefined): string | undefined {
   try {
-    let cfg: Record<string, unknown> = {};
-    const wsFile = path.join(root, 'opencode.json');
-    if (fs.existsSync(wsFile)) {
-      try { cfg = JSON.parse(fs.readFileSync(wsFile, 'utf8')) as Record<string, unknown>; } catch { cfg = {}; }
-    }
+    // Attached folder (the user's own project): base it on the loop's
+    // per-process .autodev/opencode/opencode.json — the repo's opencode.json is
+    // the user's (opencode still loads it itself as project config). JSONC-aware.
+    const wsFile = isAttachedRoot(root) ? attachedPaths(root).opencodeConfig : path.join(root, 'opencode.json');
+    const read = readJsonConfig(wsFile);
+    let cfg: Record<string, unknown> = read.ok ? { ...read.value } : {};
     if (!cfg['$schema']) { cfg['$schema'] = 'https://opencode.ai/config.json'; }
     if (model) { cfg['model'] = model; }
     if (!cfg['permission']) { cfg['permission'] = { '*': 'allow' }; } // empty client caps → opencode does its own I/O

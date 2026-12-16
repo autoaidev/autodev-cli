@@ -7,6 +7,7 @@ import { applyProtocolSections, applyMcpSkills, applyAllSkills } from './protoco
 import { assembleProfileBody } from './profileBuilder';
 import { loadSettingsForRoot } from './core/settingsLoader';
 import { ensureSoulSkeleton } from './connect';
+import { attachedPaths, isAttachedRoot, soulFilePath, soulRelPath } from './core/attachedFolder';
 import { removeCozempicHooks } from './cozempicHooks';
 
 // ---------------------------------------------------------------------------
@@ -60,7 +61,19 @@ function injectAgentProfileRef(root: string, _sectionPaths: string[] = []): void
     AGENT_REF_END,
   ].join('\n');
 
-  for (const filename of ['AGENTS.md', 'CLAUDE.md']) {
+  // Attached folder (the user's own project): NEVER touch the user's AGENTS.md /
+  // CLAUDE.md. The reference reaches the loop through the per-turn message
+  // (attachedFolderReminder) and, for opencode, the loop-only OPENCODE_CONFIG_DIR
+  // instructions file (.autodev/opencode/AGENTS.md).
+  const attached = isAttachedRoot(root);
+  if (attached) {
+    try {
+      const f = path.join(attachedPaths(root).opencodeDir, 'AGENTS.md');
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, block.replace('file://./SOUL.md', 'file://./.autodev/SOUL.md').replace('Read SOUL.md FIRST', 'Read .autodev/SOUL.md FIRST') + '\n\n' + attachedFolderRules(root) + '\n', 'utf8');
+    } catch { /* best effort */ }
+  }
+  for (const filename of attached ? [] : ['AGENTS.md', 'CLAUDE.md']) {
     const filePath = path.join(root, filename);
     let content = '';
     if (fs.existsSync(filePath)) {
@@ -126,6 +139,8 @@ const COPILOT_END   = '<!-- autodev:profile:end -->';
  * The file is created (including the `.github/` directory) if absent.
  */
 function syncCopilotInstructions(root: string, _profileBody: string): void {
+  // Never in an attached folder (the user's own, possibly tracked, file).
+  if (isAttachedRoot(root)) { return; }
   // GitHub Copilot cannot follow @-import references, but the full profile is
   // already maintained in CLAUDE.md. Keep copilot-instructions.md as a slim
   // one-liner so there is no duplication to maintain.
@@ -203,6 +218,34 @@ export function parseFrontmatter(content: string): { meta: ProfileMeta; body: st
 
 
 /**
+ * The low-footprint rules for an attached folder (the user's own project) —
+ * they override the standing profile wherever the two conflict. Appended to
+ * PROGRAM.md and re-stated every turn (attachedFolderReminder), because the
+ * profile pillars were written for AutoDev's own scratch workspaces (root
+ * SOUL.md/TODO.md, "update AGENTS.md", living docs at the root, …).
+ */
+export function attachedFolderRules(root: string, todoRel = '.autodev/TODO.md'): string {
+  const skillsProse = fs.existsSync(attachedPaths(root).skillsProse) ? ' Office skills for non-Claude runners: `.autodev/SKILLS.md`.' : '';
+  return [
+    '## Attached folder — low-footprint rules (override the profile where they conflict)',
+    '',
+    'This workspace is the USER\'S OWN project. Apart from the changes your task actually needs:',
+    `- Your identity anchor is \`.autodev/SOUL.md\` (not ./SOUL.md); your protocol index is \`.autodev/PROGRAM.md\`; your task queue is \`${todoRel}\` — a TODO.md in the repo root is the user's, not your queue.`,
+    '- Keep EVERY AutoDev note under `.autodev/` (SUMMARY, LESSONS, CONTRACTS, JOURNAL, DONE, PROJECT, TROUBLESHOOTING, CHANGELOG, SETUP, MEMORY, scratch files) — never create or edit them in the repo.',
+    '- Do not edit AGENTS.md, CLAUDE.md, GROK.md, .github/copilot-instructions.md, .gitignore, .mcp.json, opencode.json, .claude/, .vscode/, .grok/ or other config for AutoDev\'s own purposes.',
+    `- Skills you create or update go to \`.autodev/claude/.claude/skills/<slug>/SKILL.md\`, never the repo's .claude/skills/.${skillsProse}`,
+    '- Never commit or stage AutoDev files (`.autodev/` is git-excluded).',
+  ].join('\n');
+}
+
+/** Per-turn reminder carrying attachedFolderRules (empty outside an attached folder). */
+export function attachedFolderReminder(root: string, todoPath?: string): string {
+  if (!isAttachedRoot(root)) { return ''; }
+  const rel = todoPath ? path.relative(root, todoPath).replace(/\\/g, '/') || 'TODO.md' : '.autodev/TODO.md';
+  return ['<system-reminder>', attachedFolderRules(root, rel), '</system-reminder>'].join('\n');
+}
+
+/**
  * First-turn system reminder pointing the agent at the master protocol index
  * (`.autodev/program.md`) and its persistent identity anchor (`SOUL.md`).
  *
@@ -222,7 +265,7 @@ export function firstTurnSystemReminder(root: string): string {
     'Before doing anything else, read `.autodev/PROGRAM.md` first — it is the master',
     'index of your protocols, tools, and references (load the linked sections on demand).',
     'Your identity and any assigned persona (name, role, e.g. a design persona) live in',
-    '`SOUL.md`, your persistent identity anchor — read it too. PROGRAM.md is regenerated',
+    `\`${soulRelPath(root)}\`, your persistent identity anchor — read it too. PROGRAM.md is regenerated`,
     'on every rebuild, so identity is never stored there; SOUL.md persists across rebuilds.',
     '</system-reminder>',
   ].join('\n');
@@ -250,7 +293,7 @@ export function firstTurnSystemReminder(root: string): string {
  */
 export function soulUpdatedReminder(root: string): string {
   try {
-    const soulPath = path.join(root, 'SOUL.md');
+    const soulPath = soulFilePath(root);
     if (!fs.existsSync(soulPath)) { return ''; }
     const hash = crypto.createHash('sha256').update(fs.readFileSync(soulPath)).digest('hex');
     const marker = path.join(root, '.autodev', '.soul-seen');
@@ -271,7 +314,7 @@ export function soulUpdatedReminder(root: string): string {
     if (!changed) { return ''; }
     return [
       '<system-reminder>',
-      'Your `SOUL.md` was just UPDATED (edited from the office). Re-read `SOUL.md` now and adopt the',
+      `Your \`${soulRelPath(root)}\` was just UPDATED (edited from the office). Re-read \`${soulRelPath(root)}\` now and adopt the`,
       'updated identity/persona/communication-history for this turn and all following turns.',
       '</system-reminder>',
     ].join('\n');
@@ -577,9 +620,13 @@ export function rebuildProfile(root: string): void {
   // assembleProfileBody found no media (empty body) OR threw above: write at least
   // the SOUL/PROGRAM pointer header so the file is never blank/absent.
   const profileFilePath = path.join(root, AGENT_PROFILE_FILE);
-  const bodyToWrite = finalProfileBody && finalProfileBody.trim().length > 0
+  let bodyToWrite = finalProfileBody && finalProfileBody.trim().length > 0
     ? finalProfileBody
     : minimalProgramHeader();
+  if (isAttachedRoot(root)) {
+    const todoRel = settings?.todoPath ? String(settings.todoPath).replace(/\\/g, '/') : '.autodev/TODO.md';
+    bodyToWrite = `${bodyToWrite.replace(/\s+$/, '')}\n\n---\n\n${attachedFolderRules(root, todoRel)}\n`;
+  }
   fs.writeFileSync(profileFilePath, bodyToWrite, 'utf8');
   // SOUL.md identity anchor — idempotent; never overwrites an existing SOUL.md.
   // Guaranteed to exist even for agents launched straight from the extension task
@@ -746,8 +793,15 @@ export function buildMessage(
     }
   }
 
+  // Attached folder (the user's own project): the low-footprint rules + where
+  // identity/queue/notes live, EVERY turn — the AGENTS.md/CLAUDE.md pointer is
+  // never written there, and the profile pillars assume root SOUL.md/TODO.md.
+  // Standing rules, so it goes AFTER the task (the task stays up front).
+  const attachedNote = attachedFolderReminder(root, todoPath);
+  const tail = attachedNote ? [attachedNote] : [];
+
   // Reminders FIRST, then the task text, written to the file the model reads.
-  const messageBody = [...reminders, ...taskParts].join('\n\n---\n\n');
+  const messageBody = [...reminders, ...taskParts, ...tail].join('\n\n---\n\n');
   const messageFile = writeMessageFile(root, messageBody);
 
   // The combined `prompt` string mirrors the messageFile ordering for the
@@ -755,6 +809,6 @@ export function buildMessage(
   // it lives in PROGRAM.md on disk and is appended by writeCombinedFile at
   // dispatch (profile build owns PROGRAM.md; this path owns only the reminders +
   // task text).
-  const parts: string[] = [...reminders, ...taskParts];
+  const parts: string[] = [...reminders, ...taskParts, ...tail];
   return { prompt: parts.join('\n\n---\n\n'), messageFile };
 }

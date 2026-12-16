@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { writeFileSecure } from './secureFile';
+import { readJsonConfig, updateJsonConfig, ConfigParseError } from './jsoncFile';
 
 // ---------------------------------------------------------------------------
 // projectMcp — read/write user MCP entries to <root>/.mcp.json directly.
@@ -152,12 +153,21 @@ const DISABLED_FILE = path.join('.autodev', 'mcp-disabled.json');
 function _disabledFile(root: string): string { return path.join(root, DISABLED_FILE); }
 
 function _readServers(f: string): McpJsonEntries {
-  try {
-    if (!fs.existsSync(f)) return {};
-    const cfg = JSON.parse(fs.readFileSync(f, 'utf8')) as Record<string, unknown>;
-    const mcp = cfg && typeof cfg.mcpServers === 'object' && cfg.mcpServers ? cfg.mcpServers as McpJsonEntries : {};
-    return mcp || {};
-  } catch { return {}; }
+  // JSONC-aware (a `//` comment in .mcp.json is normal). Unparseable → {} for
+  // READS only; _writeAll refuses such a file, so it is never rewritten.
+  const r = readJsonConfig(f);
+  if (!r.ok || !r.exists) return {};
+  const mcp = r.value.mcpServers;
+  return mcp && typeof mcp === 'object' && !Array.isArray(mcp) ? mcp as McpJsonEntries : {};
+}
+
+/**
+ * Why `<root>/.mcp.json` can't be used, or null when it is fine (missing counts
+ * as fine). Writers refuse an unparseable file instead of starting fresh (B1).
+ */
+export function projectMcpUnparseable(root: string): string | null {
+  const r = readJsonConfig(_file(root));
+  return r.ok ? null : r.error;
 }
 
 /**
@@ -194,16 +204,12 @@ function _writeAll(root: string, entries: McpJsonEntries): void {
   }
 
   const f = _file(root);
-  let cfg: Record<string, unknown> = {};
-  if (fs.existsSync(f)) {
-    try { cfg = JSON.parse(fs.readFileSync(f, 'utf8')) as Record<string, unknown>; } catch { /* overwrite */ }
-  }
-  cfg.mcpServers = enabled;
-  const dir = path.dirname(f);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  // Refuse (ConfigParseError — nothing written) when .mcp.json exists but does
+  // not parse: starting fresh would silently drop every user server. A JSONC
+  // file (comments / trailing commas) is edited in place, comments kept.
   // .mcp.json can carry credentials of user entries (remote MCP Authorization
   // headers, stdio env) — write owner-only.
-  writeFileSecure(f, JSON.stringify(cfg, null, 2) + '\n');
+  updateJsonConfig(f, (cfg) => { cfg.mcpServers = enabled; }, { secure: true });
 
   const df = _disabledFile(root);
   if (Object.keys(disabled).length > 0) {
@@ -330,14 +336,23 @@ export function ensureProjectMcpServersPresent(
   return touched;
 }
 
-/** Replace every built-in entry with the supplied set, leaving user entries alone. */
-export function replaceProjectBuiltinMcp(root: string, builtins: McpJsonEntries): void {
+/**
+ * Replace every built-in entry with the supplied set, leaving user entries alone.
+ * A pre-existing USER entry (one not tagged `_meta.kind:'builtin'`) with a
+ * built-in's name — e.g. the user's own `pixel-office` — is NEVER overwritten:
+ * the built-in is skipped and its name returned in `skipped`.
+ */
+export function replaceProjectBuiltinMcp(root: string, builtins: McpJsonEntries): { skipped: string[] } {
+  const unparseable = projectMcpUnparseable(root);
+  if (unparseable) { throw new ConfigParseError(_file(root), unparseable); }
   const all = _readAll(root);
   for (const [name, e] of Object.entries(all)) {
     if (_isBuiltin(e)) delete all[name];
   }
+  const skipped: string[] = [];
   for (const [name, raw] of Object.entries(builtins)) {
     if (!raw || (typeof raw.command !== 'string' && !isRemoteMcp(raw))) continue;
+    if (all[name] && !_isBuiltin(all[name])) { skipped.push(name); continue; } // user-owned name
     const meta = { ...(raw._meta || {}), managedBy: 'autoaidev', name, kind: 'builtin' as const };
     all[name] = {
       ..._normalizeMcp(raw),
@@ -346,4 +361,5 @@ export function replaceProjectBuiltinMcp(root: string, builtins: McpJsonEntries)
     };
   }
   _writeAll(root, all);
+  return { skipped };
 }

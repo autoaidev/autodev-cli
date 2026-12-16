@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
+import { autodevNotesDir } from './core/attachedFolder';
 
 /** Generate a task ID like "task-2026-04-21-a3f9k2" */
 export function shortId(): string {
@@ -389,7 +390,8 @@ export function pruneTodoToArchive(todoPath: string, workspaceRoot: string): num
   fs.writeFileSync(todoPath, newTodo, 'utf8');
 
   // Append to DONE.md
-  const archivePath = path.join(workspaceRoot, 'DONE.md');
+  // `.autodev/DONE.md` in an attached folder (the user's own project).
+  const archivePath = path.join(autodevNotesDir(workspaceRoot), 'DONE.md');
   const date = new Date().toISOString().slice(0, 10);
   const heading = `\n## Archived ${date}\n\n`;
   const archiveBlock = heading + doneLines.join('\n') + '\n';
@@ -541,7 +543,7 @@ const _archiveCache = new Map<string, { key: string; ids: Set<string> }>();
  * cheap. Empty when there is no archive.
  */
 export function archivedTaskIds(root: string): Set<string> {
-  const file = path.join(path.resolve(root), 'DONE.md');
+  const file = path.join(autodevNotesDir(path.resolve(root)), 'DONE.md');
   let st: fs.Stats;
   try { st = fs.statSync(file); } catch { _archiveCache.delete(file); return new Set(); }
   const key = `${st.size}:${st.mtimeMs}`;

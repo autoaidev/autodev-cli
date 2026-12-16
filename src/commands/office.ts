@@ -6,7 +6,7 @@ import { Command } from 'commander';
 import { log } from '../logger';
 import { applyWsUrl } from '../connect';
 import { fetchJsonAuth, preflight } from '../core/officeAuth';
-import { applyLeaderFlag } from '../core/officeLeader';
+import { applyLeaderFlag, setOfficeLeader } from '../core/officeLeader';
 import { DEFAULT_BASE_URL, loadUserConfig } from '../core/userConfig';
 import { isUserStopped } from '../core/stopMarker';
 import { parseRosterResponse, planRosterChanges, type RosterAgent } from '../core/officeRoster';
@@ -101,9 +101,12 @@ export function officeCommand(program: Command): void {
     // so "no flag" can fall through to the office's stored preference.
     .option('--leader', 'Ensure the office has a team leader before spawning: keeps an existing one, else the server picks the best-suited agent or adds a dedicated Lead')
     .option('--no-leader', 'Don\'t add a team leader (an existing one is kept)')
+    // Change the leader at any time, then exit (nothing is spawned). Owner-only.
+    .option('--set-leader <agent>', 'Make this character the team leader (name, slug or id; case-insensitive) and exit')
+    .option('--clear-leader', 'Remove the team leader (the office then has none) and exit')
     .action(async (slug: string, opts: {
       url?: string; token?: string; baseDir?: string; provider?: string; model?: string; interval: string; watch: boolean;
-      leader?: boolean;
+      leader?: boolean; setLeader?: string; clearLeader?: boolean;
     }) => {
       // Flags (and their env defaults) win; otherwise fall back to the stored
       // `autodev login` config (~/.autodev/config.json), then the prod default URL.
@@ -113,6 +116,28 @@ export function officeCommand(program: Command): void {
       if (!token) {
         log.error('Not logged in. Run `autodev login` first, or pass --token=<pat_…> (and --url).');
         process.exit(1);
+      }
+
+      // --set-leader / --clear-leader: change the leader and exit — no workspace,
+      // no loops. Running loops are not restarted (the server tells them).
+      if (opts.setLeader !== undefined || opts.clearLeader) {
+        if (opts.setLeader !== undefined && opts.clearLeader) {
+          log.error('Use either --set-leader <agent> or --clear-leader, not both.');
+          process.exit(1);
+        }
+        if (opts.leader !== undefined) {
+          log.error('--leader / --no-leader apply when starting the office; don\'t combine them with --set-leader / --clear-leader.');
+          process.exit(1);
+        }
+        if (opts.setLeader !== undefined && !opts.setLeader.trim()) {
+          log.error('--set-leader needs a character name, slug or id.');
+          process.exit(1);
+        }
+        const r = await setOfficeLeader({
+          base, token, slug, target: opts.clearLeader ? null : String(opts.setLeader),
+          log: { success: (m) => log.success(m), warn: (m) => log.warn(m), gray: (m) => log.gray(m), error: (m) => log.error(m) },
+        });
+        process.exit(r.code);
       }
 
       const loc = resolveOfficeLocation(slug, {

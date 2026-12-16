@@ -23,6 +23,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn, execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import crypto from 'node:crypto';
 
 const TMPROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-att-'));
 const FAKE_HOME = path.join(TMPROOT, 'home');
@@ -276,15 +277,79 @@ const CLI = path.join(OUT, 'cli.js');
 /** Every file git can see (tracked + untracked-not-ignored). */
 const gitVisible = (repo) => git(repo, 'ls-files', '-co', '--exclude-standard', '-z').split('\0').filter(Boolean);
 
-async function e2e(variant /* 'tracked' | 'untracked' */) {
-  const T = dir(`e2e-${variant}`);
+function wsFrame(obj) {
+  const p = Buffer.from(JSON.stringify(obj));
+  const head = p.length < 126 ? Buffer.from([0x81, p.length])
+    : Buffer.from([0x81, 126, (p.length >> 8) & 0xff, p.length & 0xff]);
+  return Buffer.concat([head, p]);
+}
+
+/** A mock pixel-office: REST for `autodev office` + a WS that pushes `frames` once. */
+async function mockOffice({ agents, credsFor, frames = [] }) {
+  const TOKEN = 'pat_test_att';
+  const SLUG = 'team';
+  const srv = http.createServer((req, res) => {
+    const send = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (req.headers.authorization !== `Bearer ${TOKEN}`) { return send(401, { message: 'Unauthenticated.' }); }
+    const p = new URL(req.url, 'http://x').pathname;
+    if (p === '/api/offices') { return send(200, { success: true, data: [{ slug: SLUG }] }); }
+    if (p === '/api/user') { return send(200, { name: 'Tester' }); }
+    if (p === `/api/offices/${SLUG}`) { return send(200, { success: true, data: { office: { slug: SLUG } } }); }
+    if (p === `/api/offices/${SLUG}/agents`) { return send(200, { success: true, data: agents }); }
+    const m = p.match(new RegExp(`^/api/offices/${SLUG}/agents/([^/]+)/credentials$`));
+    if (m) { return send(200, { success: true, data: { wsUrl: `ws://${req.headers.host}/ws?token=agt_${credsFor(m[1])}_secret&endpoint=${credsFor(m[1])}` } }); }
+    return send(404, { message: 'Not Found' });
+  });
+  const ws = { upgrades: 0, sockets: [] };
+  srv.on('upgrade', (req, sock) => {
+    sock.on('error', () => {});
+    ws.sockets.push(sock);
+    ws.upgrades++;
+    const accept = crypto.createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    if (ws.upgrades === 1) { setTimeout(() => { for (const f of frames) { try { sock.write(wsFrame(f)); } catch { /* */ } } }, 1500); }
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const close = () => new Promise((r) => {
+    for (const k of ws.sockets) { try { k.destroy(); } catch { /* */ } }
+    srv.closeAllConnections?.();
+    srv.close(() => r());
+    setTimeout(r, 2000).unref?.();
+  });
+  return { srv, ws, close, base: `http://127.0.0.1:${srv.address().port}`, TOKEN, SLUG };
+}
+
+const clean = (t) => t.replace(/\x1b\[[0-9;]*m/g, '').replace(/agt_[A-Za-z0-9_]+/g, 'agt_***');
+
+function officeEnv(HOME) {
+  const env = { ...process.env, HOME, USERPROFILE: HOME, NO_COLOR: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+  for (const k of ['AUTODEV_SERVER_URL', 'AUTODEV_OFFICE_TOKEN', 'AUTODEV_PAT', 'AUTODEV_WORKSPACE_ROOT', 'AUTODEV_EXIT_WITH_PARENT', 'AUTODEV_LOOP_ROOT', 'AUTODEV_ATTACHED', 'OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR']) { delete env[k]; }
+  return env;
+}
+
+async function stopChild(sup) {
+  sup.kill('SIGINT');
+  await Promise.race([new Promise((r) => sup.once('exit', r)), sleep(10000)]);
+  if (sup.exitCode === null && sup.signalCode === null) { sup.kill('SIGKILL'); }
+}
+
+/**
+ * variant: 'tracked' | 'untracked' (.mcp.json committed or not);
+ * mono: the attached folder is packages/app inside a parent repo.
+ * Every run also receives an office `mcp_update` frame (mcpUpdateEnabled on, as
+ * the app seeds it) carrying a Bearer remote entry.
+ */
+async function e2e(variant, { mono = false } = {}) {
+  const label = `${variant}${mono ? ', monorepo package' : ''}`;
+  const T = dir(`e2e-${variant}${mono ? '-mono' : ''}`);
   const HOME = path.join(T, 'home');
   fs.mkdirSync(path.join(HOME, '.autodev'), { recursive: true });
-  const repo = path.join(T, 'repo');
-  fs.mkdirSync(repo);
-  git(repo, 'init', '-q');
-  git(repo, 'config', 'user.email', 't@example.test');
-  git(repo, 'config', 'user.name', 'T');
+  const top = path.join(T, 'repo');
+  const repo = mono ? path.join(top, 'packages', 'app') : top; // the ATTACHED folder
+  fs.mkdirSync(repo, { recursive: true });
+  git(top, 'init', '-q');
+  git(top, 'config', 'user.email', 't@example.test');
+  git(top, 'config', 'user.name', 'T');
   const USER_FILES = {
     'CLAUDE.md': '# Project rules\n\nUse tabs.\n',
     'AGENTS.md': '# Agents\n\nBe careful.\n',
@@ -295,93 +360,85 @@ async function e2e(variant /* 'tracked' | 'untracked' */) {
     'src/app.js': 'console.log(1)\n',
   };
   for (const [f, s] of Object.entries(USER_FILES)) { write(path.join(repo, f), s); }
+  if (mono) { write(path.join(top, 'package.json'), '{ "private": true, "workspaces": ["packages/*"] }\n'); }
   // The untracked variant simulates the app's key-less `pixel-office-<slug>` entry.
   const mcpText = variant === 'untracked'
     ? JSONC_MCP.replace('"remote-docs"', '"pixel-office-alice": { "command": "/home/u/.autodev/bin/autodev", "args": ["mcp-operate", "/x"] },\n    "remote-docs"')
     : JSONC_MCP;
   write(path.join(repo, '.mcp.json'), mcpText);
-  git(repo, 'add', '-A');
-  if (variant === 'untracked') { git(repo, 'rm', '-q', '--cached', '.mcp.json'); }
-  git(repo, 'commit', '-q', '-m', 'init');
-  const tracked = git(repo, 'ls-files', '-z').split('\0').filter(Boolean);
-  const snapshot = Object.fromEntries([...tracked, '.mcp.json'].map((f) => [f, fs.readFileSync(path.join(repo, f))]));
-  const statusBefore = git(repo, 'status', '--porcelain');
-  // A queued task for the LOOP (its own queue: .autodev/TODO.md).
+  const relTop = (f) => path.relative(top, path.join(repo, f)).split(path.sep).join('/');
+  git(top, 'add', '-A');
+  if (variant === 'untracked') { git(top, 'rm', '-q', '--cached', relTop('.mcp.json')); }
+  git(top, 'commit', '-q', '-m', 'init');
+  const tracked = git(top, 'ls-files', '-z').split('\0').filter(Boolean);
+  const snapshot = Object.fromEntries([...tracked, relTop('.mcp.json')].map((f) => [f, fs.readFileSync(path.join(top, f))]));
+  const statusBefore = git(top, 'status', '--porcelain');
+  // The app seeds the folder's settings (mcpUpdateEnabled ON) and a queued task
+  // for the LOOP (its own queue: .autodev/TODO.md).
+  write(path.join(repo, '.autodev', 'settings.json'), JSON.stringify({ attachedFolder: true, gitIgnoreMode: 'exclude', mcpUpdateEnabled: true }, null, 2));
   write(path.join(repo, '.autodev', 'TODO.md'), '# TODO\n\n- [ ] run `true` in the shell\n');
 
-  const SLUG = 'team';
-  const TOKEN = 'pat_test_att';
   const A = { id: 'a1', slug: 'alice', name: 'Alice', isConnected: false };
   fs.writeFileSync(path.join(HOME, '.autodev', 'character-folders.json'), JSON.stringify({
     version: 1, offices: { team: { a1: { path: repo, slug: 'alice', gitExclude: true } } },
   }));
-  const srv = http.createServer((req, res) => {
-    const send = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
-    if (req.headers.authorization !== `Bearer ${TOKEN}`) { return send(401, { message: 'Unauthenticated.' }); }
-    const p = new URL(req.url, 'http://x').pathname;
-    if (p === '/api/offices') { return send(200, { success: true, data: [{ slug: SLUG }] }); }
-    if (p === '/api/user') { return send(200, { name: 'Tester' }); }
-    if (p === `/api/offices/${SLUG}`) { return send(200, { success: true, data: { office: { slug: SLUG } } }); }
-    if (p === `/api/offices/${SLUG}/agents`) { return send(200, { success: true, data: [A] }); }
-    if (p === `/api/offices/${SLUG}/agents/a1/credentials`) {
-      return send(200, { success: true, data: { wsUrl: `ws://${req.headers.host}/ws?token=agt_e2e_secret_value&endpoint=alice` } });
-    }
-    return send(404, { message: 'Not Found' });
+  const office = await mockOffice({
+    agents: [A], credsFor: () => 'alice',
+    frames: [{ type: 'mcp_update', mcpServers: { 'synthetic-mem': { type: 'http', url: 'https://mem.example.test/mcp', headers: { Authorization: 'Bearer fake-bearer-value' } } } }],
   });
-  srv.on('upgrade', (_req, sock) => { sock.on('error', () => {}); sock.end('HTTP/1.1 404 Not Found\r\n\r\n'); });
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  const base = `http://127.0.0.1:${srv.address().port}`;
-  const env = { ...process.env, HOME, USERPROFILE: HOME, NO_COLOR: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
-  for (const k of ['AUTODEV_SERVER_URL', 'AUTODEV_OFFICE_TOKEN', 'AUTODEV_PAT', 'AUTODEV_WORKSPACE_ROOT', 'AUTODEV_EXIT_WITH_PARENT', 'AUTODEV_LOOP_ROOT', 'OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR']) { delete env[k]; }
-  const sup = spawn(process.execPath, [CLI, 'office', SLUG, '--url', base, '--token', TOKEN,
-    '--base-dir', path.join(T, 'office'), '-p', 'dummy', '--no-watch'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const sup = spawn(process.execPath, [CLI, 'office', office.SLUG, '--url', office.base, '--token', office.TOKEN,
+    '--base-dir', path.join(T, 'office'), '-p', 'dummy', '--no-watch'], { env: officeEnv(HOME), stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   sup.stdout.on('data', (d) => { out += d; });
   sup.stderr.on('data', (d) => { out += d; });
   const msgs = path.join(repo, '.autodev', 'messages');
+  const remote = path.join(repo, '.autodev', 'mcp-remote.json');
   try {
     await waitFor(() => fs.existsSync(msgs) && fs.readdirSync(msgs).some((f) => f.startsWith('temp_')), 45000,
-      `a dummy turn in the attached folder (${variant})`);
-    await sleep(2500); // let the turn finish + the loop settle
+      `a dummy turn in the attached folder (${label})`);
+    await waitFor(() => fs.existsSync(remote), 20000, `the mcp_update frame handled (${label})`);
+    await sleep(2500); // let the turn / restart settle
   } finally {
-    sup.kill('SIGINT');
-    await Promise.race([new Promise((r) => sup.once('exit', r)), sleep(10000)]);
-    if (sup.exitCode === null && sup.signalCode === null) { sup.kill('SIGKILL'); }
-    await new Promise((r) => srv.close(r));
+    await stopChild(sup);
+    await office.close();
   }
 
-  await ok(`e2e(${variant}): bound + ran IN the folder, attached mode recorded, no auto-start`, () => {
+  await ok(`e2e(${label}): bound + ran IN the folder, attached mode recorded, no auto-start`, () => {
     const s = JSON.parse(read(path.join(repo, '.autodev', 'settings.json')));
     assert.equal(s.attachedFolder, true);
     assert.equal(s.gitIgnoreMode, 'exclude');
     assert.equal(s.autoStartLoop, false, 'M6: never auto-start in an attached folder');
     assert.ok(/its own folder/.test(out.replace(/\x1b\[[0-9;]*m/g, '')), 'office output');
   });
-  await ok(`e2e(${variant}): every tracked user file (and .mcp.json) byte-identical`, () => {
+  await ok(`e2e(${label}): every tracked user file (and .mcp.json) byte-identical — also after an office mcp_update`, () => {
     for (const [f, buf] of Object.entries(snapshot)) {
-      assert.ok(fs.readFileSync(path.join(repo, f)).equals(buf), `${f} changed`);
+      assert.ok(fs.readFileSync(path.join(top, f)).equals(buf), `${f} changed`);
     }
-    assert.equal(git(repo, 'status', '--porcelain'), statusBefore, 'git status changed');
+    assert.equal(git(top, 'status', '--porcelain'), statusBefore, 'git status changed');
+    const pushed = JSON.parse(read(remote)).mcpServers;
+    assert.ok(pushed['synthetic-mem'], 'mcp_update stored in .autodev/mcp-remote.json');
+    assert.ok(JSON.parse(read(path.join(repo, '.autodev', 'claude-mcp.json'))).mcpServers['synthetic-mem'], 'the loop gets the pushed server');
   });
-  await ok(`e2e(${variant}): the user's TODO.md was not consumed; the loop used .autodev/TODO.md`, () => {
+  await ok(`e2e(${label}): the user's TODO.md was not consumed; the loop used .autodev/TODO.md`, () => {
     assert.equal(read(path.join(repo, 'TODO.md')), USER_FILES['TODO.md']);
     const combined = fs.readdirSync(msgs).filter((f) => f.startsWith('temp_')).map((f) => read(path.join(msgs, f))).join('\n');
     assert.ok(combined.includes(path.join(repo, '.autodev', 'TODO.md')), 'task points at .autodev/TODO.md');
     assert.ok(!combined.includes('user task one'), 'user TODO item dispatched');
     assert.ok(combined.includes('Attached folder — low-footprint rules'), 'per-turn rules delivered');
   });
-  await ok(`e2e(${variant}): no agent key in any git-visible file; nothing new outside .autodev/`, () => {
-    const visible = gitVisible(repo);
-    const leaks = visible.filter((f) => { try { return read(path.join(repo, f)).includes('agt_'); } catch { return false; } });
-    assert.equal(leaks.length, 0, `git-visible files holding an agent key: ${leaks.join(', ')}`);
-    assert.ok(!visible.some((f) => f.startsWith('.autodev/')), '.autodev/ is git-visible');
+  await ok(`e2e(${label}): no agent key or pushed bearer in any git-visible file; nothing new outside .autodev/`, () => {
+    const visible = git(top, 'ls-files', '-co', '--exclude-standard', '-z').split('\0').filter(Boolean);
+    const leaks = visible.filter((f) => { try { const t = read(path.join(top, f)); return t.includes('agt_') || t.includes('fake-bearer-value'); } catch { return false; } });
+    assert.equal(leaks.length, 0, `git-visible files holding a secret: ${leaks.join(', ')}`);
+    assert.ok(!visible.some((f) => f.split('/').includes('.autodev')), '.autodev/ is git-visible');
     const created = visible.filter((f) => !(f in snapshot));
     assert.deepEqual(created, [], `new git-visible files: ${created.join(', ')}`);
-    assert.ok(read(path.join(repo, '.git', 'info', 'exclude')).includes('.autodev/'));
+    const exclude = read(path.join(top, '.git', 'info', 'exclude'));
+    assert.ok(exclude.includes(mono ? '/packages/app/.autodev/' : '.autodev/'), 'anchored exclude');
     // The key is where it belongs (owner-only, excluded): asserted as a boolean.
     assert.equal(read(path.join(repo, '.autodev', 'settings.json')).includes('agt_'), true);
   });
-  await ok(`e2e(${variant}): no repo/global provider config written; one office connection for the loop`, () => {
+  await ok(`e2e(${label}): no repo/global provider config written; one office connection for the loop`, () => {
     for (const f of ['.vscode/mcp.json', 'opencode.json', '.grok/config.toml', '.claude/settings.local.json', 'SOUL.md', 'DONE.md', '.opencode', '.github']) {
       assert.ok(!fs.existsSync(path.join(repo, f)), `${f} created in the repo`);
     }
@@ -397,9 +454,67 @@ async function e2e(variant /* 'tracked' | 'untracked' */) {
   });
 }
 
+// ── `autodev office`: session mode, corrupt mapping, fail-closed exclude ──
+async function officePlacement() {
+  const T = dir('office-place');
+  const HOME = path.join(T, 'home');
+  fs.mkdirSync(path.join(HOME, '.autodev'), { recursive: true });
+  const mk = (name) => { const d = path.join(T, name); fs.mkdirSync(d); git(d, 'init', '-q'); return d; };
+  const sessionDir = mk('session-proj');
+  const trackedDir = mk('tracked-autodev');
+  // A repo that COMMITS .autodev/settings.json: git can never ignore it → fail closed.
+  write(path.join(trackedDir, '.autodev', 'settings.json'), '{ "note": "committed" }\n');
+  git(trackedDir, 'add', '-A');
+  git(trackedDir, '-c', 'user.email=t@e', '-c', 'user.name=T', 'commit', '-qm', 'i');
+  const agents = [
+    { id: 's1', slug: 'sam', name: 'Sam', isConnected: false },
+    { id: 't1', slug: 'tia', name: 'Tia', isConnected: false },
+  ];
+  const cf = path.join(HOME, '.autodev', 'character-folders.json');
+  const run = async () => {
+    const office = await mockOffice({ agents, credsFor: (id) => (id === 's1' ? 'sam' : 'tia') });
+    const sup = spawn(process.execPath, [CLI, 'office', office.SLUG, '--url', office.base, '--token', office.TOKEN,
+      '--base-dir', path.join(T, 'office'), '-p', 'dummy', '--no-watch'], { env: officeEnv(HOME), stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    sup.stdout.on('data', (d) => { out += d; });
+    sup.stderr.on('data', (d) => { out += d; });
+    await Promise.race([new Promise((r) => sup.once('exit', r)), sleep(20000)]);
+    if (sup.exitCode === null && sup.signalCode === null) { await stopChild(sup); }
+    await office.close();
+    return out.replace(/\x1b\[[0-9;]*m/g, '');
+  };
+
+  fs.writeFileSync(cf, JSON.stringify({ version: 1, offices: { team: {
+    s1: { path: sessionDir, slug: 'sam', mode: 'session' },
+    t1: { path: trackedDir, slug: 'tia' },
+  } } }));
+  const out1 = await run();
+  await ok('office: a mode:"session" character gets NO loop (logged once), and no default-folder fallback', () => {
+    assert.ok(out1.includes(`Sam is operated by your own session in ${sessionDir} — no loop started`), out1);
+    assert.ok(!fs.existsSync(path.join(sessionDir, '.autodev')), 'nothing written into the session folder');
+    assert.ok(!fs.existsSync(path.join(T, 'office', 'sam')), 'no default folder');
+    assert.ok(!/▶ .*Sam/.test(out1));
+  });
+  await ok('office: fail closed — a folder whose .autodev/ git tracks is refused, the key never written', () => {
+    assert.ok(/Tia: not started — git tracks files under \.autodev\//.test(out1), out1);
+    assert.equal(read(path.join(trackedDir, '.autodev', 'settings.json')), '{ "note": "committed" }\n');
+    assert.ok(!fs.existsSync(path.join(T, 'office', 'tia')));
+  });
+
+  fs.writeFileSync(cf, '{ "version": 1, "offices": { broken');
+  const out2 = await run();
+  await ok('office: corrupt character-folders.json → nobody is placed (never the default folder)', () => {
+    assert.ok(/Sam: not started — .*character-folders\.json can't be read/.test(out2), out2);
+    assert.ok(/Tia: not started — .*character-folders\.json can't be read/.test(out2), out2);
+    assert.ok(!fs.existsSync(path.join(T, 'office', 'sam')) && !fs.existsSync(path.join(T, 'office', 'tia')), 'no default folders');
+  });
+}
+
 try {
   await e2e('tracked');
   await e2e('untracked');
+  await e2e('tracked', { mono: true });
+  await officePlacement();
 } finally {
   try { fs.rmSync(TMPROOT, { recursive: true, force: true }); } catch { /* */ }
 }

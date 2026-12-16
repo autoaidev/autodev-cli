@@ -43,7 +43,8 @@ import * as crypto from 'crypto';
 import * as readline from 'readline';
 import * as child_process from 'child_process';
 import { randomUUID } from 'crypto';
-import { ensureGrokTrustAt } from './trustStore';
+import { ensureGrokTrustAt, isGrokTrustedAt } from './trustStore';
+import { grokAttachedAcpMcpServers, isAttachedRoot } from '../../core/attachedFolder';
 import { eventTypeFor } from '../../hookEventNormalizer';
 import { recordHookEvent } from '../../core/hookSink';
 import { RateLimitDetector } from '../../rateLimit';
@@ -609,10 +610,18 @@ function launchSession(root: string, sessionId: string, resume: boolean, model: 
     // block on an exclusive rollback-journal lock (a cause of startup crashes).
     ensureGrokSessionDbWal(log);
     // Kill the one-time project-directory picker before it can block the turn.
-    ensureGrokPickerDisabled(log);
+    // Attached folder (the user's own project): never change the user's own
+    // grok config — no picker opt-out in ~/.grok/config.toml, no trust entry in
+    // ~/.grok/trusted_folders.toml (that would also skip the trust prompt for
+    // THEIR grok sessions). An untrusted folder is reported instead.
+    const attached = isAttachedRoot(root);
+    if (!attached) { ensureGrokPickerDisabled(log); }
     // Trust the workspace dir so grok skips its "Do you trust this directory?"
     // gate (a first-run-only prompt that otherwise kills the turn — see fn doc).
-    ensureGrokDirTrusted(root, log);
+    if (!attached) { ensureGrokDirTrusted(root, log); }
+    else if (!isGrokTrustedAt(path.join(os.homedir(), '.grok', 'trusted_folders.toml'), root)) {
+      log(`Grok TUI: ⚠ ${root} is your own folder and grok doesn't trust it yet — AutoDev won't change your grok trust settings, so grok's "trust this folder?" prompt may end the turn. Run \`grok\` in that folder once and trust it, or use another runner (grok-acp / claude).`);
+    }
     // Pre-create grok's per-session dir + an empty transcript for a NEW session so
     // grok doesn't have to mkdir it (and register it in the shared
     // ~/.grok/sessions/session_search.sqlite index) during startup — that
@@ -2136,7 +2145,12 @@ function getOrCreateAcpSession(
   // fallback — disk-latest can resume the WRONG session (a stray/newer dir). Use
   // disk-latest ONLY when there is no persisted id.
   const seedId = getSessionId(root, providerId) || resolvedSessionId || getGrokLatestSessionId(root) || undefined;
-  sess = new GrokAcpSession({ root, model, bin: GROK_BIN, hooks: makeAcpHooks(root, log), initialSessionId: seedId });
+  // Attached folder with no office entry grok can find itself (a TRACKED
+  // .mcp.json the app didn't write to): hand the loop's office bridge to THIS
+  // session via ACP `mcpServers` — per process, nothing written for the user.
+  const mcpServers = grokAttachedAcpMcpServers(root);
+  if (mcpServers.length) { log('Grok ACP: attached folder — passing the office MCP server to this session (ACP mcpServers)'); }
+  sess = new GrokAcpSession({ root, model, bin: GROK_BIN, hooks: makeAcpHooks(root, log), initialSessionId: seedId, mcpServers });
   _acpSessions.set(root, sess);
   return sess;
 }

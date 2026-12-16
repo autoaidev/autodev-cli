@@ -245,6 +245,8 @@ export class AcpSession {
    *  the leader's memory. Default false ⇒ the pre-1.4.193 session/load path is
    *  used byte-for-byte (zero behaviour change when leader mode is off). */
   private readonly _attachWithoutLoad: boolean;
+  /** ACP session/new|load `mcpServers` (see constructor). */
+  private readonly _mcpServers: unknown[];
 
   private child: child_process.ChildProcess | null = null;
   private buf = '';
@@ -317,6 +319,9 @@ export class AcpSession {
     root: string; model?: string; bin: string; hooks: AcpHostHooks;
     spec: AcpLaunchSpec; initialSessionId?: string; extraArgs?: string[];
     extraEnv?: Record<string, string>; attachWithoutLoad?: boolean;
+    /** ACP `mcpServers` for session/new + session/load (default []). A
+     *  session/new the agent rejects WITH servers is retried once without. */
+    mcpServers?: unknown[];
   }) {
     this.root = opts.root;
     this.model = opts.model;
@@ -328,6 +333,7 @@ export class AcpSession {
     this.extraArgs = opts.extraArgs ?? [];
     this.extraEnv = opts.extraEnv ?? {};
     this._attachWithoutLoad = opts.attachWithoutLoad ?? false;
+    this._mcpServers = Array.isArray(opts.mcpServers) ? opts.mcpServers : [];
   }
 
   /** ACTIVITY-BASED watchdog IDLE window (ms). The per-turn watchdog is RESET on
@@ -506,7 +512,7 @@ export class AcpSession {
       // reload restores context QUIETLY (no re-spammed historical narration/tools).
       this._loading = true;
       try {
-        const r = await this._request('session/load', { sessionId: want, cwd: this.root, mcpServers: [] });
+        const r = await this._request('session/load', { sessionId: want, cwd: this.root, mcpServers: this._mcpServers });
         if (!r.error) {
           this._sessionId = want;
           // A restored session's FIRST turn gets the short resume-first-activity
@@ -524,7 +530,11 @@ export class AcpSession {
       }
     }
     if (!this._sessionId) {
-      const sn = await this._request('session/new', { cwd: this.root, mcpServers: [] });
+      let sn = await this._request('session/new', { cwd: this.root, mcpServers: this._mcpServers });
+      if (sn.error && this._mcpServers.length > 0) {
+        this.hooks.log(`ACP: session/new rejected the ${this._mcpServers.length} extra MCP server(s) (${sn.error.message ?? 'error'}) — retrying without them`);
+        sn = await this._request('session/new', { cwd: this.root, mcpServers: [] });
+      }
       const sid = (sn.result as { sessionId?: string } | undefined)?.sessionId;
       if (!sid) {
         const em = sn.error?.message ? ` (${sn.error.message})` : '';

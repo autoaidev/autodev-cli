@@ -74,6 +74,7 @@ export class GrokAcpSession extends AcpSession {
     hooks: import('../acp/AcpSession').AcpHostHooks;
     initialSessionId?: string; extraArgs?: string[];
     leaderSocket?: string; attachWithoutLoad?: boolean;
+    mcpServers?: unknown[];
   }) {
     const spec = opts.leaderSocket ? grokLeaderClientSpec(opts.leaderSocket) : GROK_ACP_SPEC;
     super({ ...opts, spec, attachWithoutLoad: opts.attachWithoutLoad });

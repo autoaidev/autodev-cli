@@ -50,6 +50,11 @@ function _skillsMediaDir(): string {
   return candidates[0];
 }
 
+/** The bundled `media/skills/<name>/SKILL.md` content, or null when there is none. */
+export function bundledSkillContent(name: string): string | null {
+  try { return fs.readFileSync(path.join(_skillsMediaDir(), name, 'SKILL.md'), 'utf8'); } catch { return null; }
+}
+
 /** Strip every existing `<!-- AUTODEV:mcp-protocol:*:begin -->...end -->` block. */
 function _stripAllProtocolBlocks(body: string): string {
   // Greedy-safe non-greedy match across newlines

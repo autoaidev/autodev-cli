@@ -46,10 +46,11 @@ import { WebhookPoller } from './webhookPoller';
 import { EmailTaskPoller } from './emailPoller';
 import { resolveConfiguredModel } from './core/modelInfo';
 import { applyRuntimeModel } from './core/runnerDefaults';
-import { loadProjectUserMcp, saveProjectUserMcp, sanitizeRemoteMcpEntries } from './core/projectMcp';
+import { loadProjectUserMcp, saveProjectUserMcp, saveAttachedRemoteMcp, sanitizeRemoteMcpEntries } from './core/projectMcp';
 import { sanitizeRemoteSkills, saveProjectSkills, foldSkillsIntoProfile, providerConsumesSkills } from './core/projectSkills';
 import { applySkillsToSoul } from './connect';
 import { isAttachedRoot, resolveTodoPath } from './core/attachedFolder';
+import { updateJsonConfig } from './core/jsoncFile';
 import { attachedFolderReminder } from './messageBuilder';
 import { areAttachedHooksInstalled, installAttachedHooks } from './hooksManager';
 import { decideProfileInclusion, loadProfileTurns, saveProfileTurns, resetProfileTurns, DEFAULT_PROFILE_EVERY_N } from './core/profileCadence';
@@ -1459,10 +1460,16 @@ export class TaskLoopRunner implements LoopControl {
       return;
     }
     try {
-      saveProjectUserMcp(root, safe);
+      // Attached folder (the user's own project): never the repo's .mcp.json —
+      // the entries go to .autodev/mcp-remote.json, and only the loop's own
+      // per-process MCP config (under .autodev/) picks them up.
+      const attached = isAttachedRoot(root);
+      if (attached) { saveAttachedRemoteMcp(root, safe); } else { saveProjectUserMcp(root, safe); }
       ConfigManager.syncProjectMcpServers(root, (m) => this._cb?.log(m));
       void ConfigManager.reportProjectMcp(root, (m) => this._cb?.log(m));
-      this._cb?.log('✅ MCP config synced to .mcp.json, opencode.json, .vscode/mcp.json — restarting loop…');
+      this._cb?.log(attached
+        ? '✅ MCP config saved to .autodev/mcp-remote.json (attached folder — your .mcp.json is untouched) — restarting loop…'
+        : '✅ MCP config synced to .mcp.json, opencode.json, .vscode/mcp.json — restarting loop…');
     } catch (err) {
       this._cb?.log(`⚠️ MCP update failed: ${err instanceof Error ? err.message : String(err)}`);
       return;
@@ -1495,7 +1502,9 @@ export class TaskLoopRunner implements LoopControl {
     try {
       // Full-replace: writes the safe set and prunes previously-synced skills
       // that are gone (even when `safe` is empty — that clears them all).
-      const { written, removed } = saveProjectSkills(root, safe);
+      const { written, removed, skipped, adopted } = saveProjectSkills(root, safe);
+      if (adopted.length) { this._cb?.log(`🧩 adopted ${adopted.length} existing skill(s) identical to the office/bundled version: ${adopted.join(', ')}`); }
+      if (skipped.length) { this._cb?.log(`⚠️ skipped ${skipped.length} office skill(s) — a different skill with that name already exists (yours is never overwritten; see .autodev/warnings.json): ${skipped.join(', ')}`); }
       // Non-Claude providers can't load SKILL.md — fold a prose block into AGENTS.md.
       if (!providerConsumesSkills(this._settings?.provider)) {
         foldSkillsIntoProfile(root, safe);
@@ -1559,6 +1568,10 @@ export class TaskLoopRunner implements LoopControl {
       this._cb?.log('🔒 export_request ignored — exportEnabled is off (set it in .autodev/settings.json to allow)');
       return;
     }
+    if (root && isAttachedRoot(root)) {
+      this._cb?.log('🔒 export_request refused — this is an attached folder (your own project); its files are never uploaded');
+      return;
+    }
     if (!root || !settings?.serverBaseUrl || !settings?.serverApiKey) {
       this._cb?.log('⚠️ export_request ignored — serverBaseUrl/serverApiKey not configured');
       return;
@@ -1587,6 +1600,10 @@ export class TaskLoopRunner implements LoopControl {
     // unless explicitly enabled, mirroring mcpUpdateEnabled / enableFileBrowser.
     if (!settings?.exportEnabled) {
       this._cb?.log('🔒 restore_request ignored — exportEnabled is off (set it in .autodev/settings.json to allow)');
+      return;
+    }
+    if (root && isAttachedRoot(root)) {
+      this._cb?.log('🔒 restore_request refused — this is an attached folder (your own project); a restore would overwrite your files');
       return;
     }
     if (!root || !settings?.serverApiKey) {
@@ -1619,17 +1636,25 @@ export class TaskLoopRunner implements LoopControl {
   private _handleExportConfig(exportEnabled: boolean, exportDailyBackup: boolean, agentId: string): void {
     const root = this._workspaceRoot;
     if (!root) return;
+    // Attached folder (the user's own project): export/restore are refused, so
+    // the office can never switch them on remotely here.
+    if (isAttachedRoot(root) && (exportEnabled || exportDailyBackup)) {
+      this._cb?.log('🔒 export_config ignored — backups are disabled in an attached folder (your own project)');
+      exportEnabled = false;
+      exportDailyBackup = false;
+    }
     try {
       const { loadSettingsForRoot: load, settingsWritePath } = require('./core/settingsLoader') as typeof import('./core/settingsLoader');
-      const { writeFileSecure } = require('./core/secureFile') as typeof import('./core/secureFile');
       const current = load(root);
       if (current.exportEnabled === exportEnabled && current.exportDailyBackup === exportDailyBackup && (!agentId || current.agentId === agentId)) return;
-      current.exportEnabled     = exportEnabled;
-      current.exportDailyBackup = exportDailyBackup;
-      if (agentId) current.agentId = agentId;
-      fs.mkdirSync(path.join(root, '.autodev'), { recursive: true });
+      // Merge ONLY these keys (never a full-defaults dump), and refuse — write
+      // nothing — when settings.json does not parse (updateJsonConfig throws).
       // settings.json holds serverApiKey + the wsUrl token — write owner-only.
-      writeFileSecure(settingsWritePath(root), JSON.stringify(current, null, 2));
+      updateJsonConfig(settingsWritePath(root), (cfg) => {
+        cfg['exportEnabled'] = exportEnabled;
+        cfg['exportDailyBackup'] = exportDailyBackup;
+        if (agentId) { cfg['agentId'] = agentId; }
+      }, { secure: true, warnRoot: root });
       this._cb?.log(`⚙️ Export config updated: enabled=${exportEnabled}, dailyBackup=${exportDailyBackup}`);
     } catch (err) {
       this._cb?.log(`⚠️ export_config write failed: ${err instanceof Error ? err.message : String(err)}`);

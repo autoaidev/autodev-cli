@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Command } from 'commander';
 import { log } from '../logger';
-import { loadSettingsForRoot } from '../core/settingsLoader';
+import { loadSettingsForRoot, assertSettingsWritable } from '../core/settingsLoader';
 import { writeFileSecure } from '../core/secureFile';
 import { saveSessionId } from '../sessionState';
 import { ProviderId, PROVIDERS } from '../providers';
@@ -22,6 +22,7 @@ export function resumeCommand(program: Command): void {
       }
       settings.provider = provider;
       settings.resumeSession = true;
+      assertSettingsWritable(cwd);
       const file = path.join(cwd, '.autodev', 'settings.json');
       fs.mkdirSync(path.dirname(file), { recursive: true });
       // settings.json holds serverApiKey + the wsUrl token — write owner-only.

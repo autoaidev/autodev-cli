@@ -48,6 +48,13 @@ function logMethod(m) {
 function handle(msg) {
   if (msg.method) logMethod(msg.method);
   if (msg.method === 'initialize') { reply(msg.id, { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { list: {}, resume: {} } } }); return; }
+  if (msg.method === 'session/new' || msg.method === 'session/load') {
+    // Optional: record the params (mcpServers tests) / reject extra MCP servers.
+    if (process.env.FAKE_ACP_PARAMS_LOG) { try { fsAppend(process.env.FAKE_ACP_PARAMS_LOG, JSON.stringify({ method: msg.method, params: msg.params }) + '\n'); } catch { /* ignore */ } }
+    if (msg.method === 'session/new' && process.env.FAKE_ACP_REJECT_MCP === '1' && (msg.params?.mcpServers ?? []).length > 0) {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'mcpServers not supported' } }); return;
+    }
+  }
   if (msg.method === 'session/new') { reply(msg.id, { sessionId: 'fake-1' }); return; }
   if (msg.method === 'session/list') {
     // Leader-style: report the warm session so attach-without-load can verify it.

@@ -4,6 +4,8 @@ import { Command } from 'commander';
 import { log } from '../logger';
 import { parseTodo, countRemaining, Task } from '../todo';
 import { loadSettingsForRoot } from '../core/settingsLoader';
+import { resolveTodoPath } from '../core/attachedFolder';
+import { readWarnings } from '../core/warnings';
 
 export function statusCommand(program: Command): void {
   program
@@ -13,9 +15,16 @@ export function statusCommand(program: Command): void {
     .action((workspacePath: string | undefined, opts: { all: boolean }) => {
       const cwd      = workspacePath ? path.resolve(workspacePath) : process.cwd();
       const settings = loadSettingsForRoot(cwd);
-      const todoFile = settings.todoPath
-        ? path.resolve(cwd, settings.todoPath)
-        : path.join(cwd, 'TODO.md');
+      const todoFile = resolveTodoPath(cwd, settings.todoPath);
+
+      // Problems AutoDev recorded for the user (.autodev/warnings.json) — shown
+      // first, and even when there is no TODO file yet.
+      const warnings = readWarnings(cwd);
+      if (warnings.length > 0) {
+        log.warn(`⚠ ${warnings.length} warning${warnings.length === 1 ? '' : 's'} (.autodev/warnings.json):`);
+        for (const w of warnings) { log.warn(`   • [${w.code}] ${w.message}`); }
+        log.plain('');
+      }
 
       if (!fs.existsSync(todoFile)) {
         log.error(`No TODO.md found at ${todoFile}`);

@@ -558,7 +558,7 @@ export function markExplicitSetting(root: string, key: string): void {
       return;
     }
     // Refuses an unparseable file (never rewrites it from `{}`).
-    updateJsonConfig(settingsWritePath(root), (cfg) => { cfg[EXPLICIT_SETTINGS_MARKER] = [...cur, key]; }, { secure: true });
+    updateJsonConfig(settingsWritePath(root), (cfg) => { cfg[EXPLICIT_SETTINGS_MARKER] = [...cur, key]; }, { secure: true, warnRoot: root });
   } catch { /* best effort */ }
 }
 
@@ -694,7 +694,7 @@ export function mergeSettingsForRoot(root: string, partial: Record<string, unkno
     } else {
       // Refuses (writes nothing) when the file exists but does not parse — a
       // corrupt settings.json is never replaced by just `partial` (B1).
-      updateJsonConfig(writePath, (cfg) => { Object.assign(cfg, partial); }, { secure: true });
+      updateJsonConfig(writePath, (cfg) => { Object.assign(cfg, partial); }, { secure: true, warnRoot: root });
     }
   } catch (e) {
     // Never throw out of a frame handler — a failed persist just means the
@@ -736,4 +736,17 @@ export function whitelistRemoteSettingsUpdate(
     }
   }
   return out;
+}
+
+/**
+ * Throw (writing nothing) when `<root>/.autodev/settings.json` exists but does
+ * not parse. Every "load {...defaults, ...raw} → write the full dump" writer
+ * calls this first: on an unparseable file `raw` is empty, so the dump would
+ * silently replace the user's settings (binding included) with defaults.
+ */
+export function assertSettingsWritable(root: string): void {
+  const bad = settingsFileUnparseable(root);
+  if (bad) {
+    throw new Error(`${settingsReadPath(root)} does not parse (${bad}) — fix it by hand; AutoDev will not overwrite it`);
+  }
 }

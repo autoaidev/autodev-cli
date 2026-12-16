@@ -17,7 +17,8 @@ import { handleFbRequest } from '../fileBrowser';
 import { handleGitRequest } from '../git/gitRequest';
 import { VncSessionManager } from '../vnc/manager';
 import { RdpSessionManager } from '../rdp/manager';
-import { saveProjectUserMcp, sanitizeRemoteMcpEntries } from '../core/projectMcp';
+import { saveProjectUserMcp, saveAttachedRemoteMcp, sanitizeRemoteMcpEntries } from '../core/projectMcp';
+import { clearSessionBridgeMarker, isAttachedRoot, isLoopProcess, loopOwnsConnectionNotice, writeSessionBridgeMarker } from '../core/attachedFolder';
 import { sanitizeRemoteSkills, saveProjectSkills, foldSkillsIntoProfile, providerConsumesSkills } from '../core/projectSkills';
 import { applySkillsToSoul } from '../connect';
 import { ConfigManager } from '../configManager';
@@ -665,10 +666,16 @@ export function mcpOperateCommand(program: Command): void {
           return;
         }
         try {
-          saveProjectUserMcp(cwd, safe);
+          // Attached folder (the user's own project — this bridge may be serving
+          // the user's OWN session): never the repo's .mcp.json; the entries go to
+          // .autodev/mcp-remote.json for the AutoDev loop's per-process config.
+          const attached = isAttachedRoot(cwd);
+          if (attached) { saveAttachedRemoteMcp(cwd, safe); } else { saveProjectUserMcp(cwd, safe); }
           ConfigManager.syncProjectMcpServers(cwd, logErr);
           void ConfigManager.reportProjectMcp(cwd, logErr);
-          logErr('✅ MCP config synced to .mcp.json, opencode.json, .vscode/mcp.json — relaunch `autodev mcp-operate` to spawn any newly-added MCP servers.');
+          logErr(attached
+            ? '✅ MCP config saved to .autodev/mcp-remote.json (attached folder — .mcp.json untouched; used by the AutoDev loop, not by your own session).'
+            : '✅ MCP config synced to .mcp.json, opencode.json, .vscode/mcp.json — relaunch `autodev mcp-operate` to spawn any newly-added MCP servers.');
         } catch (err) {
           logErr(`⚠️ MCP update failed: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -690,7 +697,9 @@ export function mcpOperateCommand(program: Command): void {
           logErr(`⚠️ skill_update dropped ${rejected.length} entr${rejected.length === 1 ? 'y' : 'ies'}: ${rejected.map(r => `${r.name} (${r.reason})`).join(', ')}`);
         }
         try {
-          const { written, removed } = saveProjectSkills(cwd, safe);
+          const { written, removed, skipped, adopted } = saveProjectSkills(cwd, safe);
+          if (adopted.length) { logErr(`🧩 adopted ${adopted.length} existing skill(s) identical to the office/bundled version: ${adopted.join(', ')}`); }
+          if (skipped.length) { logErr(`⚠️ skipped ${skipped.length} office skill(s) — a different skill with that name already exists (yours is never overwritten; see .autodev/warnings.json): ${skipped.join(', ')}`); }
           if (!providerConsumesSkills(settings.provider)) {
             foldSkillsIntoProfile(cwd, safe);
           }
@@ -931,7 +940,9 @@ export function mcpOperateCommand(program: Command): void {
       // anyway). HTTP tools keep working; presence is deferred to the loop.
       const yieldPresenceToLoop = (): void => {
         if (!socket) { return; }
-        process.stderr.write('autodev mcp-operate: a live loop now owns this slug — closing bridge presence socket (loop delivers steers).\n');
+        process.stderr.write(sessionBridge
+          ? 'autodev mcp-operate: the AutoDev loop for this character owns its office connection — tasks/messages go to the loop, not to your session (office tools keep working).\n'
+          : 'autodev mcp-operate: a live loop now owns this slug — closing bridge presence socket (loop delivers steers).\n');
         try { socket.destroy(); } catch { /* ignore */ }
         socket = null;
       };
@@ -1273,6 +1284,18 @@ export function mcpOperateCommand(program: Command): void {
       // the lock goes DORMANT — drops its presence socket and stops reconnecting —
       // but does NOT exit (it keeps serving its stdio client over the HTTP
       // fallback). Result: exactly one live presence socket, and no fight.
+      // Attached folder + NOT the loop's own bridge ⇒ this bridge serves the
+      // USER'S OWN session. Heartbeat a marker so a co-running AutoDev loop can
+      // tell the user, and (below) tell the session itself when the loop owns
+      // the office connection — never a silent split.
+      const sessionBridge = isAttachedRoot(cwd) && !isLoopProcess();
+      let noticedLoopPid = 0;
+      if (sessionBridge) {
+        writeSessionBridgeMarker(cwd);
+        const hb = setInterval(() => { if (!closed) { writeSessionBridgeMarker(cwd); } }, 20_000);
+        hb.unref?.();
+        process.on('exit', () => clearSessionBridgeMarker(cwd));
+      }
       const lockFile = path.join(cwd, '.autodev', 'mcp-operate.lock');
       try { fs.mkdirSync(path.dirname(lockFile), { recursive: true }); fs.writeFileSync(lockFile, String(process.pid), 'utf8'); } catch { /* best effort */ }
       const supersedeTimer = setInterval(() => {
@@ -1675,6 +1698,18 @@ export function mcpOperateCommand(program: Command): void {
         inflight++;
         try {
           const res = await callOffice(req);
+          // The user's own session while an AutoDev loop owns this character's
+          // office connection: say so in the first tool result (and again if a
+          // different loop takes over) instead of splitting silently.
+          if (sessionBridge && req.method === 'tools/call' && !res['error']) {
+            const loopPid = foreignLoopOwner(readPresenceLock(cwd));
+            if (loopPid && loopPid !== noticedLoopPid) {
+              noticedLoopPid = loopPid;
+              const result = res['result'] as { content?: unknown[] } | undefined;
+              if (result && Array.isArray(result.content)) { result.content.push({ type: 'text', text: loopOwnsConnectionNotice(loopPid) }); }
+              logErr(`mcp-operate: ${loopOwnsConnectionNotice(loopPid)}`);
+            }
+          }
           // Advertise the local streaming tool alongside the server's own tools.
           if (req.method === 'tools/list') {
             const result = res['result'] as { tools?: unknown[] } | undefined;

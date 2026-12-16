@@ -2,7 +2,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { readJsonConfig } from './jsoncFile';
-import { ensureGitExclude, ATTACHED_EXCLUDE_ENTRIES, type GitIgnoreMode } from './projectGitignore';
+import { ensureGitExclude, gitConfirmsIgnored, ATTACHED_EXCLUDE_ENTRIES, type GitIgnoreMode } from './projectGitignore';
+import { characterFoldersPath, listedCharacterFolderPaths } from './characterFolders';
 
 // ---------------------------------------------------------------------------
 // Attached folder = LOW-FOOTPRINT mode.
@@ -52,6 +53,10 @@ export interface AttachedPaths {
   skillsProse: string;
   /** The app-written key-less office MCP entry (read-only for the CLI) */
   officeMcp: string;
+  /** Office-pushed (`mcp_update`) MCP entries — never written into the repo's .mcp.json */
+  mcpRemote: string;
+  /** Problems the user should see (the app displays it): see core/warnings.ts */
+  warnings: string;
 }
 
 export function attachedPaths(root: string): AttachedPaths {
@@ -64,26 +69,71 @@ export function attachedPaths(root: string): AttachedPaths {
     opencodeConfig: path.join(a, 'opencode', 'opencode.json'),
     skillsProse: path.join(a, 'SKILLS.md'),
     officeMcp: path.join(a, 'office-mcp.json'),
+    mcpRemote: path.join(a, 'mcp-remote.json'),
+    warnings: path.join(a, 'warnings.json'),
   };
+}
+
+/**
+ * Env marker for an attached loop: the app and `autodev office` set
+ * AUTODEV_ATTACHED=1 on the `autodev start` they spawn for an attached folder
+ * (inherited by its provider processes and their mcp-operate bridges), so the
+ * process treats its workspace as attached even before / without a readable
+ * .autodev/settings.json.
+ */
+export const ATTACHED_ENV = 'AUTODEV_ATTACHED';
+
+export function attachedByEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = String(env[ATTACHED_ENV] ?? '').trim().toLowerCase();
+  return v === '1' || v === 'true' || v === 'yes' || v === 'on';
 }
 
 // Cached by settings.json mtime+size so hot paths (per-mapping archive reads, the
 // file browser) can ask cheaply.
 const _cache = new Map<string, { key: string; attached: boolean }>();
+let _listed: { key: string; paths: Set<string> } | null = null;
 
-/** True when `<root>/.autodev/settings.json` says `attachedFolder: true`. */
+function canon(p: string): string {
+  let r = path.resolve(p);
+  try { r = fs.realpathSync(r); } catch { /* keep lexical */ }
+  return process.platform === 'win32' ? r.toLowerCase() : r;
+}
+
+/** Is `root` one of the folders ~/.autodev/character-folders.json mentions (current or released)? */
+export function isListedCharacterFolder(root: string, file: string = characterFoldersPath()): boolean {
+  let key = 'none';
+  try { const st = fs.statSync(file); key = `${file}:${st.size}:${st.mtimeMs}`; } catch { return false; }
+  if (!_listed || _listed.key !== key) {
+    _listed = { key, paths: new Set(listedCharacterFolderPaths(file).map(canon)) };
+  }
+  return _listed.paths.has(canon(root));
+}
+
+/**
+ * True when `root` is an attached folder (the user's own project). FAILS CLOSED:
+ *  - AUTODEV_ATTACHED=1 in this process's env → attached;
+ *  - `.autodev/settings.json` parses → its `attachedFolder === true`;
+ *  - settings missing OR unparseable → attached iff the folder is listed in
+ *    ~/.autodev/character-folders.json (as a current entry or a released one).
+ */
 export function isAttachedRoot(root: string | null | undefined): boolean {
   if (!root) { return false; }
+  if (attachedByEnv()) { return true; }
   const file = path.join(root, '.autodev', 'settings.json');
-  let st: fs.Stats;
-  try { st = fs.statSync(file); } catch { _cache.delete(file); return false; }
-  const key = `${st.size}:${st.mtimeMs}`;
-  const hit = _cache.get(file);
-  if (hit && hit.key === key) { return hit.attached; }
-  const r = readJsonConfig(file);
-  const attached = r.ok && r.value['attachedFolder'] === true;
-  _cache.set(file, { key, attached });
-  return attached;
+  let st: fs.Stats | null = null;
+  try { st = fs.statSync(file); } catch { _cache.delete(file); }
+  if (st) {
+    const key = `${st.size}:${st.mtimeMs}`;
+    const hit = _cache.get(file);
+    if (hit && hit.key === key) { return hit.attached; }
+    const r = readJsonConfig(file);
+    if (r.ok) {
+      const attached = r.value['attachedFolder'] === true;
+      _cache.set(file, { key, attached });
+      return attached;
+    }
+  }
+  return isListedCharacterFolder(root);
 }
 
 /** Where the loop's notes live (DONE.md archive, SOUL.md): `.autodev/` when attached, else the root. */
@@ -121,6 +171,18 @@ export function ensureAttachedIgnore(root: string, mode: GitIgnoreMode): string[
   const added = ensureGitExclude(root, ['.autodev/']);
   if (mode === 'off') { return added; }
   return [...added, ...ensureGitExclude(root, ATTACHED_EXCLUDE_ENTRIES)];
+}
+
+/**
+ * ensureAttachedIgnore + CONFIRM (via git: nothing under .autodev/ tracked, and
+ * .autodev/settings.json ignored) that `.autodev/` really is invisible to git —
+ * works for a folder inside a parent repo too. `ok:false` = the caller must not
+ * write the agent key there (fail closed).
+ */
+export function ensureAttachedIgnoreConfirmed(root: string, mode: GitIgnoreMode): { ok: true } | { ok: false; reason: string } {
+  ensureAttachedIgnore(root, mode);
+  const c = gitConfirmsIgnored(root, '.autodev');
+  return c.ok ? { ok: true } : { ok: false, reason: c.reason };
 }
 
 /**
@@ -168,4 +230,80 @@ export function claudeAttachedArgs(root: string): string[] {
 export function claudeAttachedShellArgs(root: string): string {
   const a = claudeAttachedArgs(root);
   return a.length ? ' ' + a.map((x) => (x.startsWith('--') ? x : JSON.stringify(x))).join(' ') : '';
+}
+
+// ---------------------------------------------------------------------------
+// Loop ⇄ the user's own session, for ONE character (mode 'loop' + connectSessions).
+//
+// The user's own session in an attached folder (e.g. VS Code Claude) reaches the
+// office through its key-less `pixel-office-<slug>` .mcp.json entry → an
+// `autodev mcp-operate <dir>` bridge. The AutoDev loop's own bridge is told
+// apart by LOOP_ROOT_ENV (inherited from `autodev start`). When both run, the
+// loop owns the office connection (presence + task/steer delivery; the bridge
+// yields — mcp-operate's loopOwnsPresence). Neither side may do that silently:
+// the session bridge drops a heartbeat marker so the loop can say so, and the
+// bridge tells the user's session in its tool results.
+// ---------------------------------------------------------------------------
+
+export function sessionBridgeMarkerPath(root: string): string {
+  return path.join(root, '.autodev', 'session-bridge.json');
+}
+
+/** Is this process the AutoDev loop's own bridge (vs the user's session bridge)? */
+export function isLoopProcess(env: NodeJS.ProcessEnv = process.env): boolean {
+  return !!String(env[LOOP_ROOT_ENV] ?? '').trim();
+}
+
+/** Session bridge heartbeat (best effort). */
+export function writeSessionBridgeMarker(root: string, pid: number = process.pid): void {
+  try {
+    const f = sessionBridgeMarkerPath(root);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, JSON.stringify({ pid, ts: Date.now() }) + '\n', 'utf8');
+  } catch { /* best effort */ }
+}
+
+export function clearSessionBridgeMarker(root: string, pid: number = process.pid): void {
+  try {
+    const f = sessionBridgeMarkerPath(root);
+    const cur = JSON.parse(fs.readFileSync(f, 'utf8')) as { pid?: number };
+    if (cur.pid === pid) { fs.unlinkSync(f); }
+  } catch { /* none */ }
+}
+
+/** pid of a live, fresh (≤ 60 s) user-session bridge for this folder, or null. */
+export function liveSessionBridge(root: string, now: number = Date.now()): number | null {
+  try {
+    const cur = JSON.parse(fs.readFileSync(sessionBridgeMarkerPath(root), 'utf8')) as { pid?: number; ts?: number };
+    const pid = typeof cur.pid === 'number' ? cur.pid : 0;
+    if (pid <= 0 || pid === process.pid || now - (cur.ts ?? 0) > 60_000) { return null; }
+    try { process.kill(pid, 0); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EPERM') { return null; } }
+    return pid;
+  } catch { return null; }
+}
+
+/** What the user's session is told (in a tool result) while the loop owns the connection. */
+export function loopOwnsConnectionNotice(loopPid: number): string {
+  return `Note from AutoDev: an AutoDev loop (pid ${loopPid}) is also running as this character in this folder and owns its office connection. Office tasks and messages are delivered to that loop, not to this session; this session's office tools keep working. Stop the loop (or set the character to "your own session" in the AutoDev app) if you want this session to receive them.`;
+}
+
+/**
+ * ACP `mcpServers` for a grok-acp loop in an attached folder: the ONE office
+ * entry of the loop's per-process set (`.autodev/claude-mcp.json` →
+ * `pixel-office`, written by ConfigManager.syncAttachedMcp) in ACP stdio shape
+ * `{ name, command, args, env:[{name,value}] }` — but ONLY when the repo's
+ * .mcp.json (which grok reads itself) has no `pixel-office*` entry, so grok
+ * ends up with exactly one office connection. [] otherwise / not attached.
+ */
+export function grokAttachedAcpMcpServers(root: string): Array<{ name: string; command: string; args: string[]; env: Array<{ name: string; value: string }> }> {
+  if (!isAttachedRoot(root)) { return []; }
+  const user = readJsonConfig(path.join(root, '.mcp.json'));
+  const userServers = user.ok ? user.value['mcpServers'] : undefined;
+  if (userServers && typeof userServers === 'object' && Object.keys(userServers).some(isOfficeMcpName)) { return []; }
+  const own = readJsonConfig(attachedPaths(root).claudeMcp);
+  const srv = own.ok ? (own.value['mcpServers'] as Record<string, { command?: unknown; args?: unknown; env?: unknown }> | undefined) : undefined;
+  const e = srv?.['pixel-office'];
+  if (!e || typeof e.command !== 'string' || !e.command) { return []; }
+  const env = e.env && typeof e.env === 'object' ? Object.entries(e.env as Record<string, unknown>).map(([name, v]) => ({ name, value: String(v) })) : [];
+  return [{ name: 'pixel-office', command: e.command, args: Array.isArray(e.args) ? e.args.map(String) : [], env }];
 }

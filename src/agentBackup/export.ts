@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { AdmZipArchive, Archive } from './archive';
 import { ARCHIVE_PATHS, IDENTITY_KEYS, ROOT_DOCS, WORKSPACE_DIRS } from './layout';
+import { isAttachedRoot } from '../core/attachedFolder';
 import { SESSION_BACKUP_PROVIDERS } from './sessionProviders';
 import { ProviderManifestEntry, SessionManifest, readSessionState } from './manifest';
 
@@ -96,6 +97,11 @@ export interface ExportResult {
  * from the CLI (with a CLI-supplied path).
  */
 export async function createAgentBackup(root: string, destPath: string): Promise<ExportResult> {
+  // An attached folder is the USER'S OWN project: a backup would upload their
+  // AGENTS.md / CLAUDE.md / TODO.md / skills off the machine — refuse.
+  if (isAttachedRoot(root)) {
+    throw new Error(`refusing to export ${root}: it is an attached folder (the user's own project) — its files are never uploaded`);
+  }
   const archive = AdmZipArchive.create();
 
   // Workspace state directories (single source of truth in layout). The

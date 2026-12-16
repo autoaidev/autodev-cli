@@ -5,6 +5,7 @@ import { log } from '../logger';
 import { applyWsUrl, applySetupUrl } from '../connect';
 import { ConfigManager } from '../configManager';
 import { writeFileSecure } from '../core/secureFile';
+import { assertSettingsWritable } from '../core/settingsLoader';
 
 interface ConnectOpts {
   url?: string;
@@ -38,6 +39,7 @@ export function connectCommand(program: Command): void {
         // providers + pixel-office pick them up.
         if (opts.sessionName || opts.fileBrowser || opts.mcpOnly) {
           const sp = path.join(cwd, '.autodev', 'settings.json');
+          assertSettingsWritable(cwd);
           const cur = fs.existsSync(sp) ? JSON.parse(fs.readFileSync(sp, 'utf8')) : {};
           if (opts.sessionName) { cur.sessionName = opts.sessionName; log.gray(`  session name: ${opts.sessionName}`); }
           if (opts.fileBrowser) { cur.enableFileBrowser = true; log.gray('  file browser: enabled'); }

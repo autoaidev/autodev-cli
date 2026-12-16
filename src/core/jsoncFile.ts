@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { writeFileSecure } from './secureFile';
+import { clearWarning, recordWarning } from './warnings';
 
 // ---------------------------------------------------------------------------
 // jsoncFile — the ONE way AutoDev reads and edits JSON config files it does not
@@ -157,6 +158,23 @@ export interface UpdateJsonOptions {
   secure?: boolean;
   /** End the serialised file with a newline (default true). */
   trailingNewline?: boolean;
+  /**
+   * Workspace whose `.autodev/warnings.json` should record a refusal (code
+   * `config-unparseable`, cleared again once a write of this file succeeds), so
+   * the user SEES that AutoDev left their file alone — not just a log line.
+   */
+  warnRoot?: string;
+}
+
+/** Plain-words message for a refused config (used in .autodev/warnings.json). */
+export function refusalMessage(err: unknown, file: string): string {
+  if (err instanceof ConfigJsoncError) {
+    return `${file} has comments or trailing commas, so AutoDev did not change it (rewriting it would delete your comments). AutoDev's settings are missing from that file until you add them by hand or remove the comments.`;
+  }
+  if (err instanceof ConfigParseError) {
+    return `AutoDev could not read ${file} (it is not valid JSON: ${err.reason}) and left it untouched. Fix the file and AutoDev will update it again.`;
+  }
+  return `AutoDev could not update ${file}: ${(err as Error)?.message ?? String(err)}`;
 }
 
 /**
@@ -172,14 +190,22 @@ export function updateJsonConfig(
   mutate: (cfg: JsonObject) => void | false,
   opts: UpdateJsonOptions = {},
 ): 'written' | 'unchanged' {
+  const refuse = (e: ConfigParseError): never => {
+    if (opts.warnRoot) { recordWarning(opts.warnRoot, 'config-unparseable', file, refusalMessage(e, file)); }
+    throw e;
+  };
+  const ok = (v: 'written' | 'unchanged'): 'written' | 'unchanged' => {
+    if (opts.warnRoot) { clearWarning(opts.warnRoot, 'config-unparseable', file); }
+    return v;
+  };
   const r = readJsonConfig(file);
-  if (!r.ok) { throw new ConfigParseError(file, r.error); }
+  if (!r.ok) { return refuse(new ConfigParseError(file, r.error)); }
   const next = JSON.parse(JSON.stringify(r.value)) as JsonObject;
-  if (mutate(next) === false) { return 'unchanged'; }
-  if (r.exists && jsonEqual(r.value, next)) { return 'unchanged'; }
-  if (r.exists && !r.plainJson) { throw new ConfigJsoncError(file); }
+  if (mutate(next) === false) { return ok('unchanged'); }
+  if (r.exists && jsonEqual(r.value, next)) { return ok('unchanged'); }
+  if (r.exists && !r.plainJson) { return refuse(new ConfigJsoncError(file)); }
   const out = JSON.stringify(next, null, 2) + (opts.trailingNewline === false ? '' : '\n');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   if (opts.secure) { writeFileSecure(file, out); } else { fs.writeFileSync(file, out, 'utf8'); }
-  return 'written';
+  return ok('written');
 }

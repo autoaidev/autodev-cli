@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { writeFileSecure } from './secureFile';
 import { readJsonConfig, updateJsonConfig, ConfigParseError } from './jsoncFile';
+import { attachedPaths, isAttachedRoot } from './attachedFolder';
 
 // ---------------------------------------------------------------------------
 // projectMcp — read/write user MCP entries to <root>/.mcp.json directly.
@@ -196,7 +197,18 @@ export function loadProjectDisabledMcp(root: string): McpJsonEntries {
   return out;
 }
 
+/** Thrown by every .mcp.json writer in an attached folder (the user's own project). */
+export class AttachedFolderWriteError extends Error {
+  constructor(root: string) {
+    super(`refusing to write ${path.join(root, MCP_FILE)}: ${root} is an attached folder (the user's own project) — AutoDev keeps its MCP servers under .autodev/ there (office-pushed ones in .autodev/mcp-remote.json)`);
+    this.name = 'AttachedFolderWriteError';
+  }
+}
+
 function _writeAll(root: string, entries: McpJsonEntries): void {
+  // The user's own project: .mcp.json (and the side store) are never written —
+  // not by the loop, not by the mcp-operate bridge, not by an office mcp_update.
+  if (isAttachedRoot(root)) { throw new AttachedFolderWriteError(root); }
   const enabled: McpJsonEntries = {};
   const disabled: McpJsonEntries = {};
   for (const [name, e] of Object.entries(entries)) {
@@ -206,10 +218,11 @@ function _writeAll(root: string, entries: McpJsonEntries): void {
   const f = _file(root);
   // Refuse (ConfigParseError — nothing written) when .mcp.json exists but does
   // not parse: starting fresh would silently drop every user server. A JSONC
-  // file (comments / trailing commas) is edited in place, comments kept.
+  // file (comments / trailing commas) is refused too (ConfigJsoncError): a
+  // rewrite would delete the comments. Refusals land in .autodev/warnings.json.
   // .mcp.json can carry credentials of user entries (remote MCP Authorization
   // headers, stdio env) — write owner-only.
-  updateJsonConfig(f, (cfg) => { cfg.mcpServers = enabled; }, { secure: true });
+  updateJsonConfig(f, (cfg) => { cfg.mcpServers = enabled; }, { secure: true, warnRoot: root });
 
   const df = _disabledFile(root);
   if (Object.keys(disabled).length > 0) {
@@ -362,4 +375,26 @@ export function replaceProjectBuiltinMcp(root: string, builtins: McpJsonEntries)
   }
   _writeAll(root, all);
   return { skipped };
+}
+
+/**
+ * Attached folder: store the office-pushed (`mcp_update`) entries — already
+ * sanitized by the caller — in `.autodev/mcp-remote.json` (full replace,
+ * owner-only), never the repo's .mcp.json. ConfigManager.syncAttachedMcp merges
+ * them into the loop's per-process MCP set.
+ */
+export function saveAttachedRemoteMcp(root: string, entries: McpJsonEntries): void {
+  const f = attachedPaths(root).mcpRemote;
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  const clean: McpJsonEntries = {};
+  for (const [name, raw] of Object.entries(entries)) {
+    if (!raw || (typeof raw.command !== 'string' && !isRemoteMcp(raw))) { continue; }
+    clean[name] = _normalizeMcp(raw);
+  }
+  writeFileSecure(f, JSON.stringify({ mcpServers: clean }, null, 2) + '\n');
+}
+
+/** The office-pushed entries of an attached folder (`.autodev/mcp-remote.json`), or {}. */
+export function loadAttachedRemoteMcp(root: string): McpJsonEntries {
+  return _readServers(attachedPaths(root).mcpRemote);
 }

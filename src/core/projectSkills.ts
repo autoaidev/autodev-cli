@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { resolveWithinRoot } from './pathSafe';
 import { attachedPaths, isAttachedRoot } from './attachedFolder';
+import { clearWarning, recordWarning } from './warnings';
 
 // ---------------------------------------------------------------------------
 // projectSkills — receive side of the "Skills management" feature.
@@ -155,13 +156,19 @@ function _writeManifest(root: string, slugs: string[]): void {
 export function saveProjectSkills(
   root: string,
   safeSkills: SafeSkill[],
-): { written: string[]; removed: string[] } {
+): { written: string[]; removed: string[]; skipped: string[]; adopted: string[] } {
   const prev = _readManifest(root);
   const owned = new Set(prev);
   const nextSet = new Set(safeSkills.map(s => s.name));
   const written: string[] = [];
   const removed: string[] = [];
+  const skipped: string[] = [];
+  const adopted: string[] = [];
   const relDir = skillsRelDir(root);
+  // Lazy: protocolSections imports this module.
+  const bundled = (slug: string): string | null => {
+    try { return (require('../protocolSections') as typeof import('../protocolSections')).bundledSkillContent(slug); } catch { return null; }
+  };
 
   // Write / overwrite each safe skill.
   for (const s of safeSkills) {
@@ -170,12 +177,28 @@ export function saveProjectSkills(
     // M8: never overwrite a skill AutoDev did not write — a slug that already
     // exists on disk and is not in our manifest is the user's (or the bundled
     // set's) own; skip it.
-    if (!owned.has(s.name) && fs.existsSync(path.dirname(target))) { continue; }
+    if (!owned.has(s.name) && fs.existsSync(path.dirname(target))) {
+      // …unless it is byte-for-byte the office's version or a bundled skill's
+      // (e.g. written by an older CLI before the manifest existed): adopt it and
+      // keep syncing. Anything else is the user's — skip it and tell them.
+      let cur: string | null = null;
+      try { cur = fs.readFileSync(target, 'utf8'); } catch { cur = null; }
+      const norm = (t: string | null): string | null => (t === null ? null : t.replace(/\r\n/g, '\n'));
+      if (cur !== null && (norm(cur) === norm(_composeSkillFile(s)) || (bundled(s.name) !== null && norm(cur) === norm(bundled(s.name))))) {
+        adopted.push(s.name);
+      } else {
+        skipped.push(s.name);
+        recordWarning(root, 'skill-skipped', target,
+          `The office skill "${s.name}" was not installed: a different skill with that name already exists at ${target}, and AutoDev never overwrites your skills. Rename or remove yours to receive the office version.`);
+        continue;
+      }
+    }
     try {
       const dir = path.dirname(target);
       if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
       fs.writeFileSync(target, _composeSkillFile(s), 'utf8');
       written.push(s.name);
+      clearWarning(root, 'skill-skipped', target);
     } catch { /* ignore individual write errors */ }
   }
 
@@ -195,7 +218,7 @@ export function saveProjectSkills(
   }
 
   _writeManifest(root, written);
-  return { written, removed };
+  return { written, removed, skipped, adopted };
 }
 
 // ---------------------------------------------------------------------------

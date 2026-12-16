@@ -48,6 +48,19 @@ export interface CharacterFolderEntry {
   /** Keep AutoDev's files out of git via .git/info/exclude (default true). */
   gitExclude?: boolean;
   attachedAt?: string;
+  /**
+   * 'session': the user's OWN session in that folder (e.g. VS Code Claude via
+   * the key-less `pixel-office-<slug>` .mcp.json entry) IS the character — no
+   * AutoDev loop is started for it. 'loop' (or absent, back-compat): run a loop.
+   */
+  mode?: 'session' | 'loop';
+  /** Whether the user's own sessions there are connected as the character (absent = true). */
+  connectSessions?: boolean;
+}
+
+/** The character's mode: 'session' only when explicitly recorded, else 'loop'. */
+export function characterFolderMode(e: CharacterFolderEntry | null | undefined): 'session' | 'loop' {
+  return e?.mode === 'session' ? 'session' : 'loop';
 }
 
 export interface CharacterFoldersFile {
@@ -81,6 +94,8 @@ export function readCharacterFolders(file: string = characterFoldersPath()): Cha
       if (typeof x.name === 'string') { entry.name = x.name; }
       if (typeof x.gitExclude === 'boolean') { entry.gitExclude = x.gitExclude; }
       if (typeof x.attachedAt === 'string') { entry.attachedAt = x.attachedAt; }
+      if (x.mode === 'session' || x.mode === 'loop') { entry.mode = x.mode; }
+      if (typeof x.connectSessions === 'boolean') { entry.connectSessions = x.connectSessions; }
       (out.offices[key] ??= {})[id] = entry;
     }
   }
@@ -117,4 +132,63 @@ export function characterFolderFor(
   file: string = characterFoldersPath(),
 ): CharacterFolderEntry | null {
   return characterFolderEntry(readCharacterFolders(file), officeSlug, agentId, agentSlug);
+}
+
+/**
+ * Strict read for callers that PLACE characters (`autodev office`): a file that
+ * exists but does not parse (or whose `offices` is not an object) is `corrupt`
+ * — the caller must refuse to place anyone rather than fall back to the default
+ * folder (an attached character would silently run in a scratch dir, or worse,
+ * the mapping would be lost). Missing file → ok with no offices.
+ */
+export function readCharacterFoldersStrict(file: string = characterFoldersPath()):
+  { ok: true; data: CharacterFoldersFile } | { ok: false; error: string } {
+  let text: string;
+  try { text = fs.readFileSync(file, 'utf8'); }
+  catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') { return { ok: true, data: { version: 1, offices: {} } }; }
+    return { ok: false, error: (e as Error).message };
+  }
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch (e) { return { ok: false, error: (e as Error).message }; }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { return { ok: false, error: 'top-level value is not an object' }; }
+  const offices = (raw as { offices?: unknown }).offices;
+  if (offices !== undefined && (!offices || typeof offices !== 'object' || Array.isArray(offices))) {
+    return { ok: false, error: '"offices" is not an object' };
+  }
+  return { ok: true, data: readCharacterFolders(file) };
+}
+
+/**
+ * Every folder path the file mentions — current entries AND released ones (a
+ * `released` list, top-level or per office: strings or `{ path }` objects) —
+ * resolved. Tolerant: unreadable → []. Used to fail CLOSED (treat as attached)
+ * when a folder's own .autodev/settings.json is missing or unparseable.
+ */
+export function listedCharacterFolderPaths(file: string = characterFoldersPath()): string[] {
+  let raw: unknown;
+  try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return []; }
+  const out: string[] = [];
+  const addPath = (v: unknown): void => {
+    const p = typeof v === 'string' ? v : (v && typeof v === 'object' ? (v as { path?: unknown }).path : undefined);
+    if (typeof p === 'string' && p.trim() && path.isAbsolute(p)) { out.push(path.resolve(p)); }
+  };
+  const addReleased = (v: unknown): void => {
+    if (Array.isArray(v)) { v.forEach(addPath); }
+    else if (v && typeof v === 'object') { Object.values(v as Record<string, unknown>).forEach(addPath); }
+  };
+  if (!raw || typeof raw !== 'object') { return out; }
+  const r = raw as { offices?: unknown; released?: unknown };
+  addReleased(r.released);
+  if (r.offices && typeof r.offices === 'object') {
+    for (const agents of Object.values(r.offices as Record<string, unknown>)) {
+      if (!agents || typeof agents !== 'object') { continue; }
+      for (const [k, e] of Object.entries(agents as Record<string, unknown>)) {
+        if (k === 'released') { addReleased(e); continue; }
+        addPath(e);
+      }
+    }
+  }
+  return out;
 }

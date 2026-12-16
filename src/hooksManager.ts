@@ -525,10 +525,12 @@ function removeClaudeHookGroups(cfg: any): boolean {
 }
 
 export function installClaudeHooks(workspaceRoot: string): void {
+  // Attached folder: never the tracked .claude/settings.json (whoever calls).
+  if (isAttachedRoot(workspaceRoot)) { installAttachedHooks(workspaceRoot); return; }
   ensureHookScripts(workspaceRoot);
   // JSONC-aware; refuses (throws ConfigParseError) an unparseable settings.json
   // instead of replacing it with just our hooks.
-  updateJsonConfig(claudeSettingsPath(workspaceRoot), (cfg) => { addClaudeHookGroups(cfg, workspaceRoot); }, { trailingNewline: false });
+  updateJsonConfig(claudeSettingsPath(workspaceRoot), (cfg) => { addClaudeHookGroups(cfg, workspaceRoot); }, { trailingNewline: false, warnRoot: workspaceRoot });
 }
 
 export function uninstallClaudeHooks(workspaceRoot: string): void {
@@ -633,8 +635,10 @@ function removeCopilotHookEntries(cfg: any): boolean {
 }
 
 export function installCopilotHooks(workspaceRoot: string): void {
+  // Attached folder: never the tracked .github/copilot/settings.json.
+  if (isAttachedRoot(workspaceRoot)) { installAttachedHooks(workspaceRoot, { copilot: true }); return; }
   ensureHookScripts(workspaceRoot);
-  updateJsonConfig(copilotSettingsPath(workspaceRoot), (cfg) => { addCopilotHookEntries(cfg, workspaceRoot); }, { trailingNewline: false });
+  updateJsonConfig(copilotSettingsPath(workspaceRoot), (cfg) => { addCopilotHookEntries(cfg, workspaceRoot); }, { trailingNewline: false, warnRoot: workspaceRoot });
 }
 
 export function uninstallCopilotHooks(workspaceRoot: string): void {

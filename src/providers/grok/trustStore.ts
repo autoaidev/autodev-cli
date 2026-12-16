@@ -147,3 +147,9 @@ export function ensureGrokTrustAt(tf: string, absRoot: string): 'present' | 'app
     return 'error';
   }
 }
+
+/** Is `absRoot` already trusted in the trusted_folders.toml at `tf`? Read-only. */
+export function isGrokTrustedAt(tf: string, absRoot: string): boolean {
+  try { return fs.readFileSync(tf, 'utf8').includes(`[folders."${escapeTomlKey(path.resolve(absRoot))}"]`); }
+  catch { return false; }
+}

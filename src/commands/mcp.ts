@@ -15,7 +15,7 @@ import {
   type CreativeAppId, type RemoteCatalogEntry,
 } from '../core/mcpCatalog';
 import {
-  loadSettingsForRoot, settingsWritePath, omitDefaultedKeys, readRawSettings, type AutodevSettings,
+  loadSettingsForRoot, settingsWritePath, omitDefaultedKeys, readRawSettings, assertSettingsWritable, type AutodevSettings,
 } from '../core/settingsLoader';
 import { writeFileSecure } from '../core/secureFile';
 import { maskSettings, maskSettingValueRaw, redactUrl } from '../core/redactSecrets';
@@ -42,6 +42,7 @@ function sync(root: string): void {
 }
 
 function saveSettings(root: string, settings: AutodevSettings): void {
+  assertSettingsWritable(root);
   const file = settingsWritePath(root);
   const dir = path.dirname(file);
   if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }

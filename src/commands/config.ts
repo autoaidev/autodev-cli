@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Command } from 'commander';
 import { log } from '../logger';
-import { AutodevSettings, SETTINGS_DEFAULTS, loadSettingsForRoot, markExplicitSetting, deprecatedSettingWarning, omitDefaultedKeys, readRawSettings } from '../core/settingsLoader';
+import { AutodevSettings, SETTINGS_DEFAULTS, loadSettingsForRoot, markExplicitSetting, deprecatedSettingWarning, omitDefaultedKeys, readRawSettings, assertSettingsWritable } from '../core/settingsLoader';
 import { writeFileSecure } from '../core/secureFile';
 import { maskSettingValue, maskSettings, formatSettingValue } from '../core/redactSecrets';
 import { coerceSettingValue } from '../core/settingsCoerce';
@@ -24,6 +24,7 @@ function configWritePath(cwd: string): string {
 }
 
 function saveSettings(cwd: string, settings: AutodevSettings, setKey?: string): void {
+  assertSettingsWritable(cwd);
   const file = configWritePath(cwd);
   const dir  = path.dirname(file);
   if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }

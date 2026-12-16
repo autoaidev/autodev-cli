@@ -3,6 +3,8 @@ import * as path from 'path';
 import { AdmZipArchive } from './archive';
 import { writeFileSecure } from '../core/secureFile';
 import { ARCHIVE_PATHS, TOP_FOLDER, IDENTITY_KEYS } from './layout';
+import { isAttachedRoot } from '../core/attachedFolder';
+import { readJsonConfig } from '../core/jsoncFile';
 import { SESSION_BACKUP_PROVIDERS } from './sessionProviders';
 import { parseManifest } from './manifest';
 
@@ -34,24 +36,30 @@ export async function restoreAgentBackup(zipPath: string, destRoot: string): Pro
   // Preserve THIS agent's identity/connection settings across the restore —
   // the backup carries the source agent's settings.json (wsUrl/api_key/slug),
   // which would otherwise hijack this agent's identity.
+  // An attached folder is the USER'S OWN project: a restore would overwrite
+  // their AGENTS.md / TODO.md / skills with another workspace's — refuse.
+  if (isAttachedRoot(destRoot)) {
+    throw new Error(`refusing to restore a backup into ${destRoot}: it is an attached folder (the user's own project) — restore into an AutoDev workspace instead`);
+  }
   const destSettingsPath = path.join(destRoot, '.autodev', 'settings.json');
   const preservedIdentity: Record<string, unknown> = {};
-  try {
-    if (fs.existsSync(destSettingsPath)) {
-      const cur = JSON.parse(fs.readFileSync(destSettingsPath, 'utf8')) as Record<string, unknown>;
-      for (const k of IDENTITY_KEYS) { if (cur[k] !== undefined) { preservedIdentity[k] = cur[k]; } }
-    }
-  } catch { /* no current settings — nothing to preserve */ }
+  const cur = readJsonConfig(destSettingsPath);
+  if (!cur.ok) {
+    // Its identity can't be preserved — never replace an unreadable settings.json.
+    throw new Error(`refusing to restore: ${destSettingsPath} does not parse (${cur.error}) — fix it first`);
+  }
+  for (const k of IDENTITY_KEYS) { if (cur.value[k] !== undefined) { preservedIdentity[k] = cur.value[k]; } }
 
   // 1. Workspace state + root docs back into the destination folder.
   const workspaceFiles = archive.extractDir(ARCHIVE_PATHS.workspace, destRoot);
 
   // Re-apply the preserved identity onto the restored settings.json.
-  if (Object.keys(preservedIdentity).length > 0) {
+  if (fs.existsSync(destSettingsPath)) {
     try {
-      const restored = fs.existsSync(destSettingsPath)
-        ? (JSON.parse(fs.readFileSync(destSettingsPath, 'utf8')) as Record<string, unknown>)
-        : {};
+      const restored = (JSON.parse(fs.readFileSync(destSettingsPath, 'utf8')) as Record<string, unknown>) ?? {};
+      // The destination's own identity/location keys win; ones it did not have
+      // never come from the backup (e.g. a stray attachedFolder / wsUrl).
+      for (const k of IDENTITY_KEYS) { delete restored[k]; }
       Object.assign(restored, preservedIdentity);
       fs.mkdirSync(path.dirname(destSettingsPath), { recursive: true });
       // Restored settings.json carries the preserved serverApiKey/wsUrl identity

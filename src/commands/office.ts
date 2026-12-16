@@ -11,8 +11,8 @@ import { DEFAULT_BASE_URL, loadUserConfig } from '../core/userConfig';
 import { isUserStopped } from '../core/stopMarker';
 import { parseRosterResponse, planRosterChanges, type RosterAgent } from '../core/officeRoster';
 import { prepareOfficeDir, resolveOfficeLocation, safeSeg } from '../core/officeRoot';
-import { characterFolderFor } from '../core/characterFolders';
-import { ensureAttachedIgnore } from '../core/attachedFolder';
+import { characterFolderEntry, characterFolderMode, characterFoldersPath, readCharacterFoldersStrict, type CharacterFolderEntry } from '../core/characterFolders';
+import { ATTACHED_ENV, ensureAttachedIgnoreConfirmed } from '../core/attachedFolder';
 import { mergeSettingsForRoot } from '../core/settingsLoader';
 import { redactSecrets, redactUrl } from '../core/redactSecrets';
 import { modelKeyForProvider, resolveRunnerProvider, runnerDefaultsFromConfig } from '../core/runnerDefaults';
@@ -105,6 +105,9 @@ export function officeCommand(program: Command): void {
       url?: string; token?: string; baseDir?: string; provider?: string; model?: string; interval: string; watch: boolean;
       leader?: boolean;
     }) => {
+      // The supervisor serves attached AND default characters — AUTODEV_ATTACHED
+      // is only ever set per attached child (below), never process-wide here.
+      delete process.env[ATTACHED_ENV];
       // Flags (and their env defaults) win; otherwise fall back to the stored
       // `autodev login` config (~/.autodev/config.json), then the prod default URL.
       const stored = loadUserConfig();
@@ -215,22 +218,60 @@ export function officeCommand(program: Command): void {
 
       // A character's workspace: the folder the user attached it to in the app
       // (~/.autodev/character-folders.json, by agent id), else <office>/<slug>.
-      const workspaceFor = (a: RosterAgent): string =>
-        characterFolderFor(slug, a.id, a.slug)?.path ?? path.join(root, safeSeg(a.slug));
+      // Read STRICTLY each time (the app edits it live). A file that exists but
+      // does not parse means we can't tell which characters are attached to one
+      // of the user's folders — those are refused, never placed in the default
+      // folder (matches the app).
+      type Placement = { kind: 'corrupt'; error: string } | { kind: 'attached'; entry: CharacterFolderEntry } | { kind: 'default' };
+      const placementFor = (a: RosterAgent): Placement => {
+        const r = readCharacterFoldersStrict();
+        if (!r.ok) { return { kind: 'corrupt', error: r.error }; }
+        const entry = characterFolderEntry(r.data, slug, a.id, a.slug);
+        return entry ? { kind: 'attached', entry } : { kind: 'default' };
+      };
+      const workspaceFor = (a: RosterAgent): string => {
+        const p = placementFor(a);
+        return p.kind === 'attached' ? p.entry.path : path.join(root, safeSeg(a.slug));
+      };
       const isDir = (p: string): boolean => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
+      // Logged once per character (the watcher re-tries every poll).
+      const notedSkip = new Map<string, string>();
+      const skipOnce = (a: RosterAgent, key: string, msg: string, level: 'error' | 'gray' = 'error'): void => {
+        if (notedSkip.get(a.id) === key) { return; }
+        notedSkip.set(a.id, key);
+        if (level === 'error') { log.error(msg); } else { log.gray(msg); }
+      };
 
       const startAgent = async (a: RosterAgent): Promise<void> => {
         if (children.has(a.id) || starting.has(a.id)) return; // already running / in flight
         starting.set(a.id, a.name);
         cancelledStarts.delete(a.id);
         try {
-          const attached = characterFolderFor(slug, a.id, a.slug);
+          const placement = placementFor(a);
+          if (placement.kind === 'corrupt') {
+            skipOnce(a, 'corrupt', `  ${a.name}: not started — ${characterFoldersPath()} can't be read (${placement.error}), so AutoDev can't tell whether this character works in one of your folders. Fix or remove that file (the AutoDev app rewrites it).`);
+            return;
+          }
+          const attached = placement.kind === 'attached' ? placement.entry : null;
           const dir = attached?.path ?? path.join(root, safeSeg(a.slug));
+          if (attached && characterFolderMode(attached) === 'session') {
+            // The user's OWN session in that folder IS this character (its
+            // .mcp.json bridge) — no loop, and never a default-folder fallback.
+            skipOnce(a, 'session', `  • ${a.name} is operated by your own session in ${dir} — no loop started`, 'gray');
+            return;
+          }
           if (attached) {
             // The user's own folder (chosen in the app): never create it, never
             // move it — a missing one is reported, not recreated.
             if (!isDir(dir)) {
               log.error(`  ${a.name}: its folder ${dir} doesn't exist any more — choose another folder (or reset to the default) in the AutoDev app.`);
+              return;
+            }
+            // FAIL CLOSED: `.autodev/` (about to hold the agent key) must be
+            // provably invisible to git — also for a folder inside a parent repo.
+            const ex = ensureAttachedIgnoreConfirmed(dir, attached.gitExclude === false ? 'off' : 'exclude');
+            if (!ex.ok) {
+              skipOnce(a, 'exclude', `  ${a.name}: not started — ${ex.reason}. AutoDev won't put the agent key in ${dir}/.autodev/ until git ignores it.`);
               return;
             }
           } else {
@@ -274,7 +315,6 @@ export function officeCommand(program: Command): void {
               // to hold the agent key) whatever gitIgnoreMode says; .gitignore is
               // never edited; no auto-start of a loop by the extension (M6).
               const mode = attached.gitExclude === false ? 'off' : 'exclude';
-              ensureAttachedIgnore(dir, mode);
               mergeSettingsForRoot(dir, { attachedFolder: true, gitIgnoreMode: mode, autoStartLoop: false });
             }
             // Bind the workspace with the EXISTING single-agent machinery: writes
@@ -304,8 +344,12 @@ export function officeCommand(program: Command): void {
           // AUTODEV_EXIT_WITH_PARENT=1 ⇒ the child reaps itself if we die.
           const startArgs = [cliJs, 'start', dir, '-p', provider];
           if (opts.model && opts.model.trim()) { startArgs.push('--model', opts.model.trim()); }
+          const childEnv: NodeJS.ProcessEnv = { ...process.env };
+          delete childEnv[ATTACHED_ENV];
           const child = spawn(process.execPath, startArgs, {
-            env: { ...process.env, AUTODEV_EXIT_WITH_PARENT: '1' },
+            // AUTODEV_ATTACHED=1: the child (and its provider processes / bridges)
+            // treat the folder as attached even if settings.json goes missing.
+            env: { ...childEnv, AUTODEV_EXIT_WITH_PARENT: '1', ...(attached ? { [ATTACHED_ENV]: '1' } : {}) },
             stdio: ['ignore', 'pipe', 'pipe'],
           });
           children.set(a.id, { child, name: a.name });

@@ -47,7 +47,12 @@ export const WORKSPACE_DIRS: readonly string[] = [
  * values so a restore never hijacks its identity. Single source of truth shared
  * by both sides (DRY).
  */
-export const IDENTITY_KEYS = ['wsUrl', 'serverBaseUrl', 'serverApiKey', 'webhookSlug', 'agentId'] as const;
+export const IDENTITY_KEYS = [
+  'wsUrl', 'serverBaseUrl', 'serverApiKey', 'webhookSlug', 'agentId',
+  // Where THIS workspace lives (an attached user folder vs an AutoDev scratch
+  // dir) — a property of the destination, never of the backup.
+  'attachedFolder', 'gitIgnoreMode', 'autoStartLoop',
+] as const;
 
 /** Normalise a filesystem path for comparison (case-insensitive, slash-form). */
 export function normalizePath(p: string): string {

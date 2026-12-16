@@ -172,14 +172,15 @@ function readJson<T>(filePath: string, fallback: T): T {
   return r.ok && r.exists ? (r.value as unknown as T) : fallback;
 }
 
-function writeJson(filePath: string, data: unknown): void {
-  // Replace the file's content with `data`, but REFUSE (ConfigParseError) when
-  // the existing file does not parse, and keep a JSONC file's comments.
+function writeJson(filePath: string, data: unknown, warnRoot?: string): void {
+  // Replace the file's content with `data`, but REFUSE (ConfigParseError /
+  // ConfigJsoncError — nothing written) when the existing file does not parse
+  // or has comments / trailing commas (a rewrite would delete them).
   const next = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
   updateJsonConfig(filePath, (cfg) => {
     for (const k of Object.keys(cfg)) { if (!(k in next)) { delete cfg[k]; } }
     Object.assign(cfg, JSON.parse(JSON.stringify(next)));
-  });
+  }, { warnRoot });
 }
 
 // ---------------------------------------------------------------------------
@@ -426,7 +427,7 @@ export class McpServerManager {
     if (added.length === 0) { return; }
     proj.enabledMcpjsonServers = [...existing];
     dotJson.projects[workspaceRoot] = proj;
-    writeJson(claudeDotJsonPath(), dotJson);
+    writeJson(claudeDotJsonPath(), dotJson, workspaceRoot);
     log?.(`MCP: enabled [${added.join(', ')}] for Claude project ${workspaceRoot}`);
   }
 
@@ -444,7 +445,7 @@ export class McpServerManager {
     const cfg = readJson<ClaudeProjectSettings>(settingsPath, {});
     cfg.attribution = { commit: '', pr: '' };
     cfg.includeCoAuthoredBy = false;
-    writeJson(settingsPath, cfg);
+    writeJson(settingsPath, cfg, workspaceRoot);
     log?.(`MCP: wrote attribution=off to ${settingsPath}`);
   }
 

@@ -8,7 +8,7 @@ import { acquireRootLockWaiting, checkRootLock } from '../core/rootLock';
 import { TODO_TEMPLATE } from './init';
 import { installHooks, areHooksInstalled } from '../hooksManager';
 import { clearUserStopped } from '../core/stopMarker';
-import { attachedPaths, ensureAttachedIgnore, isAttachedRoot, LOOP_ROOT_ENV, resolveTodoPath } from '../core/attachedFolder';
+import { attachedPaths, ensureAttachedIgnoreConfirmed, isAttachedRoot, liveSessionBridge, LOOP_ROOT_ENV, resolveTodoPath } from '../core/attachedFolder';
 import { gitIgnoreModeOf } from '../core/projectGitignore';
 import { hasExplicitSetting, loadSettingsForRoot, mergeSettingsForRoot } from '../core/settingsLoader';
 import { loadUserConfig } from '../core/userConfig';
@@ -195,11 +195,31 @@ export async function runLoopProcess(cwd: string, opts: LoopProcessOptions, hook
     // come from .autodev/opencode/ (OPENCODE_CONFIG / OPENCODE_CONFIG_DIR are
     // merged with the user's own opencode config; their opencode.json is never
     // written).
-    // `.autodev/` (it holds the agent key) out of git before anything is written.
-    ensureAttachedIgnore(cwd, gitIgnoreModeOf(loadSettingsForRoot(cwd).gitIgnoreMode));
+    // `.autodev/` (it holds the agent key) out of git before anything else —
+    // and FAIL CLOSED when git can't be shown to ignore it (e.g. files under
+    // .autodev/ are tracked, or the exclude could not be written).
+    const ex = ensureAttachedIgnoreConfirmed(cwd, gitIgnoreModeOf(loadSettingsForRoot(cwd).gitIgnoreMode));
+    if (!ex.ok) {
+      log.error(`✖ Not starting: ${ex.reason}. This is an attached folder (your own project) and its .autodev/ holds the agent key — make git ignore it first.`);
+      process.exit(1);
+    }
     const ap = attachedPaths(cwd);
     process.env['OPENCODE_CONFIG'] = ap.opencodeConfig;
     process.env['OPENCODE_CONFIG_DIR'] = ap.opencodeDir;
+    // The user's own session may ALSO be connected as this character (its
+    // .mcp.json bridge). The loop owns the office connection then — say so
+    // (once per session bridge) rather than splitting silently.
+    let noticedBridge = 0;
+    const checkSessionBridge = (): void => {
+      const pid = liveSessionBridge(cwd);
+      if (pid && pid !== noticedBridge) {
+        noticedBridge = pid;
+        log.warn(`⚠ Your own session in this folder is also connected as this character (bridge pid ${pid}). This loop owns the office connection: tasks and messages come here; your session's office tools still work.`);
+      }
+    };
+    checkSessionBridge();
+    const sbTimer = setInterval(checkSessionBridge, 15_000);
+    sbTimer.unref?.();
   }
 
   // An explicit start is the user asking this workspace to RUN — clear any

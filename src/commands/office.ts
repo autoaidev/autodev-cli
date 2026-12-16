@@ -285,6 +285,20 @@ export function officeCommand(program: Command): void {
         if (level === 'error') { log.error(msg); } else { log.gray(msg); }
       };
 
+      // Characters whose bind was REFUSED (bind error, or attached settings.json
+      // that can't be updated), keyed by their settings file's size+mtime: no
+      // credential refetch / retry every poll — only once that file changes.
+      const refusedBind = new Map<string, string>();
+      const settingsKey = (d: string): string => {
+        try { const st = fs.statSync(path.join(d, '.autodev', 'settings.json')); return `${st.size}:${st.mtimeMs}`; }
+        catch { return 'none'; }
+      };
+      const refuse = (a: RosterAgent, d: string, msg: string): void => {
+        const key = settingsKey(d);
+        refusedBind.set(a.id, key);
+        skipOnce(a, `bind:${key}`, msg);
+      };
+
       const startAgent = async (a: RosterAgent): Promise<void> => {
         if (children.has(a.id) || starting.has(a.id)) return; // already running / in flight
         starting.set(a.id, a.name);
@@ -328,6 +342,11 @@ export function officeCommand(program: Command): void {
           // Runner precedence: -p > the character's own provider > the user's
           // default runner (~/.autodev/config.json, set by the app or
           // `autodev defaults`) > built-in claude-cli. Matches the app's spawnOffice.
+          // Refused before and its settings file is unchanged → nothing new to try.
+          if (refusedBind.has(a.id)) {
+            if (refusedBind.get(a.id) === settingsKey(dir)) { return; }
+            refusedBind.delete(a.id); // changed → retry once
+          }
           const provider = resolveRunnerProvider({
             flag: toAutodevProvider(opts.provider),
             agent: toAutodevProvider(a.provider),
@@ -363,7 +382,7 @@ export function officeCommand(program: Command): void {
               // settings.json. Without attached mode ON DISK, the bind below would
               // run in normal mode in the user's folder — skip with no writes.
               if (loadSettingsForRoot(dir).attachedFolder !== true) {
-                skipOnce(a, 'settings', `  ${a.name}: not started — ${path.join(dir, '.autodev', 'settings.json')} couldn't be updated (it has comments or doesn't parse), so AutoDev can't mark the folder as attached. Fix or remove that file; nothing else was written.`);
+                refuse(a, dir, `  ${a.name}: not started — ${path.join(dir, '.autodev', 'settings.json')} couldn't be updated (it has comments or doesn't parse), so AutoDev can't mark the folder as attached. Fix or remove that file; nothing else was written.`);
                 return;
               }
             }
@@ -372,7 +391,7 @@ export function officeCommand(program: Command): void {
             // In an attached folder all of that stays under .autodev/ (per-process
             // provider config); otherwise it also grants MCP permissions and marks
             // the workspace Claude-trusted.
-            applyWsUrl(dir, wsUrl);
+            applyWsUrl(dir, wsUrl, attached ? { attached: true } : {});
             // The character's own model (set in the office) is a per-agent setting:
             // persist it under the runner's model key, exactly like the app's
             // spawnOffice writeModel. Empty → left alone, so the child `start` falls
@@ -380,9 +399,11 @@ export function officeCommand(program: Command): void {
             const mKey = modelKeyForProvider(provider);
             if (mKey && a.model) { mergeSettingsForRoot(dir, { [mKey]: a.model }); }
           } catch (err) {
-            log.error(`  ${a.name}: bind failed — ${(err as Error).message}`);
+            // Logged ONCE per character; retried only after its settings file changes.
+            refuse(a, dir, `  ${a.name}: bind failed — ${(err as Error).message}`);
             return;
           }
+          refusedBind.delete(a.id);
 
           // Removed from the office while we were binding → don't spawn it.
           if (cancelledStarts.has(a.id) || stopping) {

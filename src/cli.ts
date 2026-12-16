@@ -25,6 +25,7 @@ import { harnessCommand } from './commands/harness';
 import { prCommand } from './commands/pr';
 import { remoteCommand } from './commands/remote';
 import { applyWsUrl, applySetupUrl } from './connect';
+import { ATTACHED_ENV } from './core/attachedFolder';
 import { log } from './logger';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -121,6 +122,17 @@ grokKeepaliveCommand(program);
 harnessCommand(program);
 prCommand(program);
 remoteCommand(program);
+
+// AUTODEV_ATTACHED is a RUNTIME marker for an attached loop and everything it
+// spawns (`autodev start`, its harness host, the mcp-operate bridges its
+// providers start). Every other command — `autodev office`, `connect`, the
+// root --connect/--setup-url bind, config writers — drops an inherited value
+// at startup, so it can never be persisted into some folder's settings.json.
+{
+  const RUNTIME_COMMANDS = new Set(['start', 'mcp-operate', 'harness']);
+  const sub = process.argv.slice(2).find((a) => !a.startsWith('-'));
+  if (!sub || !RUNTIME_COMMANDS.has(sub)) { delete process.env[ATTACHED_ENV]; }
+}
 
 program.parseAsync(process.argv).catch((err: unknown) => {
   console.error((err as Error).message);

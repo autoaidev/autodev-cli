@@ -51,7 +51,7 @@ await ok('t5: JSONC settings.json — attach-merge refused, applyWsUrl REFUSES (
   const f = path.join(d, '.autodev', 'settings.json');
   write(f, JSONC_SETTINGS);
   mergeSettingsForRoot(d, { attachedFolder: true, gitIgnoreMode: 'exclude', autoStartLoop: false });
-  assert.throws(() => applyWsUrl(d, WS), /comments or trailing commas/);
+  assert.throws(() => applyWsUrl(d, WS), /Remove the comments from .*settings\.json, then connect again\./);
   assert.equal(read(f), JSONC_SETTINGS, 'byte-identical');
   assert.ok(!read(f).includes('agt_'), 'key not written');
   for (const p of ['.claude', '.github', '.mcp.json', '.vscode', 'opencode.json']) { assert.ok(!fs.existsSync(path.join(d, p)), `${p} written`); }
@@ -63,11 +63,11 @@ await ok('t5: an unparseable settings.json is refused too', () => {
   const d = dir('t5b');
   const f = path.join(d, '.autodev', 'settings.json');
   write(f, '{ "attachedFolder": true, broken');
-  assert.throws(() => applyWsUrl(d, WS), /does not parse/);
+  assert.throws(() => applyWsUrl(d, WS), /Fix .*settings\.json \(it is not valid JSON.*then connect again\./);
   assert.equal(read(f), '{ "attachedFolder": true, broken');
 });
 
-await ok('applyWsUrl keeps attached mode: settings flag, or AUTODEV_ATTACHED / placement when the flag is absent', () => {
+await ok('applyWsUrl keeps attached mode: settings flag, or the character-folders placement when the flag is absent', () => {
   const d = dir('keep');
   write(path.join(d, '.autodev', 'settings.json'), JSON.stringify({ attachedFolder: true, gitIgnoreMode: 'exclude' }));
   applyWsUrl(d, WS);
@@ -75,9 +75,11 @@ await ok('applyWsUrl keeps attached mode: settings flag, or AUTODEV_ATTACHED / p
   assert.equal(s.attachedFolder, true);
   assert.equal(s.autoStartLoop, false);
   assert.equal(isAttachedRoot(d), true);
-  const e = dir('env');
-  process.env.AUTODEV_ATTACHED = '1';
-  try { applyWsUrl(e, WS); } finally { delete process.env.AUTODEV_ATTACHED; }
+  // (round 5: the AUTODEV_ATTACHED env is runtime-only and never persisted —
+  // a placement in character-folders.json is what keeps it attached on disk)
+  const e = dir('placed');
+  fs.writeFileSync(path.join(FAKE_HOME, '.autodev', 'character-folders.json'), JSON.stringify({ version: 1, offices: { o: { x: { path: e, slug: 'x' } } } }));
+  try { applyWsUrl(e, WS); } finally { fs.rmSync(path.join(FAKE_HOME, '.autodev', 'character-folders.json')); }
   s = JSON.parse(read(path.join(e, '.autodev', 'settings.json')));
   assert.equal(s.attachedFolder, true);
   assert.equal(s.autoStartLoop, false);

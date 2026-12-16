@@ -5,9 +5,9 @@ import * as https from 'https';
 import { URL } from 'url';
 import { log } from './logger';
 import { AutodevSettings, SETTINGS_DEFAULTS, parseWsUrl, loadSettingsForRoot, omitDefaultedKeys, readRawSettings, settingsReadPath } from './core/settingsLoader';
-import { ConfigJsoncError, ConfigParseError, readJsonConfig, refusalMessage } from './core/jsoncFile';
+import { readJsonConfig } from './core/jsoncFile';
 import { clearWarning, recordWarning } from './core/warnings';
-import { isAttachedRoot, soulFilePath } from './core/attachedFolder';
+import { isAttachedRoot, isListedCharacterFolder, soulFilePath } from './core/attachedFolder';
 import { skillsRelDir } from './core/projectSkills';
 import { writeFileSecure } from './core/secureFile';
 import { installHooks, areHooksInstalled } from './hooksManager';
@@ -322,25 +322,34 @@ function saveSettings(cwd: string, settings: AutodevSettings): void {
  * rewrite would silently drop every key in it. Refuse loudly instead.
  */
 function assertSettingsParseable(cwd: string): void {
-  // The bind rewrites the file as a full JSON dump: refuse (and tell the user,
-  // via .autodev/warnings.json) both an unparseable file AND a JSONC one — the
-  // dump would drop its comments, and an attached folder whose JSONC file the
-  // attach-merge already refused would otherwise come out attachedFolder:false.
-  const file = settingsReadPath(cwd);
+  // The bind rewrites ONE file as a full JSON dump: the canonical
+  // .autodev/settings.json. Refuse (and tell the user, via
+  // .autodev/warnings.json) only when THAT file is unparseable or JSONC — the
+  // dump would drop its content/comments, and an attached folder whose JSONC
+  // file the attach-merge already refused would otherwise come out
+  // attachedFolder:false. A commented legacy .vscode/autodev.json is only READ
+  // (JSONC-aware) and never rewritten, so it does not block a bind.
+  const file = configWritePath(cwd);
   const r = readJsonConfig(file);
   if (!r.ok || !r.plainJson) {
-    const err = !r.ok ? new ConfigParseError(file, r.error) : new ConfigJsoncError(file);
-    recordWarning(cwd, 'config-unparseable', file, refusalMessage(err, file));
-    throw err;
+    const message = !r.ok
+      ? `Fix ${file} (it is not valid JSON: ${r.error}), then connect again.`
+      : `Remove the comments from ${file}, then connect again.`;
+    recordWarning(cwd, 'config-unparseable', file, message);
+    throw new Error(message);
   }
   clearWarning(cwd, 'config-unparseable', file);
 }
 
-function loadOrDefault(cwd: string): AutodevSettings {
+function loadOrDefault(cwd: string, opts: BindOpts = {}): AutodevSettings {
   const s = { ...SETTINGS_DEFAULTS, ...loadSettingsForRoot(cwd) };
-  // Never lose attached mode on a bind: an attached folder (settings flag, the
-  // AUTODEV_ATTACHED env, or the character-folders placement) stays attached.
-  if (isAttachedRoot(cwd)) { s.attachedFolder = true; }
+  // Never lose attached mode on a bind — but only PERSIST it from evidence
+  // about this folder: its own settings flag, an explicit `attached` option, or
+  // a positive match (current or released) in a READABLE
+  // ~/.autodev/character-folders.json. Never from the AUTODEV_ATTACHED env: an
+  // inherited env var must not turn an unrelated folder into an attached one
+  // on disk (the env is runtime-only, for the `autodev start` loop).
+  if (s.attachedFolder === true || opts.attached === true || isListedCharacterFolder(cwd)) { s.attachedFolder = true; }
   return s;
 }
 
@@ -387,6 +396,8 @@ export interface BindOpts {
    * every launch and must NOT undo a deprovision.
    */
   reenableOfficeMcp?: boolean;
+  /** Explicitly bind as an attached folder (persisted as `attachedFolder: true`). */
+  attached?: boolean;
 }
 
 function reenableOfficeMcp(settings: AutodevSettings, previousWsUrl: string): void {
@@ -409,7 +420,7 @@ export function applyWsUrl(cwd: string, wsUrl: string, opts: BindOpts = {}): voi
     throw new Error(`--connect URL must be a ws:// or wss:// URL with token & endpoint params, got: ${redactUrl(wsUrl)}`);
   }
   assertSettingsParseable(cwd);
-  const settings = loadOrDefault(cwd);
+  const settings = loadOrDefault(cwd, opts);
   const previousWsUrl    = settings.wsUrl;
   settings.wsUrl         = wsUrl;
   settings.serverBaseUrl = parsed.serverBaseUrl;
@@ -465,7 +476,7 @@ export async function applySetupUrl(cwd: string, setupUrl: string, opts: BindOpt
     throw new Error('Setup response did not include a wsUrl');
   }
   assertSettingsParseable(cwd);
-  const settings = loadOrDefault(cwd);
+  const settings = loadOrDefault(cwd, opts);
   const previousWsUrl = settings.wsUrl;
   settings.wsUrl = d.wsUrl;
   if (d.apiKey)        { settings.serverApiKey  = d.apiKey; }

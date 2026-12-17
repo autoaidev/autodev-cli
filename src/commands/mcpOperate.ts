@@ -109,8 +109,28 @@ export function describePush(msg: Record<string, unknown>): string | null {
   return null;
 }
 
+/**
+ * MCP protocol revision with background tasks. A client that speaks it (Claude Code)
+ * gets the office's own wait_for_events: the call returns at once, the client polls it
+ * in the background, and a message starts a turn even in an idle session.
+ */
+const MODERN_PROTOCOL = '2026-07-28';
+
+/** Does this request come from a client on MODERN_PROTOCOL? It says so on every request. */
+export function isModernRequest(params: unknown): boolean {
+  const meta = (params as { _meta?: Record<string, unknown> } | undefined)?._meta;
+  return meta?.['io.modelcontextprotocol/protocolVersion'] === MODERN_PROTOCOL;
+}
+
+/** Can its call be answered with a background task? */
+export function canRunAsTask(params: unknown): boolean {
+  const meta = (params as { _meta?: Record<string, unknown> } | undefined)?._meta;
+  const caps = meta?.['io.modelcontextprotocol/clientCapabilities'] as { extensions?: Record<string, unknown> } | undefined;
+  return !!caps?.extensions?.['io.modelcontextprotocol/tasks'];
+}
+
 /** POST a JSON-RPC message to the remote operator MCP; resolve its JSON reply. */
-function proxy(endpoint: string, key: string, body: unknown): Promise<Record<string, unknown>> {
+function proxy(endpoint: string, key: string, body: unknown, protocolVersion?: string): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const u = new URL(endpoint);
     const lib = u.protocol === 'https:' ? https : http;
@@ -122,6 +142,7 @@ function proxy(endpoint: string, key: string, body: unknown): Promise<Record<str
         'Accept': 'application/json',
         'Authorization': `Bearer ${key}`,
         'Content-Length': data.length,
+        ...(protocolVersion ? { 'MCP-Protocol-Version': protocolVersion } : {}),
       },
     }, (res) => {
       let d = '';
@@ -575,6 +596,10 @@ export function mcpOperateCommand(program: Command): void {
       // task/message pushes call this — the same connection that keeps us online
       // also drives the work; no second connection, no polling loop of our own.
       let triggerWork: () => void = () => { /* set by startAutonomy */ };
+      // The client is a live session that can wait for office messages itself (it said so
+      // on a tool call). Its messages are its own: the autonomy worker, a separate headless
+      // claude that bypasses permissions, must not take them.
+      let sessionListens = false;
 
       // Best-effort "flip the office badge to idle" on any bridge teardown. Set by
       // startHookForwarding (which owns the status state-machine); a no-op until
@@ -1346,7 +1371,8 @@ export function mcpOperateCommand(program: Command): void {
       // tools → complete_task with the result. All office calls go over the WS
       // (callOffice); the provider is a pure worker (no nested office connection),
       // and its file activity forwards via the hook/transcript tailers above.
-      // Always on — an mcp-operate agent is a full office citizen, not read-only.
+      // On for any client that can't be woken itself (see sessionListens) — an mcp-operate
+      // agent is a full office citizen, not read-only.
       const startAutonomy = (): void => {
         if (opts.socket === false) { return; }
         const provider = settings.provider || 'claude-cli';
@@ -1436,7 +1462,7 @@ export function mcpOperateCommand(program: Command): void {
             await new Promise<void>((res) => { wake = res; const timer = setTimeout(() => { if (wake === res) { wake = null; res(); } }, 30_000); timer.unref?.(); });
             if (closed) { break; }
             // A dormant (superseded) bridge must not do office work — the winner does.
-            if (working || superseded || removed || !wsReady()) { continue; }
+            if (working || superseded || removed || sessionListens || !wsReady()) { continue; }
             if (!dirty) {
               // Periodic safety net (covers a missed push): only act on real work.
               const has = parsePendingTasks(await officeTool('get_tasks', { status: 'pending' })).length > 0;
@@ -1524,6 +1550,16 @@ export function mcpOperateCommand(program: Command): void {
       };
 
       const dispatch = async (req: { id?: unknown; method?: string; params?: unknown }): Promise<Record<string, unknown> | null> => {
+        const res = await dispatchCall(req);
+        // MODERN_PROTOCOL wants every result typed; the bridge's own tools don't do that.
+        const result = res?.['result'];
+        if (result && typeof result === 'object' && isModernRequest(req.params) && !('resultType' in result)) {
+          (result as Record<string, unknown>)['resultType'] = 'complete';
+        }
+        return res;
+      };
+
+      const dispatchCall = async (req: { id?: unknown; method?: string; params?: unknown }): Promise<Record<string, unknown> | null> => {
         // Notifications (no id) are one-way — nothing to reply. Forward the
         // handshake ones opportunistically but never return a response for them.
         if (req.id === undefined || req.id === null) {
@@ -1542,7 +1578,19 @@ export function mcpOperateCommand(program: Command): void {
         // Removed from the office → every tool call gets one clear error (as an MCP
         // tool result with isError, so the model reads it) instead of a proxy 401.
         if (removed && req.method === 'tools/call') { return removedToolResult(req.id); }
-        if (req.method === 'tools/call' && params?.name === 'wait_for_events') {
+        const modern = isModernRequest(req.params);
+        if (modern && !sessionListens && req.method === 'tools/call' && canRunAsTask(req.params)) {
+          sessionListens = true;
+          logErr('🤖 autonomy: off — this session receives its office messages itself.');
+        }
+        // The client asks which protocol we speak. Offer the newer one only to a user's own
+        // session (the loop is handed its tasks and must not be told to wait for them), and
+        // only if the office has it: otherwise "method not found" keeps the old handshake.
+        if (req.method === 'server/discover' && (isLoopProcess() || !modern)) {
+          return { jsonrpc: '2.0', id: req.id, error: { code: -32601, message: 'Method not found: server/discover' } };
+        }
+        const backgroundWait = req.method === 'tools/call' && params?.name === 'wait_for_events' && modern && canRunAsTask(req.params);
+        if (req.method === 'tools/call' && params?.name === 'wait_for_events' && !backgroundWait) {
           inflight++;
           try {
             // The agent is signalling it has handled its work and is going to wait —
@@ -1697,7 +1745,8 @@ export function mcpOperateCommand(program: Command): void {
 
         inflight++;
         try {
-          const res = await callOffice(req);
+          // Newer-protocol requests always go over HTTP: the header tells the office so.
+          const res = modern ? await proxy(endpoint, key, req, MODERN_PROTOCOL) : await callOffice(req);
           // The user's own session while an AutoDev loop owns this character's
           // office connection: say so in the first tool result (and again if a
           // different loop takes over) instead of splitting silently.
@@ -1713,7 +1762,11 @@ export function mcpOperateCommand(program: Command): void {
           // Advertise the local streaming tool alongside the server's own tools.
           if (req.method === 'tools/list') {
             const result = res['result'] as { tools?: unknown[] } | undefined;
-            if (result && Array.isArray(result.tools)) { result.tools.push(WAIT_TOOL, ASK_USER_TOOL, ...GRAPH_TOOLS); }
+            if (result && Array.isArray(result.tools)) {
+              // On the newer protocol the office lists its own wait_for_events.
+              const hasWait = (result.tools as Array<{ name?: unknown }>).some((t) => t?.name === WAIT_TOOL.name);
+              result.tools.push(...(hasWait ? [] : [WAIT_TOOL]), ASK_USER_TOOL, ...GRAPH_TOOLS);
+            }
           }
           // Track the agent's own start_task/complete_task so reconcileOpenTasks can
           // finalize anything it starts but never completes (only on a successful

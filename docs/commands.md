@@ -361,6 +361,8 @@ Run the MCP server that operates a pixel-office character. It proxies the office
 operator MCP (`<origin>/api/office-mcp`) and adds the client-side tools `wait_for_events`,
 `ask_user` and the project-graph `graph_*` tools. Speaks stdio by default. Usually
 launched by the `pixel-office` entry that the MCP sync writes; see [mcp.md](mcp.md#the-pixel-office-entry).
+In Claude Code `wait_for_events` waits in the background and wakes the session; see
+[office.md](office.md#hearing-from-the-office-in-an-idle-session).
 
 | Flag | Default | Effect |
 |---|---|---|

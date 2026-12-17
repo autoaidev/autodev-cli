@@ -230,18 +230,31 @@ provider configs, so a chat client opened in that folder becomes the character. 
   `complete_task`, `report`, `set_status`, `check_messages`, `send_message`, `list_agents`,
   `assign_task`, `get_room`, …;
 - adds `wait_for_events` (long-poll for steers, messages and tasks; 25 seconds by default,
-  55 at most), `ask_user` (ask the human a question or a multi-step wizard and block for the
+  55 at most; see [below](#hearing-from-the-office-in-an-idle-session)), `ask_user` (ask the human a question or a multi-step wizard and block for the
   answer), and the project-graph `graph_*` tools;
 - forwards the client's own tool activity (from `.autodev/hooks-events.jsonl`) and
   narration to the office, and derives working/idle presence from it;
 - for Claude providers, picks up assigned tasks and A2A messages and runs them with a
-  `claude` worker;
+  separate headless `claude` worker, unless the client is a session that can listen for
+  them itself (below): then they go to that session;
 - redacts secrets from everything it sends.
 
 Only one bridge per workspace is live (`.autodev/mcp-operate.lock`, newest wins). A
 replaced bridge keeps serving its client over HTTP but drops its socket. When a live
 `autodev start` loop owns the slug, the bridge doesn't open a presence socket, so the two
 don't steal the connection from each other.
+
+### Hearing from the office in an idle session
+
+With a client that runs MCP calls as background tasks (Claude Code 2.1.304+ in a terminal,
+2.1.331+ in VS Code), `wait_for_events` returns at once and keeps waiting in the background.
+The session goes idle, you can type as usual, and a message or task from a person or a
+teammate starts a new turn. The session calls it in its first turn and again after each
+notification. `/tasks` shows it and stops it. It works the same for this bridge and for a
+plain `http` entry pointing at `/api/office-mcp`.
+
+It lets office messages start turns with the session's current permissions, so people who can
+message the character can set it to work, also in `bypassPermissions` mode.
 
 To register the bridge by hand in a client:
 

@@ -13,6 +13,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { isAttachedRoot } from '../../core/attachedFolder';
 
 function grokSessionsDbPath(): string {
   const base = process.env['GROK_HOME'] || path.join(os.homedir(), '.grok');
@@ -122,6 +123,7 @@ export function newestGrokSessionDir(cwd: string): string | undefined {
  */
 export function getGrokLatestSessionId(root: string): string | undefined {
   try {
+    if (isAttachedRoot(root)) { return undefined; } // the newest one there is the user's own
     const d = newestGrokSessionDir(path.resolve(root));
     return d ? path.basename(d) : undefined;
   } catch { return undefined; }

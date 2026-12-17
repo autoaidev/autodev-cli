@@ -298,6 +298,21 @@ It takes effect when `mcp-operate` next starts, and `false` counts at once. Like
 own project), beside an AutoDev loop, or while a session of the character listens, and it
 checks again before every task. `--no-worker` keeps it off whatever you set.
 
+### Upgrading from 1.9.2 to 1.10.0
+
+`autodev mcp-operate` no longer starts a Claude of its own. Up to 1.9.2 it ran a separate
+Claude, with permission checks off, for every office task and message. Now your tasks wait
+for your session.
+
+If you keep a character online with nobody at the keyboard, for example with `launch.sh
+--bridge`, its tasks will wait too. To have them done as before, run `autodev config set
+officeWorker true` once in that folder (or `npx -y autodev-cli config set officeWorker
+true`) and restart the script. New copies of `launch.sh` already contain that line.
+
+The office can no longer turn on accepting MCP servers that run programs on your computer.
+If you want that, run `autodev config set mcpUpdateEnabled true`. Plain http servers from
+the office, such as your character's memory, work without it.
+
 ### What these switches don't protect from
 
 They stop the office from using its ordinary means: settings, pushed MCP servers and the

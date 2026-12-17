@@ -714,15 +714,16 @@ export function settingsFileUnparseable(root: string): string | null {
  * Keys a remote `settings_update` WS frame is ALLOWED to set. STRICT whitelist, so a frame
  * never reaches settings such as serverApiKey, provider, wsUrl or filesystem paths.
  *
- * `mcpUpdateEnabled` may only be turned OFF that way: accepting pushed MCP servers means
- * running programs the office chose, and that is for the person at this computer.
+ * `mcpUpdateEnabled` may only be turned OFF that way: it accepts pushed MCP servers
+ * that run programs, and that is for the person at this computer. Pushed http servers start
+ * nothing and are accepted without it (pushedMcp.ts).
  */
 export const REMOTE_SETTINGS_UPDATE_WHITELIST = ['mcpUpdateEnabled', 'skillUpdateEnabled'] as const;
 
 /** Why a `settings_update` that asks for it changed nothing, for the log; '' otherwise. */
 export function remoteMcpUpdateHint(raw: Record<string, unknown>): string {
   return raw?.['mcpUpdateEnabled'] === true
-    ? 'the office can turn mcpUpdateEnabled off, not on. To accept MCP servers it pushes (they run programs here): autodev config set mcpUpdateEnabled true'
+    ? 'the office can turn mcpUpdateEnabled off, not on. Its http MCP servers work without it; to accept ones that run programs here: autodev config set mcpUpdateEnabled true'
     : '';
 }
 

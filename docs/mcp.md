@@ -86,12 +86,26 @@ such an entry.
   and listing one there has no effect. A disabled built-in is absent from `.mcp.json`, so
   `mcp list` doesn't show it.
 
+## Servers the office pushes
+
+The office can give a character MCP servers (an `mcp_update`), for example its memory:
+
+| Pushed entry | Accepted |
+|---|---|
+| plain `http`/`sse` | Always. It starts no program here. Your own entry of the same name stays as it is. |
+| runs a `command`, or contains something a client fills in from this computer (`${VAR}`, `$(…)`, `{env:…}`, `{file:…}`) | Only after `autodev config set mcpUpdateEnabled true`. The pushed set then replaces all your user entries. |
+| has a `headersHelper`, uses a shell, or runs AutoDev itself | Never |
+
+In an attached folder (your own project) they go to `.autodev/mcp-remote.json` for the AutoDev
+loop only; `.mcp.json` is never changed. `mcp-operate` writes `.mcp.json` only in a workspace
+AutoDev is bound to, and not when git tracks that file, unless `mcpUpdateEnabled` is on.
+
 ## The sync (fan-out)
 
 `syncProjectMcpServers` runs after every `autodev mcp add/rm/enable/disable/resync/detect
 --enable`, on `connect` (and the top-level `--connect`/`--setup-url`), and at loop startup
-when the workspace is office-bound. It also runs when the office pushes an `mcp_update`
-and `mcpUpdateEnabled` is on. `init` does not sync. An unbound workspace gets provider files
+when the workspace is office-bound. It also runs when the office pushes servers
+([below](#servers-the-office-pushes)). `init` does not sync. An unbound workspace gets provider files
 only after its first `autodev mcp` command.
 
 The effective set is the enabled built-ins plus the enabled user entries. A user entry with

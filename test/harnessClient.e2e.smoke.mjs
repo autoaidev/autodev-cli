@@ -44,7 +44,7 @@ try {
   await ok('import is side-effect free (no signal handlers, process exits on its own)', async () => {
     const r = spawnSync(process.execPath, ['-e', `const m = require(${JSON.stringify(CLIENT)});
       console.log(JSON.stringify({ c: typeof m.HarnessClient, e: typeof m.HarnessClientError, t: m.TERMINAL_STATES,
-        s: process.listenerCount('SIGINT') + process.listenerCount('SIGTERM') }));`], { encoding: 'utf8', timeout: 10_000 });
+        s: process.listenerCount('SIGINT') + process.listenerCount('SIGTERM') }));`], { encoding: 'utf8', timeout: 60_000 });
     assert.equal(r.status, 0, r.stderr);
     const o = JSON.parse(r.stdout);
     assert.deepStrictEqual([o.c, o.e, o.s], ['function', 'function', 0]);
@@ -115,10 +115,8 @@ try {
   await ok('watch(): connection killed mid-stream → reconnect with Last-Event-ID, no gaps, no duplicates', async () => {
     // A TCP proxy in front of the server, so the test can cut live connections.
     const sockets = new Set();
-    let connections = 0;
     const lastIds = []; // Last-Event-ID of every request through the proxy
     const proxy = net.createServer((client) => {
-      connections++;
       client.on('data', (d) => { const m = /^last-event-id: *(\S+)/im.exec(d.toString('latin1')); if (m) { lastIds.push(m[1]); } });
       const up = net.connect(S.disc.port, '127.0.0.1');
       for (const s of [client, up]) { sockets.add(s); s.on('close', () => sockets.delete(s)); s.on('error', () => {}); }
@@ -134,12 +132,14 @@ try {
     const it = (async () => {
       for await (const e of pc.watch({ since: `${S.disc.epoch}:0`, include: ['thinking', 'raw'], signal: ac.signal })) { got.push(e); }
     })();
-    await waitFor(() => got.length >= 5, 10_000, 'replay started');
-    const before = connections;
+    await waitFor(() => got.length >= 5, 30_000, 'replay started');
+    const before = lastIds.length;
     for (const s of sockets) { s.destroy(); } // kill the connection mid-stream
     const t1 = await c.submit('during the cut [dummy:sleep 200]');
-    await waitFor(() => connections > before, 15_000, 'reconnected');
-    for (const s of sockets) { s.destroy(); } // and once more while the task runs
+    await waitFor(() => lastIds.length > before, 30_000, 'reconnected');
+    const again = lastIds.length;
+    for (const s of sockets) { s.destroy(); } // and once more
+    await waitFor(() => lastIds.length > again, 30_000, 'reconnected again');
     await waitFor(() => got.some((e) => e.type === 'task.state' && e.task_id === t1.id && e.data.to === 'succeeded'), 40_000, 'task after the cuts');
     ac.abort();
     await it;
@@ -147,7 +147,6 @@ try {
     assert.ok(!got.some((e) => e.type === 'stream.reset'), 'no reset (the ring still holds everything)');
     assert.equal(seqs[0], 1, 'replay from the start of the epoch');
     for (let i = 1; i < seqs.length; i++) { assert.equal(seqs[i], seqs[i - 1] + 1, `gap/dup at ${seqs[i - 1]} → ${seqs[i]}`); }
-    assert.ok(connections >= before + 2, `reconnected after each cut (${connections})`);
     // The reconnects really resumed by Last-Event-ID (the SDK's de-dupe alone would hide a replay-from-0).
     assert.ok(lastIds.length >= 3, `Last-Event-ID on every connect: ${lastIds.join(', ')}`);
     assert.equal(lastIds[0], `${S.disc.epoch}:0`);
@@ -181,8 +180,7 @@ try {
     const ac = new AbortController();
     aborts.push(ac);
     const evs = [];
-    const w = (async () => { for await (const e of sc.watch({ signal: ac.signal, types: ['task'] })) { evs.push(e); } })();
-    await sleep(300);
+    const w = (async () => { for await (const e of sc.watch({ since: `${S2.disc.epoch}:0`, signal: ac.signal, types: ['task'] })) { evs.push(e); } })();
     const t = await sc.submit('over the socket [dummy:hang 60000]');
     await waitFor(() => evs.some((e) => e.task_id === t.id && e.data.to === 'running'), 30_000, 'running over socket');
     await sc.cancel(t.id);

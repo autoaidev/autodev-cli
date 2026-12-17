@@ -1,4 +1,4 @@
-import { CONSENT_KEYS, consentFile, consentSince, setConsent, type ConsentKey } from '../core/localConsent';
+import { CONSENT_KEYS, consentFile, consentIgnored, consentSince, setConsent, type ConsentKey } from '../core/localConsent';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Command } from 'commander';
@@ -84,6 +84,8 @@ export function configCommand(program: Command): void {
       }
       log.plain('');
       log.info(`File: ${consentFile()} (your own decisions about this folder)`);
+      const ignored = consentIgnored();
+      if (ignored) { log.warn(ignored); }
       for (const k of CONSENT_KEYS) { log.plain(`  ${k.padEnd(28)} ${consentSince(cwd, k) ? `true (since ${consentSince(cwd, k)})` : 'false'}`); }
     });
 
@@ -147,7 +149,7 @@ export function configCommand(program: Command): void {
     .option('--reveal', 'Print secret values (tokens, keys, passwords, wsUrl token) unmasked')
     .action((key: string, workspacePath: string | undefined, opts: { reveal?: boolean }) => {
       const cwd      = workspacePath ? path.resolve(workspacePath) : process.cwd();
-      if (isConsentKey(key)) { console.log(String(consentSince(cwd, key) !== null)); return; }
+      if (isConsentKey(key)) { const no = consentIgnored(); if (no) { process.stderr.write(`${no}\n`); } console.log(String(consentSince(cwd, key) !== null)); return; }
       const settings = loadSettingsForRoot(cwd);
       if (!(key in settings)) {
         log.error(`Unknown key "${key}"`);

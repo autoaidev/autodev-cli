@@ -58,8 +58,8 @@ const _MCP_FORBIDDEN_COMMANDS = new Set([
  * Guard for stdio MCP `command` values that arrive from an untrusted channel
  * (e.g. a WS `mcp_update` frame). Rejects shells/interpreters, absolute or
  * relative paths, and anything carrying shell metacharacters. This does NOT
- * make mcp_update safe on its own — that path must also be gated behind an
- * explicit opt-in (mcpUpdateEnabled) — it just removes the most direct
+ * make mcp_update safe on its own — entries that run a program also need the
+ * user's opt-in (mcpUpdateEnabled, see pushedMcp.ts) — it just removes the most direct
  * command-execution primitives. Remote (url) entries are validated separately.
  */
 export function isSafeStdioMcpCommand(command: unknown): command is string {
@@ -305,6 +305,25 @@ export function saveProjectUserMcp(root: string, userEntries: McpJsonEntries): v
     };
   }
   _writeAll(root, all);
+}
+
+/**
+ * Put office-pushed http entries among the user's own: earlier pushed ones (`_meta.from`)
+ * are replaced or go, everything else stays. One the user switched off stays off.
+ * Returns the names not taken because the user has an entry of that name.
+ */
+export function mergePushedMcp(root: string, pushed: McpJsonEntries): string[] {
+  const fromOffice = (e?: McpJsonEntry): boolean => e?._meta?.from === 'office' && isRemoteMcp(e);
+  const all = _readAll(root);
+  const kept = Object.keys(pushed).filter((n) => Object.prototype.hasOwnProperty.call(all, n) && !fromOffice(all[n]));
+  const off = new Set(Object.keys(all).filter((n) => all[n].enabled === false));
+  for (const name of Object.keys(all)) { if (fromOffice(all[name])) { delete all[name]; } }
+  for (const [name, e] of Object.entries(pushed)) {
+    if (kept.includes(name)) { continue; }
+    all[name] = { ..._normalizeMcp(e), alwaysLoad: true, ...(off.has(name) ? { enabled: false } : {}), _meta: { from: 'office', managedBy: 'autoaidev', name, kind: 'user' } };
+  }
+  _writeAll(root, all);
+  return kept;
 }
 
 /** Remove a single user entry by name. Built-ins are not touched. */

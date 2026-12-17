@@ -46,7 +46,8 @@ import { WebhookPoller } from './webhookPoller';
 import { EmailTaskPoller } from './emailPoller';
 import { resolveConfiguredModel } from './core/modelInfo';
 import { applyRuntimeModel } from './core/runnerDefaults';
-import { loadProjectUserMcp, saveProjectUserMcp, saveAttachedRemoteMcp, sanitizeRemoteMcpEntries } from './core/projectMcp';
+import { loadProjectUserMcp } from './core/projectMcp';
+import { applyPushedMcp } from './core/pushedMcp';
 import { sanitizeRemoteSkills, saveProjectSkills, foldSkillsIntoProfile, providerConsumesSkills } from './core/projectSkills';
 import { applySkillsToSoul } from './connect';
 import { isAttachedRoot, resolveTodoPath } from './core/attachedFolder';
@@ -1442,38 +1443,14 @@ export class TaskLoopRunner implements LoopControl {
   private _handleMcpUpdate(entries: Record<string, unknown>): void {
     const root = this._workspaceRoot;
     if (!root) return;
-    // Opt-in gate: writing remote-supplied MCP config spawns stdio child
-    // processes on restart (code-execution surface). Ignore unless explicitly
-    // enabled, mirroring enableFileBrowser / gitEnabled.
-    if (!this._settings?.mcpUpdateEnabled) {
-      this._cb?.log('🔒 mcp_update ignored — mcpUpdateEnabled is off (set it in .autodev/settings.json to allow)');
-      return;
-    }
-    this._cb?.log('🔧 mcp_update received — validating and writing .mcp.json…');
-    // Reject entries that would execute an arbitrary shell / path command.
-    const { safe, rejected } = sanitizeRemoteMcpEntries(entries);
-    if (rejected.length) {
-      this._cb?.log(`⚠️ mcp_update dropped ${rejected.length} unsafe entr${rejected.length === 1 ? 'y' : 'ies'}: ${rejected.join(', ')}`);
-    }
-    if (Object.keys(safe).length === 0) {
-      this._cb?.log('⚠️ mcp_update had no safe entries — not writing config or restarting.');
-      return;
-    }
     try {
-      // Attached folder (the user's own project): never the repo's .mcp.json —
-      // the entries go to .autodev/mcp-remote.json, and only the loop's own
-      // per-process MCP config (under .autodev/) picks them up.
-      const attached = isAttachedRoot(root);
-      if (attached) { saveAttachedRemoteMcp(root, safe); } else { saveProjectUserMcp(root, safe); }
-      ConfigManager.syncProjectMcpServers(root, (m) => this._cb?.log(m));
-      void ConfigManager.reportProjectMcp(root, (m) => this._cb?.log(m));
-      this._cb?.log(attached
-        ? '✅ MCP config saved to .autodev/mcp-remote.json (attached folder — your .mcp.json is untouched) — restarting loop…'
-        : '✅ MCP config synced to .mcp.json, opencode.json, .vscode/mcp.json — restarting loop…');
+      // Nothing new (the office sends the same servers on every connect): keep running.
+      if (!applyPushedMcp(root, entries, this._settings?.mcpUpdateEnabled === true, (m) => this._cb?.log(m))) { return; }
     } catch (err) {
       this._cb?.log(`⚠️ MCP update failed: ${err instanceof Error ? err.message : String(err)}`);
       return;
     }
+    this._cb?.log('🔧 mcp_update: the MCP servers changed — restarting loop…');
     void this.restart();
   }
 

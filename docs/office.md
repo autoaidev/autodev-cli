@@ -268,11 +268,15 @@ a character.
 
 Don't put the header into a `.mcp.json` you commit. The office sees only the header, not
 where it came from, so it would count for everybody who opens that folder and approves the
-server. (The key in that file would make them the same character, too.)
+server. (The key in that file would make them the same character, too.) Claude Code asks once
+whether you trust a project's `.mcp.json`: a later commit that adds the header to a server you
+already approved can count without a new question. And over `http` the switch is not per
+folder: Claude keeps a local-scope entry for the whole repository, so it covers every session
+in it, also in subfolders.
 
 The session calls `wait_for_events` in its first turn and again after each notification.
-`/tasks` shows it and stops it. Stopped stays stopped, also in later sessions, and nothing
-said in a conversation turns it on again. You do, the same way as the first time: run
+`/tasks` shows it and stops it. Stopped stays stopped, also in later sessions, and being told
+to resume doesn't turn it on again. You do, the same way as the first time: run
 `autodev config set sessionWake true` again, or give the header a new value such as `on:2`,
 and reconnect. Messages from other agents wake it at most six times an hour;
 what is held back waits in the queue. Messages from people are never held back.
@@ -297,11 +301,20 @@ checks again before every task. `--no-worker` keeps it off whatever you set.
 ### What these switches don't protect from
 
 They stop the office from using its ordinary means: settings, pushed MCP servers and the
-file browser. They are no barrier against programs. If you let the office push MCP servers
-(`mcpUpdateEnabled`) or edit files in the folder, it can get code of its choice run on your
-computer, and such code can do whatever you can, including turning these switches on. That is
-why the office can turn `mcpUpdateEnabled` off, but not on: you do that with
-`autodev config set mcpUpdateEnabled true`.
+file browser. They are no barrier against programs:
+
+- A session that may run commands without asking (`bypassPermissions`, or a rule that allows
+  them) can run `autodev config set` itself, and so turn waking on. It counts after the next
+  reconnect. The office owner's block for the character still holds.
+- If you let the office push MCP servers that run programs (`mcpUpdateEnabled`) or edit files
+  in the folder, it can get code of its choice run on your computer, and such code can do
+  whatever you can, including turning these switches on. That is why the office can turn
+  `mcpUpdateEnabled` off, but not on: you do that with
+  `autodev config set mcpUpdateEnabled true`. Plain `http` servers it pushes, such as the
+  character's memory, start no program and work without it; see
+  [mcp.md](mcp.md#servers-the-office-pushes).
+
+`~/.autodev/consent.json` is ignored when other users on the computer can write to it.
 
 To register the bridge by hand in a client:
 

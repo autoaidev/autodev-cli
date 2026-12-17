@@ -21,9 +21,18 @@ export async function waitFor(pred, ms, what) {
   throw new Error(`timed out waiting for: ${what}`);
 }
 
+/** A temp folder that goes when the test process ends, however it ends. */
+const made = [];
+process.on('exit', () => { for (const d of made) { try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* still in use */ } } });
+function tempDir(prefix) {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  made.push(d);
+  return d;
+}
+
 /** Isolate HOME so no user ~/.autodev config leaks in. Call before importing out/. */
 export function isolateHome() {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-fakeloop-home-'));
+  const home = tempDir('autodev-fakeloop-home-');
   process.env.HOME = home;
   process.env.USERPROFILE = home;
   return home;
@@ -45,7 +54,7 @@ export async function startFakeLoop({
   const { newMessageOutput } = await import('../../out/sessionState.js');
   const { parseTodo, markDone, markInProgress } = await import('../../out/todo.js');
 
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-fakeloop-'));
+  const root = tempDir('autodev-fakeloop-');
   fs.mkdirSync(path.join(root, '.autodev'), { recursive: true });
   fs.writeFileSync(path.join(root, '.autodev', 'settings.json'), JSON.stringify({
     provider: 'dummy', loopInterval: 1, resumeSession: true, ...settings,

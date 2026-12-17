@@ -17,12 +17,12 @@ import { handleFbRequest } from '../fileBrowser';
 import { handleGitRequest } from '../git/gitRequest';
 import { VncSessionManager } from '../vnc/manager';
 import { RdpSessionManager } from '../rdp/manager';
-import { saveProjectUserMcp, saveAttachedRemoteMcp, sanitizeRemoteMcpEntries } from '../core/projectMcp';
+import { applyPushedMcp } from '../core/pushedMcp';
 import { clearSessionBridgeMarker, isAttachedRoot, isLoopProcess, loopOwnsConnectionNotice, writeSessionBridgeMarker } from '../core/attachedFolder';
 import { sanitizeRemoteSkills, saveProjectSkills, foldSkillsIntoProfile, providerConsumesSkills } from '../core/projectSkills';
 import { applySkillsToSoul } from '../connect';
 import { ConfigManager } from '../configManager';
-import { CONSENT_KEYS, consentSince, WAKE_HEADER } from '../core/localConsent';
+import { CONSENT_KEYS, consentIgnored, consentSince, WAKE_HEADER } from '../core/localConsent';
 import { CLI_VERSION } from '../version';
 import { buildNotificationEvent } from '../core/liveNarration';
 import { extractClaudeUsage, type ClaudeUsagePayload } from '../core/claudeUsage';
@@ -603,6 +603,8 @@ export function mcpOperateCommand(program: Command): void {
       // claude that bypasses permissions, must not take them.
       let sessionListens = false;
       // The user's own switches for this folder, read once (localConsent.ts).
+      const ignored = consentIgnored();
+      if (ignored) { process.stderr.write(`🔒 ${ignored}\n`); }
       const wakeSince = consentSince(cwd, 'sessionWake');
       const workerSince = consentSince(cwd, 'officeWorker');
 
@@ -675,37 +677,17 @@ export function mcpOperateCommand(program: Command): void {
 
       // ── Live MCP-config reload (mcp_update frame) ────────────────────────────
       // The loop restarts to pick up a new .mcp.json; a bridge can't restart, so
-      // it syncs the config to disk (gated by mcpUpdateEnabled) and logs that a
+      // it syncs the config to disk (pushedMcp.ts) and logs that a
       // relaunch is needed to spawn any newly-added stdio MCP servers. It also
       // refreshes the bridge's own feature gates from disk (fileBrowser/git/…).
       const handleMcpUpdate = (entries: Record<string, unknown>): void => {
         // Refresh feature gates from disk first — mirrors the loop re-reading
         // settings on restart (a settings edit often accompanies an mcp_update).
         reloadBridgeSettings();
-        if (!mcpUpdateEnabled) {
-          logErr('🔒 mcp_update ignored — mcpUpdateEnabled is off (set it in .autodev/settings.json or pass --mcp-update to allow)');
-          return;
-        }
-        logErr('🔧 mcp_update received — validating and writing .mcp.json…');
-        const { safe, rejected } = sanitizeRemoteMcpEntries(entries);
-        if (rejected.length) {
-          logErr(`⚠️ mcp_update dropped ${rejected.length} unsafe entr${rejected.length === 1 ? 'y' : 'ies'}: ${rejected.join(', ')}`);
-        }
-        if (Object.keys(safe).length === 0) {
-          logErr('⚠️ mcp_update had no safe entries — not writing config.');
-          return;
-        }
         try {
-          // Attached folder (the user's own project — this bridge may be serving
-          // the user's OWN session): never the repo's .mcp.json; the entries go to
-          // .autodev/mcp-remote.json for the AutoDev loop's per-process config.
-          const attached = isAttachedRoot(cwd);
-          if (attached) { saveAttachedRemoteMcp(cwd, safe); } else { saveProjectUserMcp(cwd, safe); }
-          ConfigManager.syncProjectMcpServers(cwd, logErr);
-          void ConfigManager.reportProjectMcp(cwd, logErr);
-          logErr(attached
-            ? '✅ MCP config saved to .autodev/mcp-remote.json (attached folder — .mcp.json untouched; used by the AutoDev loop, not by your own session).'
-            : '✅ MCP config synced to .mcp.json, opencode.json, .vscode/mcp.json — relaunch `autodev mcp-operate` to spawn any newly-added MCP servers.');
+          // Serves the user's own session, perhaps in their own project: there it never
+          // writes .mcp.json.
+          if (applyPushedMcp(cwd, entries, mcpUpdateEnabled, logErr, true)) { logErr('🔧 mcp_update: relaunch `autodev mcp-operate` to use the changed MCP servers.'); }
         } catch (err) {
           logErr(`⚠️ MCP update failed: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -1792,7 +1774,7 @@ const off = workerOff();
           // Newer-protocol requests always go over HTTP: the header tells the office so.
           const res = modern ? await proxy(endpoint, key, req, {
             'MCP-Protocol-Version': MODERN_PROTOCOL,
-            // As it was when this bridge started, so nothing said in the session turns it
+            // As it was when this bridge started, so no office message turns it
             // on; turning it off counts at once. The time makes turning it on anew a new
             // value, which is what lifts an earlier stop.
             [WAKE_HEADER]: wakeSince && consentSince(cwd, 'sessionWake') ? `on:${wakeSince}` : 'off',

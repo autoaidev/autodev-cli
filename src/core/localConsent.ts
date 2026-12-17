@@ -20,11 +20,12 @@ import { writeFileSecure } from './secureFile';
 //   { "folders": { "/home/ana/shop": { "sessionWake": "2026-12-17T10:00:00.000Z" } } }
 //
 // The value is when it was turned on. `mcp-operate` reads the switches when it starts, so
-// nothing said in a running session turns them on; turning them off counts at once.
+// nothing said in a running session turns them on by itself; off counts at once.
 //
 // This keeps the office from using its ordinary means (settings_update, mcp_update, file
 // browser). It can't protect against programs the office may run here: an accepted pushed
-// MCP server (mcpUpdateEnabled) or an edited script can do whatever the user can.
+// MCP server (mcpUpdateEnabled) or an edited script can do whatever the user can. The same
+// goes for a session that may run commands without asking: it can run `autodev config set`.
 // ---------------------------------------------------------------------------
 
 export type ConsentKey = 'sessionWake' | 'officeWorker';
@@ -47,7 +48,25 @@ function folderKey(root: string): string {
 
 type Folders = Record<string, Record<string, unknown>>;
 
+/**
+ * Why the file doesn't count, or null: another user of this computer could have written it.
+ * Its folder may be writable for the user's private group (umask 002), the file may not.
+ */
+export function consentIgnored(): string | null {
+  const uid = process.getuid?.();
+  if (uid === undefined) { return null; } // Windows: the profile folder is the user's
+  const foreign = (p: string, privateGroup: boolean): boolean => {
+    let st: fs.Stats;
+    try { st = fs.statSync(p); } catch { return false; }
+    return (st.uid !== uid && st.uid !== 0) || (st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !(privateGroup && st.gid === uid));
+  };
+  const file = consentFile();
+  return fs.existsSync(file) && (foreign(file, false) || foreign(path.dirname(file), true))
+    ? `${file} is ignored: other users on this computer can write to it. Run \`autodev config set\` again to replace it.` : null;
+}
+
 function readFolders(): Folders {
+  if (consentIgnored()) { return {}; }
   const r = readJsonConfig(consentFile());
   const f = r.ok ? r.value['folders'] : undefined;
   return f && typeof f === 'object' && !Array.isArray(f) ? f as Folders : {};
@@ -64,7 +83,7 @@ export function consentSince(root: string, key: ConsentKey): string | null {
 /** Turn a switch on (anew, which also lifts an earlier stop) or off. */
 export function setConsent(root: string, key: ConsentKey, on: boolean): void {
   const file = consentFile();
-  const r = readJsonConfig(file);
+  const r = consentIgnored() ? { ok: true as const, value: {} } : readJsonConfig(file);
   if (!r.ok) { throw new Error(`${file} does not parse (${r.error}) — fix or delete it`); }
   const folders = readFolders();
   const k = folderKey(root);
@@ -72,10 +91,14 @@ export function setConsent(root: string, key: ConsentKey, on: boolean): void {
   if (on) { entry[key] = new Date().toISOString(); } else { delete entry[key]; }
   const next: Folders = Object.fromEntries(Object.entries(folders).filter(([p]) => p !== k));
   if (Object.keys(entry).length) { next[k] = entry; }
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  try { fs.chmodSync(dir, fs.statSync(dir).mode & 0o755); } catch { /* not ours, or no modes here */ }
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSecure(tmp, JSON.stringify({ ...r.value, folders: next }, null, 2) + '\n');
   fs.renameSync(tmp, file);
+  const ignored = on ? consentIgnored() : null;
+  if (ignored) { throw new Error(ignored); }
 }
 
 /** Remove the wake switch from an MCP entry that came from the office. */

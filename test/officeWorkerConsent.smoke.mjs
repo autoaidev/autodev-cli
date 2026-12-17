@@ -236,6 +236,23 @@ try {
     run('set', 'sessionWake', 'off');
     assert.strictEqual(consentSince(dir, 'sessionWake'), null);
   });
+  if (process.platform !== 'win32') {
+    await ok('a consent file other users can write to is ignored', async () => {
+      const dir = path.join(TMP, 'shared'); fs.mkdirSync(dir);
+      const home = path.dirname(consentFile());
+      setConsent(dir, 'sessionWake', true);
+      const on = () => consentSince(dir, 'sessionWake') !== null;
+      assert.ok(on());
+      for (const [p, mode, good] of [[consentFile(), 0o666, 0o600], [consentFile(), 0o620, 0o600], [home, 0o777, 0o755]]) {
+        fs.chmodSync(p, mode); assert.ok(!on(), `${p} ${mode.toString(8)}`);
+        fs.chmodSync(p, good); assert.ok(on());
+      }
+      fs.chmodSync(consentFile(), 0o666); fs.chmodSync(home, 0o777);
+      setConsent(dir, 'officeWorker', true);
+      assert.ok(consentSince(dir, 'officeWorker'), 'setting it again repairs both');
+      assert.ok(!on(), 'what others may have written is gone');
+    });
+  }
   await ok('the office can turn neither on', async () => {
     assert.deepStrictEqual(whitelistRemoteSettingsUpdate({ sessionWake: true, officeWorker: true, mcpUpdateEnabled: true, skillUpdateEnabled: true }), { skillUpdateEnabled: true });
     assert.deepStrictEqual(whitelistRemoteSettingsUpdate({ mcpUpdateEnabled: false }), { mcpUpdateEnabled: false }, 'turning it off stays possible');

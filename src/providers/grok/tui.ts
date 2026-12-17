@@ -2615,8 +2615,11 @@ function sendGrokPersistentHeadless(
   // signal `grok --continue` itself uses — NOT a stored id (a stale/mismatched id was the
   // root cause of the instant `--resume <id>` error). resolvedSessionId/getSessionId are
   // kept only for logging + best-effort id display.
-  const hasFolderSession = !!newestGrokSessionDir(path.resolve(root));
+  // Attached folder: `--continue` would take the folder's newest session, the USER's. Only
+  // the loop's own stored one is resumed there, by id, while grok still has it.
   const persistedSid = resolvedSessionId || getSessionId(root, providerId);
+  const ownSid = isAttachedRoot(root) ? (persistedSid && fs.existsSync(grokSessionDirFor(path.resolve(root), persistedSid)) ? persistedSid : '') : undefined;
+  const hasFolderSession = ownSid !== undefined ? !!ownSid : !!newestGrokSessionDir(path.resolve(root));
   // Stateless relaunch: grok mints a throwaway id for THIS turn. persist:false means
   // it never overwrites the STORED session id in session-state.json → the next turn
   // still resumes the real conversation. This is the per-turn safety net, NOT the
@@ -2662,9 +2665,9 @@ function sendGrokPersistentHeadless(
   }
   if (decision === 'continue') {
     const idNote = persistedSid ? ` (${persistedSid.slice(0, 8)}…)` : '';
-    log(`${label}: continuing most-recent session for cwd${idNote} (headless --continue)`);
+    log(ownSid ? `${label}: resuming this loop's own session${idNote}` : `${label}: continuing most-recent session for cwd${idNote} (headless --continue)`);
     sendGrokPrompt(root, promptFilePath, stdoutFile, exitFile, log, {
-      model, showOutput, persist: true, continueSession: true, providerId,
+      model, showOutput, persist: true, ...(ownSid ? { sessionId: ownSid } : { continueSession: true }), providerId,
       resumeProbeMs: PROBE_MS, onResumeHang, onResumeOk,
     });
     return;

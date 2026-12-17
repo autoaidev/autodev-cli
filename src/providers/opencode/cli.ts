@@ -1,5 +1,6 @@
 import { exec, spawn } from 'child_process';
 import { realpathSync as fsRealpath } from 'fs';
+import { isAttachedRoot } from '../../core/attachedFolder';
 
 // ---------------------------------------------------------------------------
 // OpenCode CLI command builder
@@ -89,6 +90,7 @@ export function getLatestOpenCodeSessionId(
   log: (msg: string) => void,
   notBefore = 0,
 ): Promise<string | undefined> {
+  if (isAttachedRoot(cwd)) { return Promise.resolve(undefined); } // the newest one there is the user's own
   return new Promise(resolve => {
     let done = false;
     let stdout = '';

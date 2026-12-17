@@ -161,6 +161,12 @@ function makeSession(env) {
   });
   return { sess, events, logs };
 }
+/** The turn really runs: its prompt is with the agent (a fixed wait is too short on a busy machine). */
+const working = async (sess) => {
+  for (let i = 0; i < 1500 && !(sess.isBusy() && sess._inflight.size > 0); i++) { await sleep(20); }
+  assert.strictEqual(sess.isBusy(), true);
+  assert.ok(sess._inflight.size > 0, 'the prompt was sent');
+};
 const pidsIn = (f) => { try { return fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map(Number); } catch { return []; } };
 
 await ok('AcpSession.cancelTurn: nothing in flight → true', async () => {
@@ -173,8 +179,7 @@ await ok('AcpSession.cancelTurn: agent HONOURS session/cancel → ends fast, pro
   const pidFile = path.join(tmp('autodev-acpc1-'), 'pids');
   const { sess, events } = makeSession({ FAKE_ACP_CANCEL_MODE: 'honour', FAKE_ACP_PIDFILE: pidFile });
   const turn = sess.runTurn('WORK please', () => {});
-  await sleep(200);
-  assert.strictEqual(sess.isBusy(), true);
+  await working(sess);
   const pid = sess.pid;
   const t0 = Date.now();
   assert.strictEqual(await sess.cancelTurn({ graceMs: 3000 }), true);
@@ -199,7 +204,7 @@ await ok('AcpSession.cancelTurn: agent IGNORES session/cancel → SIGKILL after 
   const pidFile = path.join(tmp('autodev-acpc2-'), 'pids');
   const { sess, events, logs } = makeSession({ FAKE_ACP_CANCEL_MODE: 'ignore', FAKE_ACP_PIDFILE: pidFile });
   const turn = sess.runTurn('WORK forever', () => {});
-  await sleep(200);
+  await working(sess);
   const oldPid = sess.pid;
   const t0 = Date.now();
   assert.strictEqual(await sess.cancelTurn({ graceMs: 300 }), true);
@@ -232,10 +237,12 @@ await ok('AcpSession.cancelGraceMs: default 30 s, env override, 0 allowed', asyn
 });
 
 await ok('AcpSession: a prompt turn is NOT cut by the control-request timeout', async () => {
-  process.env.AUTODEV_ACP_REQUEST_TIMEOUT_MS = '150';
   const { sess } = makeSession({ FAKE_ACP_CANCEL_MODE: 'honour' });
   try {
+    await sess.ensureReady(); // the short timeout is for the turn, not for a slow start
+    process.env.AUTODEV_ACP_REQUEST_TIMEOUT_MS = '150';
     const turn = sess.runTurn('WORK long', () => {});
+    await working(sess);
     await sleep(500); // > the 150 ms request timeout
     assert.strictEqual(sess.isBusy(), true, 'the turn is still running past the control timeout');
     await sess.cancelTurn({ graceMs: 2000 });

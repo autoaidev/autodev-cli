@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { exec } from 'child_process';
-import { claudeAttachedShellArgs } from '../../core/attachedFolder';
+import { claudeAttachedShellArgs, isAttachedRoot } from '../../core/attachedFolder';
 
 // ---------------------------------------------------------------------------
 // Claude project-folder / JSONL session helpers
@@ -74,7 +74,13 @@ export function listClaudeSessions(workspacePath: string): Array<{ id: string; m
   }));
 }
 
+/**
+ * The conversation a loop falls back to when it has no session of its own stored. In an
+ * attached folder the newest one is the USER's, so there is no fallback there (the same
+ * holds for getGrokLatestSessionId / getLatestOpenCodeSessionId).
+ */
 export function findLatestClaudeSession(workspacePath: string): string | undefined {
+  if (isAttachedRoot(workspacePath)) { return undefined; }
   return listClaudeSessionFiles(workspacePath)[0]?.name.replace('.jsonl', '');
 }
 

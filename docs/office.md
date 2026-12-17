@@ -235,7 +235,8 @@ provider configs, so a chat client opened in that folder becomes the character. 
 - forwards the client's own tool activity (from `.autodev/hooks-events.jsonl`) and
   narration to the office, and derives working/idle presence from it;
 - for Claude providers, picks up assigned tasks and A2A messages and runs them with a
-  `claude` worker;
+  `claude` worker of its own, in the same folder and with permissions bypassed
+  (`--no-worker` turns that off and leaves them to your session);
 - redacts secrets from everything it sends.
 
 Only one bridge per workspace is live (`.autodev/mcp-operate.lock`, newest wins). A

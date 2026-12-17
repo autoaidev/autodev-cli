@@ -369,6 +369,7 @@ launched by the `pixel-office` entry that the MCP sync writes; see [mcp.md](mcp.
 | `--http-port <port>` | | Serve Streamable HTTP at `http://<host>:<port>/mcp` instead of stdio |
 | `--http-host <host>` | `127.0.0.1` | Bind address for `--http-port` |
 | `--no-socket` | | Don't open the presence WebSocket (poll-only presence) |
+| `--no-worker` | | Never start a `claude` of its own for office tasks and messages. Use it in a folder where you run your own session: the default worker runs there too, with permissions bypassed |
 | `--file-browser` | | Serve the office file browser |
 | `--git` | | Serve the office git panel |
 | `--vnc` | | Serve VNC remote-desktop sessions |

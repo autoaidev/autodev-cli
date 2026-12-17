@@ -152,13 +152,14 @@ export function mcpOperateCommand(program: Command): void {
     .option('--http-port <port>', 'Run a persistent MCP-over-HTTP (Streamable HTTP) server on this port instead of stdio. Point an opencode `type: remote` MCP at http://<host>:<port>/mcp.', (v) => parseInt(v, 10))
     .option('--http-host <host>', 'Bind address for --http-port (default 127.0.0.1).')
     .option('--no-socket', 'Do not open the presence WebSocket (stay on poll-based presence only).')
+    .option('--no-worker', 'Never start a claude of its own for office tasks and messages (by default one runs them in this folder, with permissions bypassed). For a folder where you run your own session.')
     .option('--file-browser', 'Serve the office file browser for this MCP-only agent (read/write files in the workspace over the office file browser).')
     .option('--git', 'Serve the office git panel for this MCP-only agent (status/diff/stage/commit/branch in the workspace over the office git panel).')
     .option('--vnc', 'Serve office VNC remote-desktop sessions for this MCP-only agent (input forwarding + framebuffer streaming).')
     .option('--rdp', 'Serve office RDP remote-desktop sessions for this MCP-only agent (input forwarding + framebuffer streaming).')
     .option('--mcp-update', 'Honor mcp_update frames: sync remote-supplied MCP config into the workspace (relaunch to pick up spawn changes).')
     .option('--skill-update', 'Honor skill_update frames: sync remote-supplied Claude Code skills into the workspace (.claude/skills/<slug>/SKILL.md; live-reloads, no relaunch).')
-    .action(async (workspacePath: string | undefined, opts: { url?: string; key?: string; socket?: boolean; fileBrowser?: boolean; git?: boolean; vnc?: boolean; rdp?: boolean; mcpUpdate?: boolean; skillUpdate?: boolean; httpPort?: number; httpHost?: string }) => {
+    .action(async (workspacePath: string | undefined, opts: { url?: string; key?: string; socket?: boolean; worker?: boolean; fileBrowser?: boolean; git?: boolean; vnc?: boolean; rdp?: boolean; mcpUpdate?: boolean; skillUpdate?: boolean; httpPort?: number; httpHost?: string }) => {
       const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
       // `harness serve --no-office` runs (and their provider children) must not
       // reach the office with the agent key, even when the workspace is bound.
@@ -1346,9 +1347,12 @@ export function mcpOperateCommand(program: Command): void {
       // tools → complete_task with the result. All office calls go over the WS
       // (callOffice); the provider is a pure worker (no nested office connection),
       // and its file activity forwards via the hook/transcript tailers above.
-      // Always on — an mcp-operate agent is a full office citizen, not read-only.
+      // On by default — an mcp-operate agent is a full office citizen, not read-only.
+      // --no-worker: the folder belongs to the user's own session, which reads its tasks
+      // itself; a second, permission-bypassing claude must not work on the same files.
       const startAutonomy = (): void => {
         if (opts.socket === false) { return; }
+        if (opts.worker === false) { logErr('🤖 autonomy: off (--no-worker) — office tasks and messages are left to this session.'); return; }
         const provider = settings.provider || 'claude-cli';
         if (!provider.startsWith('claude')) {
           logErr(`🤖 autonomy: provider '${provider}' is driven by its own supervisor (opencode serve/attach); the bridge auto-runs claude only.`);

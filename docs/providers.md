@@ -135,6 +135,7 @@ which the loop forwards to the office:
 - **Sessions:** always resumed: the stored id first, else the newest session on disk under
   `$GROK_HOME/sessions/<encoded cwd>/` (default `~/.grok`). If a resumed session shows no
   activity, the turn retries once on a fresh session.
+  In an attached folder only the stored one: the newest there is the user's own.
 - **Leader mode** (opt-in, `AUTODEV_GROK_LEADER=1`): a per-workspace grok leader daemon
   plus a keepalive client hold the session warm across loop restarts. Pids are in
   `.autodev/leader.json`; reap with `autodev leader-stop <root>`. If the leader can't start

@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { resolveWithinRoot } from './core/pathSafe';
 import { isAttachedRoot } from './core/attachedFolder';
+import { consentProblem } from './core/localConsent';
 
 // ---------------------------------------------------------------------------
 // fileBrowser — shared office file-browser request handler.
@@ -131,6 +132,8 @@ export function handleFbRequest(opts: HandleFbRequestOptions): void {
           respond(false, { error: 'No content provided' });
           break;
         }
+        const no = consentProblem(root, absPath, content);
+        if (no) { respond(false, { error: no }); break; }
         fs.writeFileSync(absPath, content, 'utf8');
         respond(true);
         break;
@@ -152,6 +155,8 @@ export function handleFbRequest(opts: HandleFbRequestOptions): void {
           respond(false, { error: 'newPath outside workspace' });
           break;
         }
+        const no = consentProblem(root, absNewPath);
+        if (no) { respond(false, { error: no }); break; }
         fs.renameSync(absPath, absNewPath);
         respond(true);
         break;

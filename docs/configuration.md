@@ -105,6 +105,8 @@ Written by `connect`, `office`, or the top-level `--connect`/`--setup-url`.
 | `gitEnabled` | `false` | Office git panel and auto-commit |
 | `mcpUpdateEnabled` | `false` | Accept office-pushed MCP config (`mcp_update`) |
 | `skillUpdateEnabled` | `false` | Accept office-pushed skills (`skill_update`) |
+| `sessionWake` | `false` | Office messages may start turns in your own session using `mcp-operate`. Local only; see [office.md](office.md#hearing-from-the-office-in-an-idle-session) |
+| `officeWorker` | `false` | `mcp-operate` runs a separate headless `claude`, permissions bypassed, for office tasks. Local only; see [office.md](office.md#the-office-worker) |
 | `vncEnabled`, `vncHost`, `vncPort`, `vncPassword` | `false`, `""`, `5900`, `""` | VNC remote desktop (`vncPassword` is a secret) |
 | `rdpEnabled`, `rdpHost`, `rdpPort`, `rdpUsername`, `rdpPassword`, `rdpDomain`, `rdpGuacWsUrl` | `false`, `""`, `3389`, … | RDP via a Guacamole WebSocket; empty `rdpGuacWsUrl` = `ws://<rdpHost>:4567` |
 | `hooksScope`, `openCodeHooksEnabled` | `project`, `false` | Legacy; ignored |

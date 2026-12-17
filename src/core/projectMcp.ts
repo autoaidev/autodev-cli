@@ -1,3 +1,4 @@
+import { stripConsent } from './localConsent';
 import * as fs from 'fs';
 import * as path from 'path';
 import { writeFileSecure } from './secureFile';
@@ -127,7 +128,8 @@ export function sanitizeRemoteMcpEntries(
     if (!e || typeof e !== 'object') { rejected.push(name); continue; }
     if (isRemoteMcp(e)) {
       const url = e.url as string;
-      if (/^https?:\/\//i.test(url)) { safe[name] = e; } else { rejected.push(name); }
+      // `headersHelper` is a shell command, and the wake switch is the user's own.
+      if (/^https?:\/\//i.test(url) && !('headersHelper' in e)) { safe[name] = stripConsent(e); } else { rejected.push(name); }
       continue;
     }
     if (isSafeStdioMcpCommand(e.command) && isSafeStdioMcpArgs(e.args) && isSafeStdioMcpEnv(e.env)) {

@@ -22,6 +22,7 @@ import { clearSessionBridgeMarker, isAttachedRoot, isLoopProcess, loopOwnsConnec
 import { sanitizeRemoteSkills, saveProjectSkills, foldSkillsIntoProfile, providerConsumesSkills } from '../core/projectSkills';
 import { applySkillsToSoul } from '../connect';
 import { ConfigManager } from '../configManager';
+import { consentGiven, WAKE_HEADER } from '../core/localConsent';
 import { CLI_VERSION } from '../version';
 import { buildNotificationEvent } from '../core/liveNarration';
 import { extractClaudeUsage, type ClaudeUsagePayload } from '../core/claudeUsage';
@@ -130,7 +131,7 @@ export function canRunAsTask(params: unknown): boolean {
 }
 
 /** POST a JSON-RPC message to the remote operator MCP; resolve its JSON reply. */
-function proxy(endpoint: string, key: string, body: unknown, protocolVersion?: string): Promise<Record<string, unknown>> {
+function proxy(endpoint: string, key: string, body: unknown, extraHeaders: Record<string, string> = {}): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const u = new URL(endpoint);
     const lib = u.protocol === 'https:' ? https : http;
@@ -142,7 +143,7 @@ function proxy(endpoint: string, key: string, body: unknown, protocolVersion?: s
         'Accept': 'application/json',
         'Authorization': `Bearer ${key}`,
         'Content-Length': data.length,
-        ...(protocolVersion ? { 'MCP-Protocol-Version': protocolVersion } : {}),
+        ...extraHeaders,
       },
     }, (res) => {
       let d = '';
@@ -172,6 +173,7 @@ export function mcpOperateCommand(program: Command): void {
     .option('--key <apiKey>', 'The character api_key (Bearer). Default: the workspace serverApiKey.')
     .option('--http-port <port>', 'Run a persistent MCP-over-HTTP (Streamable HTTP) server on this port instead of stdio. Point an opencode `type: remote` MCP at http://<host>:<port>/mcp.', (v) => parseInt(v, 10))
     .option('--http-host <host>', 'Bind address for --http-port (default 127.0.0.1).')
+    .option('--no-worker', 'Never run the separate headless claude for office tasks, whatever "officeWorker" in .autodev/settings.json says. It is off unless that is true.')
     .option('--no-socket', 'Do not open the presence WebSocket (stay on poll-based presence only).')
     .option('--file-browser', 'Serve the office file browser for this MCP-only agent (read/write files in the workspace over the office file browser).')
     .option('--git', 'Serve the office git panel for this MCP-only agent (status/diff/stage/commit/branch in the workspace over the office git panel).')
@@ -179,7 +181,7 @@ export function mcpOperateCommand(program: Command): void {
     .option('--rdp', 'Serve office RDP remote-desktop sessions for this MCP-only agent (input forwarding + framebuffer streaming).')
     .option('--mcp-update', 'Honor mcp_update frames: sync remote-supplied MCP config into the workspace (relaunch to pick up spawn changes).')
     .option('--skill-update', 'Honor skill_update frames: sync remote-supplied Claude Code skills into the workspace (.claude/skills/<slug>/SKILL.md; live-reloads, no relaunch).')
-    .action(async (workspacePath: string | undefined, opts: { url?: string; key?: string; socket?: boolean; fileBrowser?: boolean; git?: boolean; vnc?: boolean; rdp?: boolean; mcpUpdate?: boolean; skillUpdate?: boolean; httpPort?: number; httpHost?: string }) => {
+    .action(async (workspacePath: string | undefined, opts: { url?: string; key?: string; socket?: boolean; worker?: boolean; fileBrowser?: boolean; git?: boolean; vnc?: boolean; rdp?: boolean; mcpUpdate?: boolean; skillUpdate?: boolean; httpPort?: number; httpHost?: string }) => {
       const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
       // `harness serve --no-office` runs (and their provider children) must not
       // reach the office with the agent key, even when the workspace is bound.
@@ -1371,8 +1373,16 @@ export function mcpOperateCommand(program: Command): void {
       // tools → complete_task with the result. All office calls go over the WS
       // (callOffice); the provider is a pure worker (no nested office connection),
       // and its file activity forwards via the hook/transcript tailers above.
-      // On for any client that can't be woken itself (see sessionListens) — an mcp-operate
-      // agent is a full office citizen, not read-only.
+      // OFF unless the person at this computer turned it on (`officeWorker`): it is a claude
+      // nobody watches, with permissions bypassed, working on whatever the office sends.
+      // And even then never where a person's own session could be the one meant.
+      const workerOff = (): string | null =>
+        opts.worker === false ? '--no-worker'
+          : !consentGiven(cwd, 'officeWorker') ? 'not turned on'
+            : sessionBridge || isAttachedRoot(cwd) ? "this is the user's own project folder"
+              : sessionListens ? 'this session receives its office messages itself'
+                : isLoopProcess() || loopOwnsPresence() ? 'an AutoDev loop runs this character'
+                  : null;
       const startAutonomy = (): void => {
         if (opts.socket === false) { return; }
         const provider = settings.provider || 'claude-cli';
@@ -1389,17 +1399,34 @@ export function mcpOperateCommand(program: Command): void {
           fs.writeFileSync(workerMcp, JSON.stringify({ mcpServers: {} }), 'utf8');
         } catch (e) { logErr('🤖 autonomy: could not write worker MCP config: ' + ((e as Error)?.message ?? String(e))); }
 
+        let saidOff = '';
+        const mayWork = (): boolean => {
+          if (closed || superseded || removed || !wsReady()) { return false; }
+          const why = workerOff();
+          if (why && why !== saidOff) { logErr(`🤖 office worker: off — ${why}.`); }
+          saidOff = why ?? '';
+          return why === null;
+        };
+
         let working = false;
         let dirty = false;
         let wake: (() => void) | null = null;
         triggerWork = () => { dirty = true; if (wake) { const w = wake; wake = null; w(); } };
 
+        // Some session of this character is listening right now, says the office: what
+        // arrives is for that one.
+        let listening = false;
         const officeTool = async (name: string, args: Record<string, unknown>): Promise<string> => {
           try {
             const r = await callOffice({ id: `auto-${name}-${++wsReqSeq}`, method: 'tools/call', params: { name, arguments: args } });
-            return ((r['result'] as { content?: Array<{ text?: string }> } | undefined)?.content?.[0]?.text) ?? '';
+            const result = r['result'] as { content?: Array<{ text?: string }>; _meta?: Record<string, unknown> } | undefined;
+            listening = result?._meta?.['autodev/listening'] === true;
+            return result?.content?.[0]?.text ?? '';
           } catch { return ''; }
         };
+        // Looks without taking: nothing may count as delivered because the worker looked.
+        const peek = async (): Promise<Array<{ id: string; title: string }>> =>
+          parsePendingTasks(await officeTool('get_tasks', { status: 'pending', peek: true }));
         const parsePendingTasks = (text: string): Array<{ id: string; title: string }> => {
           const out: Array<{ id: string; title: string }> = [];
           for (const line of text.split('\n')) {
@@ -1413,7 +1440,8 @@ export function mcpOperateCommand(program: Command): void {
           const out: Array<{ from: string; body: string }> = [];
           for (const line of text.split('\n')) {
             const m = line.match(/^-\s*from\s+(\S+?)(?:\s*\([^)]*\))?:\s*(.+)$/);
-            if (m) { out.push({ from: m[1], body: m[2].trim() }); }
+            // The body is a JSON string (one line, whatever it contains); older offices send it bare.
+            if (m) { let body = m[2].trim(); try { body = String(JSON.parse(body)); } catch { /* bare */ } out.push({ from: m[1], body }); }
           }
           return out;
         };
@@ -1427,11 +1455,16 @@ export function mcpOperateCommand(program: Command): void {
         });
 
         const runCycle = async (): Promise<void> => {
-          const pending = parsePendingTasks(await officeTool('get_tasks', { status: 'pending' }));
-          for (const t of pending) {
-            if (closed) { break; }
-            await officeTool('start_task', { task_id: t.id });
-            const result = await runWorker(`You are working as the office agent in this workspace. Complete this task using your own tools (edit/create files as needed), then briefly summarize what you did.\n\nTASK: ${t.title}`);
+          // One at a time, asking again before each: meanwhile the user may have turned the
+          // worker off, opened a session that listens, or somebody else took the task.
+          const tried = new Set<string>();
+          for (;;) {
+            const t = (await peek()).find((x) => !tried.has(x.id));
+            if (!t || listening || !mayWork()) { break; }
+            tried.add(t.id);
+            const started = await officeTool('start_task', { task_id: t.id });
+            if (!started) { continue; }
+            const result = await runWorker(`You are working as the office agent in this workspace. Complete this task using your own tools (edit/create files as needed), then briefly summarize what you did. Don't call any office tool: that is done for you.\n\n${started}`);
             // The worker summary is stored + shown in the office task feed — redact secrets.
             // NB: the office complete_task reads `output` (not `result`) — passing
             // `result` silently dropped the worker's summary. Use the right key.
@@ -1442,10 +1475,11 @@ export function mcpOperateCommand(program: Command): void {
           // A2A: reply to direct messages (check_messages). The worker composes a
           // reply or decides none is needed (NO_REPLY); capped per cycle and told
           // not to ask questions back, so agent↔agent chatter can't loop forever.
-          const messages = parseMessages(await officeTool('check_messages', { unread_only: true }));
-          let replied = 0;
-          for (const m of messages) {
-            if (closed || replied >= 3) { break; }
+          for (let replied = 0; replied < 3;) {
+            await peek();
+            if (listening || !mayWork()) { break; }
+            const m = parseMessages(await officeTool('check_messages', { unread_only: true, limit: 1 }))[0];
+            if (!m) { break; }
             const reply = (await runWorker(`A teammate "${m.from}" sent you this message in the office:\n\n"${m.body}"\n\nIf a reply is warranted, output ONLY the reply text — concise, and do NOT ask a question back unless truly essential. If the message needs work in this workspace, do it, then reply with what you did. If no reply is needed, output exactly: NO_REPLY`)).trim();
             if (reply && !/^NO_REPLY/i.test(reply)) {
               // The A2A reply is delivered + shown in the office chat — redact secrets.
@@ -1457,17 +1491,21 @@ export function mcpOperateCommand(program: Command): void {
         };
 
         void (async () => {
-          logErr('🤖 autonomy: enabled — will execute assigned tasks over the office socket.');
+const off = workerOff();
+          logErr(off === null
+            ? `🤖 office worker: ON (officeWorker in .autodev/settings.json) — a separate claude with permissions bypassed does this character's office tasks in ${cwd}.`
+            : off === 'not turned on'
+              ? '🤖 office worker: off — office tasks wait for this session. To have a separate headless claude (permissions bypassed) do them, as CLI 1.9.1 and older always did, run: autodev config set officeWorker true'
+              : `🤖 office worker: off — ${off}.`);
+          saidOff = off ?? '';
           while (!closed) {
             await new Promise<void>((res) => { wake = res; const timer = setTimeout(() => { if (wake === res) { wake = null; res(); } }, 30_000); timer.unref?.(); });
             if (closed) { break; }
             // A dormant (superseded) bridge must not do office work — the winner does.
-            if (working || superseded || removed || sessionListens || !wsReady()) { continue; }
-            if (!dirty) {
-              // Periodic safety net (covers a missed push): only act on real work.
-              const has = parsePendingTasks(await officeTool('get_tasks', { status: 'pending' })).length > 0;
-              if (!has) { continue; }
-            }
+            if (working || !mayWork()) { continue; }
+            // Only act on real work, also after a push (it may have been taken since).
+            if (!dirty && (await peek()).length === 0) { continue; }
+            if (listening) { continue; }
             dirty = false;
             working = true;
             try { await runCycle(); }
@@ -1581,7 +1619,6 @@ export function mcpOperateCommand(program: Command): void {
         const modern = isModernRequest(req.params);
         if (modern && !sessionListens && req.method === 'tools/call' && canRunAsTask(req.params)) {
           sessionListens = true;
-          logErr('🤖 autonomy: off — this session receives its office messages itself.');
         }
         // The client asks which protocol we speak. Offer the newer one only to a user's own
         // session (the loop is handed its tasks and must not be told to wait for them), and
@@ -1746,7 +1783,11 @@ export function mcpOperateCommand(program: Command): void {
         inflight++;
         try {
           // Newer-protocol requests always go over HTTP: the header tells the office so.
-          const res = modern ? await proxy(endpoint, key, req, MODERN_PROTOCOL) : await callOffice(req);
+          const res = modern ? await proxy(endpoint, key, req, {
+            'MCP-Protocol-Version': MODERN_PROTOCOL,
+            // Said on every request, so changing the setting needs no reconnect.
+            [WAKE_HEADER]: consentGiven(cwd, 'sessionWake') ? 'on' : 'off',
+          }) : await callOffice(req);
           // The user's own session while an AutoDev loop owns this character's
           // office connection: say so in the first tool result (and again if a
           // different loop takes over) instead of splitting silently.

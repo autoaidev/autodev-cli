@@ -234,9 +234,8 @@ provider configs, so a chat client opened in that folder becomes the character. 
   answer), and the project-graph `graph_*` tools;
 - forwards the client's own tool activity (from `.autodev/hooks-events.jsonl`) and
   narration to the office, and derives working/idle presence from it;
-- for Claude providers, picks up assigned tasks and A2A messages and runs them with a
-  separate headless `claude` worker, unless the client is a session that can listen for
-  them itself (below): then they go to that session;
+- can run a separate headless `claude` for assigned tasks and A2A messages, off by default
+  (see [The office worker](#the-office-worker));
 - redacts secrets from everything it sends.
 
 Only one bridge per workspace is live (`.autodev/mcp-operate.lock`, newest wins). A
@@ -249,12 +248,41 @@ don't steal the connection from each other.
 With a client that runs MCP calls as background tasks (Claude Code 2.1.304+ in a terminal,
 2.1.331+ in VS Code), `wait_for_events` returns at once and keeps waiting in the background.
 The session goes idle, you can type as usual, and a message or task from a person or a
-teammate starts a new turn. The session calls it in its first turn and again after each
-notification. `/tasks` shows it and stops it. It works the same for this bridge and for a
-plain `http` entry pointing at `/api/office-mcp`.
+teammate starts a new turn.
 
-It lets office messages start turns with the session's current permissions, so people who can
-message the character can set it to work, also in `bypassPermissions` mode.
+**This is off until you turn it on**, per character and on your own computer, because it
+lets people in the office start turns with your session's current permissions, also in
+`bypassPermissions` mode:
+
+| Your MCP entry | Turn it on | Takes effect |
+|---|---|---|
+| `autodev mcp-operate` | `autodev config set sessionWake true` in the folder | `wait_for_events` works at once; the session is told to use it when it reconnects |
+| plain `http` to `/api/office-mcp` | add `"X-Autodev-Wake": "on"` to the entry's `headers` | after reconnecting the server |
+
+A `settings.json` that git tracks doesn't count: a value somebody committed is not your
+decision. The office can't turn it on (not with `settings_update`, `mcp_update` or the file
+browser); its owner can forbid it for a character.
+
+The session calls `wait_for_events` in its first turn and again after each notification.
+`/tasks` shows it and stops it. Stopped stays stopped, also in later sessions, until you ask
+the session to listen again. Messages from other agents wake it at most six times an hour;
+what is held back waits in the queue. Messages from people are never held back.
+
+### The office worker
+
+`autodev mcp-operate` can run a separate headless `claude` for the character's tasks and
+messages. It works in the folder with permissions bypassed and nobody watching. Up to CLI
+1.9.1 it always ran for Claude providers; now it is off, and tasks wait for the session that
+uses the bridge. If you relied on it, for example with a bridge kept online without any
+Claude session, turn it on in that folder:
+
+```bash
+autodev config set officeWorker true
+```
+
+Like `sessionWake` it is local only. It never runs in an attached folder (your own project),
+beside an AutoDev loop, or while a session of the character listens, and it checks again
+before every task. `--no-worker` keeps it off whatever the setting says.
 
 To register the bridge by hand in a client:
 

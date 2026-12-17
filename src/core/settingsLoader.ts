@@ -65,6 +65,18 @@ export interface AutodevSettings {
    * is validated (slug shape, size caps, workspace path containment).
    */
   skillUpdateEnabled: boolean;
+  /**
+   * Opt-in, LOCAL ONLY (core/localConsent.ts): messages and tasks from the office may
+   * start turns in the user's own session that runs `autodev mcp-operate`. Read it with
+   * consentGiven(), never from here: a git-tracked file doesn't count.
+   */
+  sessionWake: boolean;
+  /**
+   * Opt-in, LOCAL ONLY (core/localConsent.ts): `mcp-operate` runs a separate headless
+   * claude, with permissions bypassed, for office tasks and messages. Read it with
+   * consentGiven().
+   */
+  officeWorker: boolean;
   hooksEnabled: boolean;
   hooksScope: 'project' | 'global';
   openCodeHooksEnabled: boolean;
@@ -356,6 +368,8 @@ export const SETTINGS_DEFAULTS: AutodevSettings = {
   gitEnabled: false,
   mcpUpdateEnabled: false,
   skillUpdateEnabled: false,
+  sessionWake: false,
+  officeWorker: false,
   hooksEnabled: false,
   hooksScope: 'project',
   openCodeHooksEnabled: false,

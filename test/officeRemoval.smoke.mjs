@@ -299,7 +299,7 @@ try {
       }
       return send(404, { message: 'Not Found' });
     });
-    srv.on('upgrade', (_req, sock) => { sock.on('error', () => {}); sock.end('HTTP/1.1 404 Not Found\r\n\r\n'); });
+    srv.on('upgrade', (_req, sock) => { sock.on('error', () => {}); sock.end('HTTP/1.1 404 Not Found\r\n\r\n', () => sock.destroy()); }); // destroyed: half-open, it would keep srv.close() waiting
     await new Promise((r) => srv.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${srv.address().port}`;
     const env = { ...process.env, HOME, USERPROFILE: HOME, NO_COLOR: '1' };

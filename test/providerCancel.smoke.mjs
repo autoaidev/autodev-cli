@@ -237,10 +237,12 @@ await ok('AcpSession.cancelGraceMs: default 30 s, env override, 0 allowed', asyn
 });
 
 await ok('AcpSession: a prompt turn is NOT cut by the control-request timeout', async () => {
-  process.env.AUTODEV_ACP_REQUEST_TIMEOUT_MS = '150';
   const { sess } = makeSession({ FAKE_ACP_CANCEL_MODE: 'honour' });
   try {
+    await sess.ensureReady(); // the short timeout is for the turn, not for a slow start
+    process.env.AUTODEV_ACP_REQUEST_TIMEOUT_MS = '150';
     const turn = sess.runTurn('WORK long', () => {});
+    await working(sess);
     await sleep(500); // > the 150 ms request timeout
     assert.strictEqual(sess.isBusy(), true, 'the turn is still running past the control timeout');
     await sess.cancelTurn({ graceMs: 2000 });

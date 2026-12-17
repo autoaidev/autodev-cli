@@ -1,3 +1,4 @@
+import { CONSENT_KEYS, consentFile, consentSince, setConsent, type ConsentKey } from '../core/localConsent';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Command } from 'commander';
@@ -38,6 +39,19 @@ function saveSettings(cwd: string, settings: AutodevSettings, setKey?: string): 
   writeFileSecure(file, JSON.stringify(settings, null, 2) + '\n');
 }
 
+const isConsentKey = (k: string): k is ConsentKey => (CONSENT_KEYS as readonly string[]).includes(k);
+
+const CONSENT_SAYS: Record<ConsentKey, { on: string; off: string }> = {
+  sessionWake: {
+    on: 'On: messages from the office may start turns in your session, with its permissions. Reconnect the office server in it (/mcp) or start a new session.',
+    off: 'Off: office messages wait until your session checks for them.',
+  },
+  officeWorker: {
+    on: 'On: a separate claude with permissions bypassed does office tasks here while mcp-operate runs. Takes effect when mcp-operate next starts.',
+    off: 'Off: office tasks wait for your session.',
+  },
+};
+
 export function configCommand(program: Command): void {
   const cmd = program
     .command('config')
@@ -68,6 +82,9 @@ export function configCommand(program: Command): void {
       for (const [k, v] of Object.entries(settings)) {
         log.plain(`  ${k.padEnd(28)} ${maskSettingValue(k, v)}`);
       }
+      log.plain('');
+      log.info(`File: ${consentFile()} (your own decisions about this folder)`);
+      for (const k of CONSENT_KEYS) { log.plain(`  ${k.padEnd(28)} ${consentSince(cwd, k) ? `true (since ${consentSince(cwd, k)})` : 'false'}`); }
     });
 
   // autodev config set <key> <value> [path]
@@ -76,10 +93,17 @@ export function configCommand(program: Command): void {
     .description('Set a config value')
     .action((key: string, value: string, workspacePath: string | undefined) => {
       const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
+      if (isConsentKey(key)) {
+        const on = coerceSettingValue(value, false);
+        if (!on.ok) { log.error(`Invalid value for "${key}": ${on.error}`); process.exit(1); return; }
+        setConsent(cwd, key, on.value === true);
+        log.success(`${CONSENT_SAYS[key][on.value === true ? 'on' : 'off']} Folder: ${cwd}`);
+        return;
+      }
       const settings = loadSettingsForRoot(cwd);
 
       if (!(key in SETTINGS_DEFAULTS)) {
-        log.error(`Unknown key "${key}". Valid keys: ${Object.keys(SETTINGS_DEFAULTS).join(', ')}`);
+        log.error(`Unknown key "${key}". Valid keys: ${[...Object.keys(SETTINGS_DEFAULTS), ...CONSENT_KEYS].join(', ')}`);
         process.exit(1);
       }
 
@@ -123,6 +147,7 @@ export function configCommand(program: Command): void {
     .option('--reveal', 'Print secret values (tokens, keys, passwords, wsUrl token) unmasked')
     .action((key: string, workspacePath: string | undefined, opts: { reveal?: boolean }) => {
       const cwd      = workspacePath ? path.resolve(workspacePath) : process.cwd();
+      if (isConsentKey(key)) { console.log(String(consentSince(cwd, key) !== null)); return; }
       const settings = loadSettingsForRoot(cwd);
       if (!(key in settings)) {
         log.error(`Unknown key "${key}"`);

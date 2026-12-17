@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const CLI = process.env.AUTODEV_TEST_CLI || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'out', 'cli.js');
@@ -72,11 +72,14 @@ fs.mkdirSync(bin);
 const started = path.join(TMP, 'claude-started');
 fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/sh\necho "$@" >> '${started}'\necho done\n`, { mode: 0o755 });
 
-async function run(flags, settings = { officeWorker: true }) {
+async function run(flags, turnedOn = true) {
   const dir = fs.mkdtempSync(path.join(TMP, 'ws-'));
   fs.mkdirSync(path.join(dir, '.autodev'));
-  fs.writeFileSync(path.join(dir, '.autodev', 'settings.json'), JSON.stringify({ ...settings, serverBaseUrl: `http://127.0.0.1:${port}`, serverApiKey: 'agt_test', webhookSlug: 'bob', wsUrl: `ws://127.0.0.1:${port}/ws?token=agt_test&endpoint=bob` }));
+  fs.writeFileSync(path.join(dir, '.autodev', 'settings.json'), JSON.stringify({ serverBaseUrl: `http://127.0.0.1:${port}`, serverApiKey: 'agt_test', webhookSlug: 'bob', wsUrl: `ws://127.0.0.1:${port}/ws?token=agt_test&endpoint=bob` }));
   fs.rmSync(started, { force: true });
+  if (!process.env.AUTODEV_TEST_CLI && turnedOn) {
+    execFileSync(process.execPath, [CLI, 'config', 'set', 'officeWorker', 'true', dir], { env: { ...process.env, HOME: TMP, USERPROFILE: TMP }, stdio: 'ignore' });
+  }
   calls.length = 0; online = null;
   const env = { ...process.env, HOME: TMP, USERPROFILE: TMP, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
   for (const k of Object.keys(env)) { if (k.startsWith('AUTODEV_') || k === 'ELECTRON_RUN_AS_NODE') { delete env[k]; } }
@@ -102,7 +105,7 @@ if (process.platform === 'win32') {
   const on = await run([]);
   assert.deepEqual([on.socket, on.worker], [true, true], 'officeWorker on: the worker runs the pushed task');
   console.log('  ✓ officeWorker on: the worker runs the pushed task');
-  const byDefault = await run([], {});
+  const byDefault = await run([], false);
   assert.deepEqual([byDefault.socket, byDefault.worker], [true, false]);
   assert.ok(!byDefault.asked.includes('start_task'));
   console.log('  ✓ default: online, the task is left to the session');

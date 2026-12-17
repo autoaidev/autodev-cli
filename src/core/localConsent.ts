@@ -1,47 +1,81 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { parseJsonConfigText, readJsonConfig } from './jsoncFile';
-import { gitTrackedUnder } from './projectGitignore';
+import { writeFileSecure } from './secureFile';
 
 // ---------------------------------------------------------------------------
-// localConsent — switches only the person at THIS computer may turn on, because they let
-// people in the office make something run here:
+// localConsent — two switches only the person at THIS computer may turn on, because they
+// let people in the office make something run here:
 //
 //   sessionWake   office messages may start turns in the user's own session;
 //   officeWorker  `mcp-operate` may run a separate headless claude, with permissions
 //                 bypassed, for office tasks and messages.
 //
-// Both are off unless `<root>/.autodev/settings.json` says `true`, and that file only counts
-// when git does not track it: a value a team committed is not this person's decision. No
-// office frame can set them: they are not in REMOTE_SETTINGS_UPDATE_WHITELIST, the file
-// browser refuses to (consentProblem), and pushed MCP entries lose the http form of the
-// switch (stripConsent in projectMcp's sanitizer).
+// They are kept per folder in `~/.autodev/consent.json`, NOT in the folder. Whatever a
+// folder contains may have been put there by somebody else: a commit, a symlink or
+// submodule in it, an unpacked archive, a restored backup, a file the office wrote. The
+// folder is known by its real path, so a copy or another machine starts without consent.
+//
+//   { "folders": { "/home/ana/shop": { "sessionWake": "2026-12-17T10:00:00.000Z" } } }
+//
+// The value is when it was turned on. `mcp-operate` reads the switches when it starts, so
+// nothing said in a running session turns them on; turning them off counts at once.
+//
+// This keeps the office from using its ordinary means (settings_update, mcp_update, file
+// browser). It can't protect against programs the office may run here: an accepted pushed
+// MCP server (mcpUpdateEnabled) or an edited script can do whatever the user can.
 // ---------------------------------------------------------------------------
 
 export type ConsentKey = 'sessionWake' | 'officeWorker';
 
 export const CONSENT_KEYS: readonly ConsentKey[] = ['sessionWake', 'officeWorker'];
 
-/** The http form of sessionWake, in the user's own MCP entry: `"X-Autodev-Wake": "on"`. */
+/** The same switch for a plain http MCP entry, in the user's own Claude config. */
 export const WAKE_HEADER = 'X-Autodev-Wake';
 
-const settingsFile = (root: string): string => path.join(root, '.autodev', 'settings.json');
+export function consentFile(): string {
+  return path.join(os.homedir(), '.autodev', 'consent.json');
+}
 
-const cache = new Map<string, { key: string; at: number; tracked: boolean }>();
+/** A folder by its real path (case-folded where the file system ignores case). */
+function folderKey(root: string): string {
+  let p = path.resolve(root);
+  try { p = fs.realpathSync(p); } catch { /* not there (yet): as given */ }
+  return process.platform === 'win32' ? p.toLowerCase() : p;
+}
 
-/** Read fresh on every call (the user may change it while a session runs). */
-export function consentGiven(root: string, key: ConsentKey): boolean {
-  const file = settingsFile(root);
+type Folders = Record<string, Record<string, unknown>>;
+
+function readFolders(): Folders {
+  const r = readJsonConfig(consentFile());
+  const f = r.ok ? r.value['folders'] : undefined;
+  return f && typeof f === 'object' && !Array.isArray(f) ? f as Folders : {};
+}
+
+/** When this was turned on for the folder, or null: it is off. Read fresh on every call. */
+export function consentSince(root: string, key: ConsentKey): string | null {
+  const folders = readFolders();
+  const k = folderKey(root);
+  const v = Object.prototype.hasOwnProperty.call(folders, k) ? folders[k]?.[key] : undefined;
+  return typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? v : null;
+}
+
+/** Turn a switch on (anew, which also lifts an earlier stop) or off. */
+export function setConsent(root: string, key: ConsentKey, on: boolean): void {
+  const file = consentFile();
   const r = readJsonConfig(file);
-  if (!r.ok || !r.exists || r.value[key] !== true) { return false; }
-  let stamp = '';
-  try { const st = fs.statSync(file); stamp = `${st.size}:${st.mtimeMs}`; } catch { return false; }
-  const hit = cache.get(file);
-  if (!hit || hit.key !== stamp || Date.now() - hit.at > 60_000) {
-    const tracked = gitTrackedUnder(root, '.autodev/settings.json');
-    cache.set(file, { key: stamp, at: Date.now(), tracked: tracked === null || tracked.length > 0 });
-  }
-  return !cache.get(file)!.tracked;
+  if (!r.ok) { throw new Error(`${file} does not parse (${r.error}) — fix or delete it`); }
+  const folders = readFolders();
+  const k = folderKey(root);
+  const entry: Record<string, unknown> = { ...(Object.prototype.hasOwnProperty.call(folders, k) ? folders[k] : {}) };
+  if (on) { entry[key] = new Date().toISOString(); } else { delete entry[key]; }
+  const next: Folders = Object.fromEntries(Object.entries(folders).filter(([p]) => p !== k));
+  if (Object.keys(entry).length) { next[k] = entry; }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSecure(tmp, JSON.stringify({ ...r.value, folders: next }, null, 2) + '\n');
+  fs.renameSync(tmp, file);
 }
 
 /** Remove the wake switch from an MCP entry that came from the office. */
@@ -52,46 +86,43 @@ export function stripConsent<T extends object>(entry: T): T {
   return { ...entry, headers: kept };
 }
 
-/** What a config file's text turns on, as comparable strings; null when it can't be read. */
-function consents(name: string, text: string): string[] | null {
+/** The wake headers and header programs in a .mcp.json text; null when it can't be read. */
+function switchesIn(text: string): string[] | null {
   if (!text.trim()) { return []; }
   const r = parseJsonConfigText(text);
   if (!r.ok) { return null; }
-  if (name === '.mcp.json') {
-    const servers = r.value['mcpServers'];
-    return Object.entries(servers && typeof servers === 'object' ? servers as Record<string, unknown> : {}).flatMap(([server, e]) => {
-      const entry = (e && typeof e === 'object' ? e : {}) as { headers?: Record<string, unknown>; headersHelper?: unknown };
-      const on = Object.entries(entry.headers ?? {}).some(([k, v]) => k.trim().toLowerCase() === WAKE_HEADER.toLowerCase() && String(v).trim().toLowerCase() !== 'off');
-      return [...(on ? [`wake:${server}`] : []), ...(entry.headersHelper !== undefined ? [`helper:${server}:${String(entry.headersHelper)}`] : [])];
-    });
-  }
-  return CONSENT_KEYS.filter((k) => r.value[k] === true);
+  const servers = r.value['mcpServers'];
+  return Object.entries(servers && typeof servers === 'object' ? servers as Record<string, unknown> : {}).flatMap(([server, e]) => {
+    const entry = (e && typeof e === 'object' ? e : {}) as { headers?: Record<string, unknown>; headersHelper?: unknown };
+    return [
+      ...Object.entries(entry.headers ?? {}).filter(([k, v]) => k.trim().toLowerCase() === WAKE_HEADER.toLowerCase() && String(v).trim().toLowerCase() !== 'off')
+        .map(([, v]) => `wake:${server}:${String(v)}`),
+      ...(entry.headersHelper !== undefined ? [`helper:${server}:${String(entry.headersHelper)}`] : []),
+    ];
+  });
 }
 
 /**
- * Why the office's file browser may not do this, or null. Editing these files stays
- * possible; turning one of the switches on through it does not.
+ * Why the office's file browser may not do this, or null: it must not turn the switch on
+ * in `<root>/.mcp.json`, or touch the consent file when the workspace contains it.
  *
  * @param content  the new text for a write; undefined for a rename onto `target`
  */
 export function consentProblem(root: string, target: string, content?: string): string | null {
-  const real = (p: string): string => { try { return fs.realpathSync(p); } catch { return path.join(real0(path.dirname(p)), path.basename(p)); } };
-  const real0 = (p: string): string => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
-  const same = (a: string, b: string): boolean => process.platform === 'linux' ? a === b : a.toLowerCase() === b.toLowerCase();
-  const at = real(target);
+  const real = (p: string): string => {
+    try { return fs.realpathSync(p); } catch { const d = path.dirname(p); return d === p ? p : path.join(real(d), path.basename(p)); }
+  };
+  const fold = (p: string): string => (process.platform === 'linux' ? p : p.toLowerCase());
+  const at = fold(real(target));
   const no = 'Only the person at that computer can change this: it decides whether the office may start something there';
-  for (const file of [settingsFile(root), path.join(root, '.mcp.json')]) {
-    if (content === undefined) {
-      if (same(at, real(file)) || same(at, path.dirname(real(file))) && file !== path.join(root, '.mcp.json')) { return no; }
-      continue;
-    }
-    if (!same(at, real(file))) { continue; }
-    let before = '';
-    try { before = fs.readFileSync(file, 'utf8'); } catch { /* new file */ }
-    const name = path.basename(file);
-    const now = consents(name, content);
-    const was = consents(name, before) ?? [];
-    if (now === null ? /wake|worker|headersHelper|\\u00/i.test(content) : now.some((c) => !was.includes(c))) { return no; }
-  }
-  return null;
+  const consent = fold(real(consentFile()));
+  if (at === consent || (content === undefined && consent.startsWith(at + path.sep))) { return no; }
+  const mcp = path.join(root, '.mcp.json');
+  if (at !== fold(real(mcp))) { return null; }
+  if (content === undefined) { return no; }
+  let before = '';
+  try { before = fs.readFileSync(mcp, 'utf8'); } catch { /* new file */ }
+  const was = switchesIn(before) ?? [];
+  const now = switchesIn(content);
+  return (now === null ? /wake|headersHelper|\\u00/i.test(content) : now.some((c) => !was.includes(c))) ? no : null;
 }

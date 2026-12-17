@@ -49,25 +49,25 @@ function applySettingsUpdateFrame(root, frameSettings, live) {
 console.log('settings_update frame smoke');
 
 // ---------------------------------------------------------------------------
-// (a) settings_update sets mcpUpdateEnabled true; it persists to settings.json
-//     AND takes effect on a subsequent mcp_update — WITHOUT a restart.
+// (a) settings_update sets skillUpdateEnabled true; it persists to settings.json
+//     AND takes effect on a subsequent skill_update — WITHOUT a restart.
 // ---------------------------------------------------------------------------
-ok('mcpUpdateEnabled:true persists to disk and flips the live gate (no restart)', () => {
+ok('skillUpdateEnabled:true persists to disk and flips the live gate (no restart)', () => {
   const d = workspace({ mcpUpdateEnabled: false, skillUpdateEnabled: false });
   // The running loop's in-memory settings start from disk (both gates off).
   const live = loadSettingsForRoot(d);
-  assert.strictEqual(live.mcpUpdateEnabled, false);
+  assert.strictEqual(live.skillUpdateEnabled, false);
 
   // Office pushes exactly the documented frame's `settings` object.
-  applySettingsUpdateFrame(d, { mcpUpdateEnabled: true }, live);
+  applySettingsUpdateFrame(d, { skillUpdateEnabled: true }, live);
 
   // Persisted to disk (survives a restart).
-  assert.strictEqual(readRaw(d).mcpUpdateEnabled, true, 'must persist to settings.json');
-  assert.strictEqual(loadSettingsForRoot(d).mcpUpdateEnabled, true, 'a fresh load (restart) sees it');
+  assert.strictEqual(readRaw(d).skillUpdateEnabled, true, 'must persist to settings.json');
+  assert.strictEqual(loadSettingsForRoot(d).skillUpdateEnabled, true, 'a fresh load (restart) sees it');
 
-  // Live-applied: the SAME gate a subsequent mcp_update frame checks
-  // (`this._settings.mcpUpdateEnabled`) is now true — no restart needed.
-  assert.strictEqual(live.mcpUpdateEnabled, true, 'subsequent mcp_update would now be honored live');
+  // Live-applied: the SAME gate a subsequent skill_update frame checks
+  // (`this._settings.skillUpdateEnabled`) is now true — no restart needed.
+  assert.strictEqual(live.skillUpdateEnabled, true, 'subsequent skill_update would now be honored live');
 });
 
 // ---------------------------------------------------------------------------
@@ -77,7 +77,7 @@ ok('non-whitelisted keys (serverApiKey, provider, paths…) are dropped', () => 
   const d = workspace({ serverApiKey: 'KEEP', provider: 'claude-tui' });
   const live = loadSettingsForRoot(d);
   applySettingsUpdateFrame(d, {
-    mcpUpdateEnabled: true,
+    skillUpdateEnabled: true,
     serverApiKey: 'EVIL',
     provider: 'dummy',
     wsUrl: 'wss://evil/ws',
@@ -85,7 +85,7 @@ ok('non-whitelisted keys (serverApiKey, provider, paths…) are dropped', () => 
   }, live);
 
   const raw = readRaw(d);
-  assert.strictEqual(raw.mcpUpdateEnabled, true, 'the whitelisted key is written');
+  assert.strictEqual(raw.skillUpdateEnabled, true, 'the whitelisted key is written');
   assert.strictEqual(raw.serverApiKey, 'KEEP', 'a remote frame must NOT overwrite serverApiKey');
   assert.strictEqual(raw.provider, 'claude-tui', 'a remote frame must NOT change the provider');
   assert.ok(!('wsUrl' in raw), 'a non-whitelisted key must never be introduced');
@@ -101,9 +101,21 @@ ok('non-boolean values coerce with === true (never a truthy string)', () => {
   assert.strictEqual(w.skillUpdateEnabled, false, 'the number 1 is NOT true');
   assert.strictEqual(typeof w.mcpUpdateEnabled, 'boolean');
 
-  const t = whitelistRemoteSettingsUpdate({ mcpUpdateEnabled: true });
-  assert.strictEqual(t.mcpUpdateEnabled, true, 'a real boolean true passes through');
-  assert.ok(!('skillUpdateEnabled' in t), 'an absent key stays absent (distinct from false)');
+  const t = whitelistRemoteSettingsUpdate({ skillUpdateEnabled: true });
+  assert.strictEqual(t.skillUpdateEnabled, true, 'a real boolean true passes through');
+  assert.ok(!('mcpUpdateEnabled' in t), 'an absent key stays absent (distinct from false)');
+});
+
+ok('the office can turn mcpUpdateEnabled off, never on', () => {
+  const d = workspace({ mcpUpdateEnabled: false });
+  const live = loadSettingsForRoot(d);
+  applySettingsUpdateFrame(d, { mcpUpdateEnabled: true }, live);
+  assert.deepStrictEqual([readRaw(d).mcpUpdateEnabled, live.mcpUpdateEnabled], [false, false]);
+  const on = workspace({ mcpUpdateEnabled: true });
+  applySettingsUpdateFrame(on, { mcpUpdateEnabled: true }, live); // sent again on every connect
+  assert.strictEqual(readRaw(on).mcpUpdateEnabled, true, 'what the user turned on stays');
+  applySettingsUpdateFrame(on, { mcpUpdateEnabled: false }, live);
+  assert.strictEqual(readRaw(on).mcpUpdateEnabled, false);
 });
 
 // ---------------------------------------------------------------------------

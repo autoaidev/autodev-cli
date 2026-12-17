@@ -7,7 +7,7 @@ import * as readline from 'readline';
 import { spawn } from 'child_process';
 import { URL } from 'url';
 import { Command } from 'commander';
-import { loadSettingsForRoot, mergeSettingsForRoot, whitelistRemoteSettingsUpdate, officeDisabledByEnv, NO_OFFICE_ENV } from '../core/settingsLoader';
+import { loadSettingsForRoot, mergeSettingsForRoot, whitelistRemoteSettingsUpdate, remoteMcpUpdateHint, officeDisabledByEnv, NO_OFFICE_ENV } from '../core/settingsLoader';
 import { matchAgentRemovedFrame, REMOVED_TOOL_ERROR, type AgentRemovedInfo } from '../core/agentRemoved';
 import { markUserStopped } from '../core/stopMarker';
 import { resolveConfiguredModel } from '../core/modelInfo';
@@ -22,7 +22,7 @@ import { clearSessionBridgeMarker, isAttachedRoot, isLoopProcess, loopOwnsConnec
 import { sanitizeRemoteSkills, saveProjectSkills, foldSkillsIntoProfile, providerConsumesSkills } from '../core/projectSkills';
 import { applySkillsToSoul } from '../connect';
 import { ConfigManager } from '../configManager';
-import { consentGiven, WAKE_HEADER } from '../core/localConsent';
+import { CONSENT_KEYS, consentSince, WAKE_HEADER } from '../core/localConsent';
 import { CLI_VERSION } from '../version';
 import { buildNotificationEvent } from '../core/liveNarration';
 import { extractClaudeUsage, type ClaudeUsagePayload } from '../core/claudeUsage';
@@ -173,7 +173,7 @@ export function mcpOperateCommand(program: Command): void {
     .option('--key <apiKey>', 'The character api_key (Bearer). Default: the workspace serverApiKey.')
     .option('--http-port <port>', 'Run a persistent MCP-over-HTTP (Streamable HTTP) server on this port instead of stdio. Point an opencode `type: remote` MCP at http://<host>:<port>/mcp.', (v) => parseInt(v, 10))
     .option('--http-host <host>', 'Bind address for --http-port (default 127.0.0.1).')
-    .option('--no-worker', 'Never run the separate headless claude for office tasks, whatever "officeWorker" in .autodev/settings.json says. It is off unless that is true.')
+    .option('--no-worker', 'Never run the separate headless claude for office tasks, whatever `autodev config set officeWorker` said. It is off unless you turned it on.')
     .option('--no-socket', 'Do not open the presence WebSocket (stay on poll-based presence only).')
     .option('--file-browser', 'Serve the office file browser for this MCP-only agent (read/write files in the workspace over the office file browser).')
     .option('--git', 'Serve the office git panel for this MCP-only agent (status/diff/stage/commit/branch in the workspace over the office git panel).')
@@ -602,6 +602,9 @@ export function mcpOperateCommand(program: Command): void {
       // on a tool call). Its messages are its own: the autonomy worker, a separate headless
       // claude that bypasses permissions, must not take them.
       let sessionListens = false;
+      // The user's own switches for this folder, read once (localConsent.ts).
+      const wakeSince = consentSince(cwd, 'sessionWake');
+      const workerSince = consentSince(cwd, 'officeWorker');
 
       // Best-effort "flip the office badge to idle" on any bridge teardown. Set by
       // startHookForwarding (which owns the status state-machine); a no-op until
@@ -755,8 +758,10 @@ export function mcpOperateCommand(program: Command): void {
       const handleSettingsUpdate = (incoming: Record<string, unknown>): void => {
         try {
           const whitelisted = whitelistRemoteSettingsUpdate(incoming);
+          const hint = mcpUpdateEnabled ? '' : remoteMcpUpdateHint(incoming);
+          if (hint) { logErr(`⚙ settings_update: ${hint}`); }
           if (Object.keys(whitelisted).length === 0) {
-            logErr('⚙ settings_update ignored — no recognized keys (only mcpUpdateEnabled/skillUpdateEnabled are accepted)');
+            if (!remoteMcpUpdateHint(incoming)) { logErr('⚙ settings_update ignored — no recognized keys (only mcpUpdateEnabled/skillUpdateEnabled are accepted)'); }
             return;
           }
           mergeSettingsForRoot(cwd, whitelisted as Record<string, unknown>);
@@ -1378,7 +1383,7 @@ export function mcpOperateCommand(program: Command): void {
       // And even then never where a person's own session could be the one meant.
       const workerOff = (): string | null =>
         opts.worker === false ? '--no-worker'
-          : !consentGiven(cwd, 'officeWorker') ? 'not turned on'
+          : !workerSince || !consentSince(cwd, 'officeWorker') ? 'not turned on'
             : sessionBridge || isAttachedRoot(cwd) ? "this is the user's own project folder"
               : sessionListens ? 'this session receives its office messages itself'
                 : isLoopProcess() || loopOwnsPresence() ? 'an AutoDev loop runs this character'
@@ -1493,11 +1498,13 @@ export function mcpOperateCommand(program: Command): void {
         void (async () => {
 const off = workerOff();
           logErr(off === null
-            ? `🤖 office worker: ON (officeWorker in .autodev/settings.json) — a separate claude with permissions bypassed does this character's office tasks in ${cwd}.`
+            ? `🤖 office worker: ON (turned on with: autodev config set officeWorker true) — a separate claude with permissions bypassed does this character's office tasks in ${cwd}.`
             : off === 'not turned on'
               ? '🤖 office worker: off — office tasks wait for this session. To have a separate headless claude (permissions bypassed) do them, as CLI 1.9.1 and older always did, run: autodev config set officeWorker true'
               : `🤖 office worker: off — ${off}.`);
           saidOff = off ?? '';
+          const misplaced = CONSENT_KEYS.filter((k) => (settings as unknown as Record<string, unknown>)[k] === true);
+          if (misplaced.length) { logErr(`⚠️ ${misplaced.join(' and ')} in .autodev/settings.json has no effect: a folder can't decide that. Run: autodev config set ${misplaced[0]} true`); }
           while (!closed) {
             await new Promise<void>((res) => { wake = res; const timer = setTimeout(() => { if (wake === res) { wake = null; res(); } }, 30_000); timer.unref?.(); });
             if (closed) { break; }
@@ -1785,8 +1792,10 @@ const off = workerOff();
           // Newer-protocol requests always go over HTTP: the header tells the office so.
           const res = modern ? await proxy(endpoint, key, req, {
             'MCP-Protocol-Version': MODERN_PROTOCOL,
-            // Said on every request, so changing the setting needs no reconnect.
-            [WAKE_HEADER]: consentGiven(cwd, 'sessionWake') ? 'on' : 'off',
+            // As it was when this bridge started, so nothing said in the session turns it
+            // on; turning it off counts at once. The time makes turning it on anew a new
+            // value, which is what lifts an earlier stop.
+            [WAKE_HEADER]: wakeSince && consentSince(cwd, 'sessionWake') ? `on:${wakeSince}` : 'off',
           }) : await callOffice(req);
           // The user's own session while an AutoDev loop owns this character's
           // office connection: say so in the first tool result (and again if a

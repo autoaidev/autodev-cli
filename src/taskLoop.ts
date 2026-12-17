@@ -9,7 +9,7 @@ import { buildPrompt } from './prompt';
 import { rebuildProfile } from './messageBuilder';
 import { writeMessageFile } from './messageBuilder';
 import { WebhookClient, WebhookEvent, sendDiscordBotMessage } from './webhook';
-import { loadSettingsForRoot, officeDisabledByEnv, AutodevSettings, applyLoopResumeDefault, settingsWritePath, mergeSettingsForRoot, whitelistRemoteSettingsUpdate } from './core/settingsLoader';
+import { loadSettingsForRoot, officeDisabledByEnv, AutodevSettings, applyLoopResumeDefault, settingsWritePath, mergeSettingsForRoot, whitelistRemoteSettingsUpdate, remoteMcpUpdateHint } from './core/settingsLoader';
 import { loadControlSpec, isGateActive, runVerify, isMechanicalFailure, matchesAnyGlob, ControlSpec } from './core/controlSpec';
 import { appendJournalRow } from './journal';
 import { IFileWatcher, IDisposable, IProcessLauncher } from './core/adapters';
@@ -1529,7 +1529,8 @@ export class TaskLoopRunner implements LoopControl {
    * WITHOUT the user hand-editing .autodev/settings.json or restarting the loop.
    *
    * SECURITY — this frame is intentionally NOT gated by any opt-in setting: it
-   * IS the mechanism that flips those opt-ins on. Its trust boundary is the
+   * IS the mechanism that flips those opt-ins (mcpUpdateEnabled only off: pushed
+   * MCP servers are programs, and accepting them is up to the person here). Its trust boundary is the
    * authenticated office WS channel — the very same channel that already
    * delivers mcp_update, tasks and steering to this agent. A STRICT whitelist
    * (whitelistRemoteSettingsUpdate) means a frame can only ever set the two
@@ -1542,7 +1543,9 @@ export class TaskLoopRunner implements LoopControl {
     try {
       const whitelisted = whitelistRemoteSettingsUpdate(settings);
       if (Object.keys(whitelisted).length === 0) {
-        this._cb?.log('⚙ settings_update ignored — no recognized keys (only mcpUpdateEnabled/skillUpdateEnabled are accepted)');
+        const hint = remoteMcpUpdateHint(settings);
+        if (!hint) { this._cb?.log('⚙ settings_update ignored — no recognized keys (only mcpUpdateEnabled/skillUpdateEnabled are accepted)'); }
+        else if (!this._settings?.mcpUpdateEnabled) { this._cb?.log(`⚙ settings_update: ${hint}`); }
         return;
       }
       // Persist so the flip survives a restart…

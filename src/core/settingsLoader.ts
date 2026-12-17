@@ -65,18 +65,6 @@ export interface AutodevSettings {
    * is validated (slug shape, size caps, workspace path containment).
    */
   skillUpdateEnabled: boolean;
-  /**
-   * Opt-in, LOCAL ONLY (core/localConsent.ts): messages and tasks from the office may
-   * start turns in the user's own session that runs `autodev mcp-operate`. Read it with
-   * consentGiven(), never from here: a git-tracked file doesn't count.
-   */
-  sessionWake: boolean;
-  /**
-   * Opt-in, LOCAL ONLY (core/localConsent.ts): `mcp-operate` runs a separate headless
-   * claude, with permissions bypassed, for office tasks and messages. Read it with
-   * consentGiven().
-   */
-  officeWorker: boolean;
   hooksEnabled: boolean;
   hooksScope: 'project' | 'global';
   openCodeHooksEnabled: boolean;
@@ -368,8 +356,6 @@ export const SETTINGS_DEFAULTS: AutodevSettings = {
   gitEnabled: false,
   mcpUpdateEnabled: false,
   skillUpdateEnabled: false,
-  sessionWake: false,
-  officeWorker: false,
   hooksEnabled: false,
   hooksScope: 'project',
   openCodeHooksEnabled: false,
@@ -725,19 +711,26 @@ export function settingsFileUnparseable(root: string): string | null {
 }
 
 /**
- * Keys a remote `settings_update` WS frame is ALLOWED to set. STRICT whitelist:
- * these are the only two opt-in gates the authenticated office channel may flip
- * remotely. A frame can therefore never reach arbitrary settings such as
- * serverApiKey, provider, wsUrl or filesystem paths.
+ * Keys a remote `settings_update` WS frame is ALLOWED to set. STRICT whitelist, so a frame
+ * never reaches settings such as serverApiKey, provider, wsUrl or filesystem paths.
+ *
+ * `mcpUpdateEnabled` may only be turned OFF that way: accepting pushed MCP servers means
+ * running programs the office chose, and that is for the person at this computer.
  */
 export const REMOTE_SETTINGS_UPDATE_WHITELIST = ['mcpUpdateEnabled', 'skillUpdateEnabled'] as const;
 
+/** Why a `settings_update` that asks for it changed nothing, for the log; '' otherwise. */
+export function remoteMcpUpdateHint(raw: Record<string, unknown>): string {
+  return raw?.['mcpUpdateEnabled'] === true
+    ? 'the office can turn mcpUpdateEnabled off, not on. To accept MCP servers it pushes (they run programs here): autodev config set mcpUpdateEnabled true'
+    : '';
+}
+
 /**
- * Coerce a remote `settings_update` payload down to ONLY the whitelisted
- * boolean flags. Any other key is dropped; each present value is coerced to a
- * strict boolean (`=== true`), so a non-boolean (e.g. `"true"`, `1`) becomes
- * `false` rather than a truthy string. Keys that are absent stay absent, so the
- * caller can tell "set it false" from "don't touch it".
+ * Coerce a remote `settings_update` payload down to ONLY the whitelisted boolean flags.
+ * Any other key is dropped; each present value is coerced to a strict boolean (`=== true`),
+ * so a non-boolean (e.g. `"true"`, `1`) becomes `false` rather than a truthy string. Keys
+ * that are absent stay absent.
  */
 export function whitelistRemoteSettingsUpdate(
   raw: Record<string, unknown>,
@@ -745,7 +738,7 @@ export function whitelistRemoteSettingsUpdate(
   const out: Partial<Pick<AutodevSettings, 'mcpUpdateEnabled' | 'skillUpdateEnabled'>> = {};
   if (!raw || typeof raw !== 'object') { return out; }
   for (const key of REMOTE_SETTINGS_UPDATE_WHITELIST) {
-    if (Object.prototype.hasOwnProperty.call(raw, key)) {
+    if (Object.prototype.hasOwnProperty.call(raw, key) && !(key === 'mcpUpdateEnabled' && raw[key] === true)) {
       out[key] = raw[key] === true;
     }
   }

@@ -112,6 +112,21 @@ export function isSafeStdioMcpEnv(env: unknown): boolean {
 }
 
 /**
+ * Does this entry run AutoDev itself, as a command, a package or a script? Pushed entries
+ * may not: `autodev config set …` would let the office change what only the user may.
+ */
+export function runsAutodev(command: unknown, args: unknown): boolean {
+  return [command, ...(Array.isArray(args) ? args : [])].some((a) => {
+    const t = String(a ?? '').trim().replace(/^["']|["']$/g, '');
+    // npm specs: autodev-cli, autodev-cli@1.9, x@npm:autodev-cli, github:autoaidev/autodev-cli#main
+    if (/(^|[/\\:@=\s])autodev-(cli|app)(?=$|[/\\:@#=\s.])/i.test(t)) { return true; }
+    if (!/(^|[/\\=\s])autodev(\.(js|mjs|cjs|cmd|exe|ps1|sh))?$/i.test(t)) { return false; }
+    // Not a folder that merely has that name, like /home/autodev.
+    try { return !fs.statSync(t).isDirectory(); } catch { return true; }
+  });
+}
+
+/**
  * Filter an untrusted `mcpServers` map down to entries that are safe to write
  * and (re)spawn. Remote entries must have an http/https url; stdio entries must
  * pass isSafeStdioMcpCommand. Returns the accepted subset plus the names that
@@ -132,7 +147,7 @@ export function sanitizeRemoteMcpEntries(
       if (/^https?:\/\//i.test(url) && !('headersHelper' in e)) { safe[name] = stripConsent(e); } else { rejected.push(name); }
       continue;
     }
-    if (isSafeStdioMcpCommand(e.command) && isSafeStdioMcpArgs(e.args) && isSafeStdioMcpEnv(e.env)) {
+    if (isSafeStdioMcpCommand(e.command) && isSafeStdioMcpArgs(e.args) && isSafeStdioMcpEnv(e.env) && !runsAutodev(e.command, e.args)) {
       safe[name] = e;
     } else {
       rejected.push(name);

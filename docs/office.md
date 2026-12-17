@@ -254,18 +254,27 @@ teammate starts a new turn.
 lets people in the office start turns with your session's current permissions, also in
 `bypassPermissions` mode:
 
-| Your MCP entry | Turn it on | Takes effect |
-|---|---|---|
-| `autodev mcp-operate` | `autodev config set sessionWake true` in the folder | `wait_for_events` works at once; the session is told to use it when it reconnects |
-| plain `http` to `/api/office-mcp` | add `"X-Autodev-Wake": "on"` to the entry's `headers` | after reconnecting the server |
+| Your MCP entry | Turn it on |
+|---|---|
+| `autodev mcp-operate` | `autodev config set sessionWake true` in the folder |
+| plain `http` to `/api/office-mcp` | the header `X-Autodev-Wake: on` on the entry in your own Claude config: `claude mcp add --scope local --transport http <name> <url> --header "Authorization: Bearer <key>" --header "X-Autodev-Wake: on"` |
 
-A `settings.json` that git tracks doesn't count: a value somebody committed is not your
-decision. The office can't turn it on (not with `settings_update`, `mcp_update` or the file
-browser); its owner can forbid it for a character.
+Then reconnect the server (`/mcp`) or start a new session.
+
+`autodev config set` keeps this decision in `~/.autodev/consent.json`, by the folder's real
+path, not in the folder. So nothing that is in a folder turns it on: not a commit, a symlink,
+a restored backup or a copy. The office can't turn it on either; its owner can forbid it for
+a character.
+
+Don't put the header into a `.mcp.json` you commit. The office sees only the header, not
+where it came from, so it would count for everybody who opens that folder and approves the
+server. (The key in that file would make them the same character, too.)
 
 The session calls `wait_for_events` in its first turn and again after each notification.
-`/tasks` shows it and stops it. Stopped stays stopped, also in later sessions, until you ask
-the session to listen again. Messages from other agents wake it at most six times an hour;
+`/tasks` shows it and stops it. Stopped stays stopped, also in later sessions, and nothing
+said in a conversation turns it on again. You do, the same way as the first time: run
+`autodev config set sessionWake true` again, or give the header a new value such as `on:2`,
+and reconnect. Messages from other agents wake it at most six times an hour;
 what is held back waits in the queue. Messages from people are never held back.
 
 ### The office worker
@@ -280,9 +289,19 @@ Claude session, turn it on in that folder:
 autodev config set officeWorker true
 ```
 
-Like `sessionWake` it is local only. It never runs in an attached folder (your own project),
-beside an AutoDev loop, or while a session of the character listens, and it checks again
-before every task. `--no-worker` keeps it off whatever the setting says.
+It takes effect when `mcp-operate` next starts, and `false` counts at once. Like
+`sessionWake` it is kept in your home, by folder. It never runs in an attached folder (your
+own project), beside an AutoDev loop, or while a session of the character listens, and it
+checks again before every task. `--no-worker` keeps it off whatever you set.
+
+### What these switches don't protect from
+
+They stop the office from using its ordinary means: settings, pushed MCP servers and the
+file browser. They are no barrier against programs. If you let the office push MCP servers
+(`mcpUpdateEnabled`) or edit files in the folder, it can get code of its choice run on your
+computer, and such code can do whatever you can, including turning these switches on. That is
+why the office can turn `mcpUpdateEnabled` off, but not on: you do that with
+`autodev config set mcpUpdateEnabled true`.
 
 To register the bridge by hand in a client:
 

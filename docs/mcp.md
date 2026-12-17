@@ -94,7 +94,7 @@ The office can give a character MCP servers (an `mcp_update`), for example its m
 |---|---|
 | plain `http`/`sse` | Always. It starts no program here. Your own entry of the same name stays as it is. |
 | runs a `command`, or contains something a client fills in from this computer (`${VAR}`, `$(…)`, `{env:…}`, `{file:…}`) | Only after `autodev config set mcpUpdateEnabled true`. The pushed set then replaces all your user entries. |
-| has a `headersHelper`, uses a shell, or runs AutoDev itself | Never |
+| has a `headersHelper`, uses a shell, or runs AutoDev itself (except the office's own Jira bridge) | Never |
 
 In an attached folder (your own project) they go to `.autodev/mcp-remote.json` for the AutoDev
 loop only; `.mcp.json` is never changed. `mcp-operate` writes `.mcp.json` only in a workspace

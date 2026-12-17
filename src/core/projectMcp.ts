@@ -127,6 +127,21 @@ export function runsAutodev(command: unknown, args: unknown): boolean {
 }
 
 /**
+ * The one AutoDev command an office may push: a bridge to an MCP server on the web, as
+ * Pixel Office sends for project management (Jira). Exactly this form: `--no-socket` runs
+ * no worker and takes no office frames, and nothing else in the entry is accepted.
+ */
+export function isPushedWebBridge(e: McpJsonEntry): boolean {
+  const a = e.args;
+  return e.command === 'npx' && Array.isArray(a) && a.length === 8
+    && Object.keys(e).every((k) => ['command', 'args', 'type', 'enabled', 'alwaysLoad', '_meta'].includes(k))
+    && (e.type === undefined || e.type === 'stdio')
+    && a[0] === '-y' && a[1] === 'autodev-cli' && a[2] === 'mcp-operate' && a[3] === '--url' && a[5] === '--key' && a[7] === '--no-socket'
+    && typeof a[4] === 'string' && /^https:\/\/[\w.-]+(:\d+)?(\/[\w./-]*)?$/.test(a[4])
+    && typeof a[6] === 'string' && /^\w[\w|.-]{7,255}$/.test(a[6]);
+}
+
+/**
  * Filter an untrusted `mcpServers` map down to entries that are safe to write
  * and (re)spawn. Remote entries must have an http/https url; stdio entries must
  * pass isSafeStdioMcpCommand. Returns the accepted subset plus the names that
@@ -147,7 +162,7 @@ export function sanitizeRemoteMcpEntries(
       if (/^https?:\/\//i.test(url) && !('headersHelper' in e)) { safe[name] = stripConsent(e); } else { rejected.push(name); }
       continue;
     }
-    if (isSafeStdioMcpCommand(e.command) && isSafeStdioMcpArgs(e.args) && isSafeStdioMcpEnv(e.env) && !runsAutodev(e.command, e.args)) {
+    if (isSafeStdioMcpCommand(e.command) && isSafeStdioMcpArgs(e.args) && isSafeStdioMcpEnv(e.env) && (!runsAutodev(e.command, e.args) || isPushedWebBridge(e))) {
       safe[name] = e;
     } else {
       rejected.push(name);

@@ -1500,7 +1500,7 @@ const off = workerOff();
           logErr(off === null
             ? `🤖 office worker: ON (turned on with: autodev config set officeWorker true) — a separate claude with permissions bypassed does this character's office tasks in ${cwd}.`
             : off === 'not turned on'
-              ? '🤖 office worker: off — office tasks wait for this session. To have a separate headless claude (permissions bypassed) do them, as CLI 1.9.1 and older always did, run: autodev config set officeWorker true'
+              ? '🤖 office worker: off — office tasks wait for this session. To have a separate headless claude (permissions bypassed) do them, as CLI 1.9.2 and older do, run: autodev config set officeWorker true'
               : `🤖 office worker: off — ${off}.`);
           saidOff = off ?? '';
           const misplaced = CONSENT_KEYS.filter((k) => (settings as unknown as Record<string, unknown>)[k] === true);

@@ -281,7 +281,7 @@ what is held back waits in the queue. Messages from people are never held back.
 
 `autodev mcp-operate` can run a separate headless `claude` for the character's tasks and
 messages. It works in the folder with permissions bypassed and nobody watching. Up to CLI
-1.9.1 it always ran for Claude providers; now it is off, and tasks wait for the session that
+1.9.2 it always ran for Claude providers; now it is off, and tasks wait for the session that
 uses the bridge. If you relied on it, for example with a bridge kept online without any
 Claude session, turn it on in that folder:
 

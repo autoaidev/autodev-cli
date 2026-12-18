@@ -58,6 +58,7 @@ import { decideProfileInclusion, loadProfileTurns, saveProfileTurns, resetProfil
 import { ConfigManager } from './configManager';
 import { createAgentBackup, uploadAgentBackup, downloadAgentBackup, restoreAgentBackup, isTrustedDownloadUrl } from './agentBackup';
 import { CLI_VERSION } from './version';
+import { machineIdentity } from './machineIdentity';
 import { loadTaskGitEntry, loadPrState, preparePrBranch, resumePrBranch, publishPr, prModePromptBlock, removeTaskGitSpec, type PrState, type PublishResult } from './git/prFlow';
 
 // ---------------------------------------------------------------------------
@@ -1042,6 +1043,8 @@ export class TaskLoopRunner implements LoopControl {
           cliVersion:         CLI_VERSION,
           model:              this._settings ? resolveConfiguredModel(this._settings) : undefined,
           hostname:           this._hostname,
+          // Where this loop runs (salted machine hash, OS user, platform) — agent_online only.
+          ...machineIdentity(),
           workDir:            this._workspaceRoot ?? '',
           gitRepo:            this._gitRepo,
           gitBranch:          this._gitBranch,
@@ -1181,6 +1184,7 @@ export class TaskLoopRunner implements LoopControl {
       cliVersion:         CLI_VERSION,
       model:              effectiveModel,
       hostname:           this._hostname,
+      ...machineIdentity(), // where this loop runs — salted hash, never the raw id
       workDir:            root,
       gitRepo:            this._gitRepo,
       gitBranch:          this._gitBranch,

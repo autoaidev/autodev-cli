@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
 import { execSync } from 'child_process';
-import { parseTodo, pickNextTask, countRemaining, Task, pruneTodoToArchive, shortId, stableIdForLine, stableIdSalt, isFailedLine, isCancelledLine, stableIdsForLines, RequeueCandidate, archivedTaskIds } from './todo';
+import { parseTodo, pickNextTask, countRemaining, Task, pruneTodoToArchive, shortId, stableIdForLine, stableIdSalt, isFailedLine, isCancelledLine, stableIdsForLines, RequeueCandidate, archivedTaskIds, listFailedTasks } from './todo';
 import { todoWriter } from './todoWriteManager';
 import { buildPrompt } from './prompt';
 import { rebuildProfile } from './messageBuilder';
@@ -274,10 +274,15 @@ export function reconcileNoProgress(
 // ---------------------------------------------------------------------------
 
 import { RateLimitError, RateLimitDetector, AuthError, AuthDetector } from './rateLimit';
-import { CliExitHandler } from './cliExit';
+import { CliExitHandler, recentFailureText, hooksShowToolWorkSince } from './cliExit';
 import { LiveNarrationStreamer, appendHookEventLine, stripAnsi } from './core/liveNarration';
 import { redactDeep } from './core/redactSecrets';
 import { providerRetryBackoffMs, shouldRetryHardFail } from './core/retryBackoff';
+import {
+  isProviderOutageText, outageExcerpt, outageBackoffMs, outageCeilingMs, providerFamily, outageTimeScale,
+  OUTAGE_FAIL_REASON, OUTAGE_REPORT_INTERVAL_MS, OUTAGE_REQUEUE_WINDOW_MS,
+  readOutageRequeueState, writeOutageRequeueState, workspaceSawOutageSince, shouldRequeueOutageFailure,
+} from './core/providerOutage';
 import type { AgentRemovedInfo } from './core/agentRemoved';
 import { markUserStopped } from './core/stopMarker';
 
@@ -537,6 +542,16 @@ export class TaskLoopRunner implements LoopControl {
    *  stranded-[~] cleanup auto-marking them done). Consumed when the loop
    *  re-picks the task for re-dispatch. */
   private _pendingRetry: Set<string> = new MirroredSet((k, v) => this._mirror('pendingRetry', k, v));
+  /** 1.10.3: the provider is DOWN (5xx / unavailable / overloaded / connection
+   *  errors) while running `taskKey`. Outages never use the _hardFailAttempts
+   *  budget: the task stays [~] and is probed with outageBackoffMs until the
+   *  provider answers or providerOutageMaxMinutes passes. `nominalWaitedMs` is
+   *  the sum of the scheduled waits (== wall time in production; lets tests
+   *  compress time with AUTODEV_OUTAGE_TIME_SCALE). */
+  private _outage: {
+    taskKey: string; task: { text: string; id?: string }; provider: string; family: string; label: string;
+    since: number; attempts: number; nominalWaitedMs: number; lastReportAt: number; nextTryAt: number; message: string;
+  } | null = null;
   /** Per-task STRAND counter (id or text). Incremented each time the CLI exits
    *  leaving this task `[~]` in-progress without completing it. While ≤
    *  maxStrandRetries the task is reset to pending `[ ]` and re-attempted; past
@@ -833,6 +848,7 @@ export class TaskLoopRunner implements LoopControl {
     this._blockedTasks.clear();
     this._hardFailAttempts.clear();
     this._pendingRetry.clear();
+    this._outage = null;
     this._strandCount.clear();
     this._noProgressCount.clear();
     this._autoCompactCounter = 0;
@@ -1057,8 +1073,11 @@ export class TaskLoopRunner implements LoopControl {
           fileBrowserEnabled: this._settings?.enableFileBrowser ?? false,
           gitEnabled:         this._settings?.gitEnabled ?? false,
         });
-        // Re-sync working state if the WS dropped mid-task
-        if (this._currentTask) {
+        // Re-sync working state if the WS dropped mid-task — but while waiting
+        // out a provider outage, re-assert THAT (task_start would read WORKING).
+        if (this._outage) {
+          this._reportOutage(true);
+        } else if (this._currentTask) {
           this._notifyWebhook('task_start', {
             iteration: this._iterations,
             task:      { text: this._currentTask, id: this._currentTaskId },
@@ -3210,6 +3229,8 @@ export class TaskLoopRunner implements LoopControl {
       await todoWriter.resetAllInProgress(todoPath);
       this._cb?.log('Auto-reset in-progress tasks to [ ]');
     }
+    // Tasks an earlier provider OUTAGE failed come back once (≤24 h old).
+    await this._requeueOutageFailures(todoPath, 'loop start');
 
     while (this._state === 'running') {
       // Cancel invariant safety net: a cancel whose task already left the
@@ -3780,7 +3801,14 @@ export class TaskLoopRunner implements LoopControl {
         prompt = combined;
       }
 
-      if (!watchingInProgress) {
+      // A probe of a task waiting out a provider outage is not a new start: no
+      // task_start (it would flip the office to WORKING on every probe).
+      const outageProbe = isRetryRedispatch && this._outage?.taskKey === (task.id ?? task.text);
+      if (this._outage && this._outage.taskKey !== (task.id ?? task.text)) { this._outage = null; }
+      if (!watchingInProgress && outageProbe) {
+        this._cb?.log(`⟳ Probing ${this._outage!.label} (outage wait): ${discordLabel(task.text)}`);
+        this._idleNotified = false;
+      } else if (!watchingInProgress) {
         this._cb?.log(`▶ Task [${this._iterations}]: ${task.text}`);
         this._idleNotified = false;
         this._notifyWebhook('task_start', {
@@ -4255,6 +4283,7 @@ export class TaskLoopRunner implements LoopControl {
         this._taskAttempts.delete(task.id ?? task.text); // task done — reset attempt counter
         this._hardFailAttempts.delete(task.id ?? task.text); // task done — reset provider-retry counter
         this._pendingRetry.delete(task.id ?? task.text);
+        this._outageRecovered('task completed', todoPath);
         this._preTaskCommit.delete(task.id ?? task.text); // gate bookkeeping (no-op without CONTROL.md)
         this._verifyMech.delete(task.id ?? task.text);
         const afterTasks = parseTodo(todoPath);
@@ -4860,6 +4889,115 @@ export class TaskLoopRunner implements LoopControl {
   }
 
   /**
+   * Report the current provider outage to the office + local hooks file:
+   * "waiting for <provider> to recover, next try in Ns". Throttled to one frame
+   * per OUTAGE_REPORT_INTERVAL_MS (the first one goes at once); `force` (WS
+   * reconnect) always sends.
+   */
+  private _reportOutage(force: boolean): void {
+    const o = this._outage;
+    if (!o) { return; }
+    const now = Date.now();
+    if (!force && o.lastReportAt && now - o.lastReportAt < OUTAGE_REPORT_INTERVAL_MS) { return; }
+    const first = !o.lastReportAt;
+    o.lastReportAt = now;
+    const nextTryInSec = Math.max(0, Math.round((o.nextTryAt - now) / 1000));
+    const payload = {
+      outage:         true,
+      provider:       o.provider,
+      providerFamily: o.family,
+      providerLabel:  o.label,
+      since:          new Date(o.since).toISOString(),
+      nextTryAt:      new Date(o.nextTryAt).toISOString(),
+      nextTryInSec,
+      attempt:        o.attempts,
+      message:        o.message,
+      task:           o.task,
+      workDir:        this._workspaceRoot,
+      gitRepo:        this._gitRepo,
+      gitBranch:      this._gitBranch,
+    };
+    this._notifyWebhook('provider_unavailable', payload);
+    if (this._workspaceRoot) {
+      appendHookEventLine(this._workspaceRoot, {
+        hook_event_name: 'provider_unavailable', event_type: 'provider_unavailable',
+        provider: o.provider, providerFamily: o.family, providerLabel: o.label,
+        since: payload.since, nextTryAt: payload.nextTryAt, nextTryInSec, attempt: o.attempts,
+        cwd: this._workspaceRoot, message: o.message,
+        title: `Waiting for ${o.label} to recover`, tool_name: '', timestamp: new Date(now).toISOString(),
+      });
+    }
+    if (first) {
+      this._notifyDiscord(`⏳ **${o.label} is unavailable** — task kept, waiting for it to recover (next try in ${nextTryInSec}s):\n${discordLabel(o.task.text)}\n\`${o.message}\``);
+    }
+  }
+
+  /** The provider answers again: report recovery once and re-queue outage failures. */
+  private _outageRecovered(why: string, todoPath: string): void {
+    const o = this._outage;
+    if (!o) { return; }
+    this._outage = null;
+    const now = Date.now();
+    const downForSec = Math.round((now - o.since) / 1000);
+    this._cb?.log(`✓ ${o.label} is back (${why}) after ${Math.round(downForSec / 60)}m — continuing`);
+    // Only tell the office if it was told about the outage.
+    if (o.lastReportAt) {
+      const payload = {
+        provider: o.provider, providerFamily: o.family, providerLabel: o.label,
+        since: new Date(o.since).toISOString(), recoveredAt: new Date(now).toISOString(), downForSec,
+        workDir: this._workspaceRoot, gitRepo: this._gitRepo, gitBranch: this._gitBranch,
+      };
+      this._notifyWebhook('provider_recovered', payload);
+      if (this._workspaceRoot) {
+        appendHookEventLine(this._workspaceRoot, {
+          hook_event_name: 'provider_recovered', event_type: 'provider_recovered',
+          provider: o.provider, providerFamily: o.family, providerLabel: o.label,
+          since: payload.since, recoveredAt: payload.recoveredAt, downForSec,
+          cwd: this._workspaceRoot, message: `${o.label} is back`, title: `${o.label} recovered`,
+          tool_name: '', timestamp: payload.recoveredAt,
+        });
+      }
+      this._notifyDiscord(`✓ **${o.label} is back** after ${Math.round(downForSec / 60)} min — continuing.`);
+    }
+    void this._requeueOutageFailures(todoPath, `${o.label} recovered`);
+  }
+
+  /**
+   * Put tasks that an OUTAGE failed back in the queue: reason
+   * `provider_unavailable` (or a pre-1.10.3 generic provider hard-fail when this
+   * workspace saw outage text in the last 24 h), failed within 24 h, once per
+   * task. Each re-queue is logged. Runs at loop start and on recovery.
+   */
+  private async _requeueOutageFailures(todoPath: string, why: string): Promise<void> {
+    const root = this._workspaceRoot;
+    if (!root) { return; }
+    try {
+      const failed = listFailedTasks(todoPath);
+      if (!failed.length) { return; }
+      const now = Date.now();
+      const st = readOutageRequeueState(root);
+      let evidence: boolean | undefined;
+      const legacyEvidence = (): boolean => (evidence ??= workspaceSawOutageSince(root, now - OUTAGE_REQUEUE_WINDOW_MS));
+      let changed = false;
+      for (const f of failed) {
+        const generic = f.reason !== OUTAGE_FAIL_REASON && !isProviderOutageText(f.reason);
+        if (!shouldRequeueOutageFailure(f, st, now, generic ? legacyEvidence() : false)) { continue; }
+        const key = f.id ?? f.text;
+        st.requeued[key] = new Date(now).toISOString();
+        changed = true;
+        const ok = await todoWriter.requeueFailed(todoPath, f).catch(() => false);
+        if (ok) {
+          this._blockedTasks.delete(key);
+          this._cb?.log(`↻ Re-queued a task that failed during a provider outage (${why}; was: failed: ${f.reason}): ${discordLabel(f.text)}`);
+        }
+      }
+      if (changed) { writeOutageRequeueState(root, st); }
+    } catch (err) {
+      this._cb?.log(`⚠️ Outage re-queue skipped: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /**
    * Sleep up to `totalMs` for a provider-hard-failure retry backoff, polling
    * `_state` every 250 ms so a stop()/pause aborts the wait promptly (within a
    * quarter second) instead of holding the loop for the full backoff (up to
@@ -5294,15 +5432,74 @@ export class TaskLoopRunner implements LoopControl {
           ?? { kind: 'remind' as const };
 
         if (decision.kind === 'done') { return; }
+        if (decision.kind !== 'hard_fail' && decision.kind !== 'rate_limit' && this._outage) {
+          this._outageRecovered('provider answered', todoPath);
+        }
 
         if (decision.kind === 'hard_fail') {
           // The PROVIDER hard-failed (reauth / session error / watchdog-no-output
           // / crash / model unavailable) and produced no real work. Do NOT mark
           // the task [x] done — that would report an outage as SUCCESS.
-          const reason = decision.reason;
+          let reason = decision.reason;
           const taskKey = task.id ?? task.text;
           // turn.ended outcome for this turn (whichever way the branch goes).
           this._turnOutcome = /watchdog/i.test(reason) ? 'watchdog' : /crash|signal|exit/i.test(reason) ? 'crash' : 'error';
+
+          // --- Provider OUTAGE (1.10.3): wait it out, never burn the budget ----
+          // HTTP 5xx / Service Unavailable / overloaded / 529 / gateway or
+          // connection errors / a non-auth throttle / grok's "the model did not
+          // respond" banner. The task did nothing wrong: keep it [~], report ONE
+          // throttled "waiting for <provider>" status, wait (5s → 5 min cap) and
+          // let the next re-dispatch be the probe — until the provider answers or
+          // providerOutageMaxMinutes (default 6 h) passes. Auth keeps its path.
+          let outageNote = '';
+          if (reason !== 'reauth_required') {
+            const failText = `${exitStdout}\n${this._workspaceRoot ? recentFailureText(this._workspaceRoot, taskStartTime) : ''}`;
+            if (isProviderOutageText(failText)) {
+              const now = Date.now();
+              if (!this._outage || this._outage.taskKey !== taskKey) {
+                const fam = providerFamily(activeProvider);
+                this._outage = {
+                  taskKey, task: { text: task.text, id: task.id }, provider: String(activeProvider ?? ''),
+                  family: fam.family, label: fam.label, since: now, attempts: 0, nominalWaitedMs: 0,
+                  lastReportAt: 0, nextTryAt: now, message: '',
+                };
+              }
+              const o = this._outage;
+              o.attempts++;
+              o.message = outageExcerpt(failText);
+              const ceilingMs = outageCeilingMs(this._settings?.providerOutageMaxMinutes);
+              const elapsed = Math.max(now - o.since, o.nominalWaitedMs);
+              if (elapsed < ceilingMs) {
+                this._taskAttempts.delete(taskKey);
+                this._pendingRetry.add(taskKey);
+                await todoWriter.markInProgress(todoPath, task).catch(() => {});
+                if (gone()) { return; }
+                const waitMs = outageBackoffMs(o.attempts);
+                o.nextTryAt = now + waitMs;
+                this._cb?.log(`⏳ ${o.label} is unavailable (${o.message || reason}) — waiting ${Math.round(waitMs / 1000)}s, then trying again (outage ${Math.round(elapsed / 60_000)}m, task kept): ${discordLabel(task.text)}`);
+                this._reportOutage(false);
+                await this._backoffSleep(Math.round(waitMs * outageTimeScale()), gone);
+                o.nominalWaitedMs += waitMs;
+                if (gone()) { return; }
+                cleanup();
+                resolve();
+                return;
+              }
+              // Ceiling passed: fail honestly as provider_unavailable.
+              outageNote = ` after waiting ${Math.round(elapsed / 60_000)} min for ${o.label} to recover`;
+              reason = OUTAGE_FAIL_REASON;
+              this._outage = null;
+              if (this._workspaceRoot) {
+                const st = readOutageRequeueState(this._workspaceRoot);
+                st.failed[taskKey] = new Date().toISOString();
+                writeOutageRequeueState(this._workspaceRoot, st);
+              }
+            } else if (this._outage) {
+              // The provider answered with something else: it is back up.
+              this._outageRecovered('provider answered', todoPath);
+            }
+          }
 
           // --- Transient failure: RETRY with exponential backoff --------------
           // A token blip / timeout / watchdog-no-output / crash / session-error
@@ -5314,10 +5511,10 @@ export class TaskLoopRunner implements LoopControl {
           // resolve so the retry re-dispatch hook re-sends the SAME task on the
           // next iteration. `reauth_required` is excluded here — genuine
           // auth-expiry owns its pause/resume + notify path.
-          const attempt = (this._hardFailAttempts.get(taskKey) ?? 0) + 1;
+          const attempt = (this._hardFailAttempts.get(taskKey) ?? 0) + (outageNote ? 0 : 1);
           this._hardFailAttempts.set(taskKey, attempt);
           const maxRetries = this._settings?.maxProviderRetries ?? 10;
-          if (shouldRetryHardFail(reason, attempt, maxRetries)) {
+          if (!outageNote && shouldRetryHardFail(reason, attempt, maxRetries)) {
             // Reset the SUCCESS-attempt counter so the re-run starts clean and is
             // never force-marked done on its first re-dispatch. (Distinct counter.)
             this._taskAttempts.delete(taskKey);
@@ -5371,7 +5568,7 @@ export class TaskLoopRunner implements LoopControl {
           this._taskAttempts.delete(taskKey);
           this._pendingRetry.delete(taskKey);
           const retries = attempt - 1;
-          const retriedNote = retries > 0 ? ` after ${retries} ${retries === 1 ? 'retry' : 'retries'}` : '';
+          const retriedNote = outageNote || (retries > 0 ? ` after ${retries} ${retries === 1 ? 'retry' : 'retries'}` : '');
           this._cb?.log(`⛔ Provider hard-failure (${reason})${retriedNote} — NOT marking done; flagging task as blocked/needs-attention: ${discordLabel(task.text)}`);
           // G17: failed is TERMINAL — the line moves to `## Failed`. Pre-1.5
           // behaviour (the line stays `[~]`, blocked in memory) is kept for
@@ -5528,6 +5725,10 @@ export class TaskLoopRunner implements LoopControl {
       poller = setInterval(async () => {
         check();
         checkStdout(); // also poll stdout every tick — file watcher can miss events on Linux
+        // A provider that was DOWN is answering again once this turn runs tools.
+        if (this._outage && this._workspaceRoot && hooksShowToolWorkSince(this._workspaceRoot, taskStartTime)) {
+          this._outageRecovered('provider is running tools again', todoPath);
+        }
 
         if (!this._workspaceRoot) { return; }
 

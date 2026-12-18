@@ -227,6 +227,13 @@ export interface AutodevSettings {
    */
   maxProviderRetries: number;
   /**
+   * How long (minutes) the loop keeps waiting for a provider that is DOWN
+   * (HTTP 5xx / Service Unavailable / overloaded / connection errors / non-auth
+   * throttle) before failing the task with reason `provider_unavailable`.
+   * Outages never count against maxProviderRetries. Default: 360 (6 hours).
+   */
+  providerOutageMaxMinutes: number;
+  /**
    * How many times a STRANDED task (the CLI exited leaving it [~] in-progress
    * without completing it) is reset to pending [ ] and re-attempted before it is
    * finally flagged BLOCKED / needs-attention. A stranded task is NEVER marked
@@ -383,6 +390,7 @@ export const SETTINGS_DEFAULTS: AutodevSettings = {
   attachedFolder: false,
   maxTaskAttempts: 3,
   maxProviderRetries: 10,
+  providerOutageMaxMinutes: 360,
   maxStrandRetries: 3,
   hookForwarder: 'poll',
   pruneTodoEveryNTasks: 0,

@@ -890,3 +890,54 @@ export function requeueUncheckedTerminalLines(filePath: string, opts: RequeueOpt
   if (out.length) { writeFileAtomicSync(filePath, joinEntries(entries)); }
   return out;
 }
+
+/** A `## Failed` line as the outage re-queue sees it. */
+export interface FailedTaskLine { id?: string; text: string; reason: string; date?: string; line: number }
+
+/** Every `[x] <date> … (failed: <reason>)` line, with its reason split out. */
+export function listFailedTasks(filePath: string): FailedTaskLine[] {
+  if (!fs.existsSync(filePath)) { return []; }
+  const out: FailedTaskLine[] = [];
+  for (const t of parseTodo(filePath)) {
+    if (!isFailedLine(t)) { continue; }
+    const m = t.text.match(/\s\(failed:\s*([^)]*)\)\s*$/u);
+    out.push({ id: t.id, text: baseText(t.text).trim(), reason: (m?.[1] ?? '').trim(), date: t.completedDate, line: t.line });
+  }
+  return out;
+}
+
+/**
+ * Re-queue ONE `## Failed` line: remove it (with its indented continuation
+ * lines) and put it back as `- [ ] [id] text` before the first open task (or at
+ * the end of the Todo list). Keeps the id. Returns false when no failed line
+ * matched.
+ */
+export function requeueFailedTask(filePath: string, f: Pick<FailedTaskLine, 'id' | 'text'>): boolean {
+  const entries = readEntries(filePath);
+  if (!entries) { return false; }
+  let idx = -1;
+  for (let i = 0; i < entries.length; i++) {
+    const p = parseLine(entries[i].text, i + 1);
+    if (!p || !isFailedLine(p)) { continue; }
+    if (f.id ? p.id === f.id : baseText(p.text).trim() === f.text) { idx = i; break; }
+  }
+  if (idx < 0) { return false; }
+  let end = idx + 1;
+  while (end < entries.length) {
+    const s = entries[end].text;
+    if (s.trim() === '' || !/^\s+/u.test(s) || /^\s*(?:-\s*)?\[/u.test(s)) { break; }
+    end++;
+  }
+  entries.splice(idx, end - idx);
+  // Drop an empty `## Failed` heading left behind.
+  for (let i = 0; i < entries.length; i++) {
+    if (!/^##\s+Failed\s*$/u.test(entries[i].text)) { continue; }
+    let j = i + 1;
+    while (j < entries.length && entries[j].text.trim() === '') { j++; }
+    if (j >= entries.length || /^#{1,6}\s/u.test(entries[j].text)) { entries.splice(i, j - i); }
+    break;
+  }
+  writeFileAtomicSync(filePath, joinEntries(entries));
+  if (f.id) { insertTaskAtHead(filePath, f.text, f.id); } else { appendTask(filePath, f.text); }
+  return true;
+}

@@ -39,7 +39,8 @@ default (below) reads it. Don't delete `_explicit`.
 | `retryOnTimeout` | `false` | On timeout, reset the task to `[ ]` instead of failing it |
 | `autoResetPendingTasks` | `true` | Reset `[~]` tasks to `[ ]` when the loop starts |
 | `maxTaskAttempts` | `3` | Turns without the task being checked off before it is force-marked done; `0` = never |
-| `maxProviderRetries` | `10` | Retries (with backoff) after a provider hard failure |
+| `maxProviderRetries` | `10` | Retries (with backoff) after a provider hard failure (not an outage) |
+| `providerOutageMaxMinutes` | `360` | How long to keep waiting for a provider that is down (5xx / unavailable / overloaded / connection errors) before the task fails with `provider_unavailable`; outages don't use the retry budget |
 | `maxStrandRetries` | `3` | Resets of a stranded `[~]` task before it is marked blocked |
 | `resumeSession` | `false` (one-shot), `true` (loop) | Continue the previous provider session each turn. Loop agents (`start`, `office`) use `true` unless you set it. See [providers.md](providers.md#sessions) |
 | `resetSessionEveryNTurns` | `0` | With resume on: write `SUMMARY.md` and start a fresh session every N tasks |

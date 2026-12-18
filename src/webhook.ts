@@ -38,7 +38,10 @@ export type WebhookEvent =
   | 'loop_start' | 'loop_complete'
   | 'task_start' | 'task_done' | 'task_fail' | 'task_progress' | 'task_checkin'
   | 'task_output' | 'all_tasks_done'
-  | 'rate_limit' | 'reauth_required' | 'claude_output';
+  | 'rate_limit' | 'reauth_required' | 'claude_output'
+  // 1.10.3: the provider is DOWN (5xx / unavailable / overloaded) — the task is
+  // kept and retried automatically; and the matching recovery report.
+  | 'provider_unavailable' | 'provider_recovered';
 
 export class WebhookClient {
   private readonly contextId: string;
@@ -202,10 +205,11 @@ export class WebhookClient {
       }
 
       case 'rate_limit':
+      case 'provider_unavailable':
         return { statusUpdate: { taskId: this.currentTaskId ?? uuid(),
           contextId: this.contextId,
           status: { state: 'TASK_STATE_STOPPED', timestamp: now },
-          metadata: { event: 'rate_limit', ...payload } } };
+          metadata: { event, ...payload } } };
 
       case 'claude_output': {
         if (!this.currentArtifactId) { this.currentArtifactId = uuid(); }

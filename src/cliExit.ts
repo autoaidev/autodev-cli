@@ -239,3 +239,55 @@ export class CliExitHandler {
     return null;
   }
 }
+
+/** Read the hooks-events.jsonl tail (last 64 KB) as parsed records since `sinceMs`. */
+function recentHookRecords(workspaceRoot: string, sinceMs: number): any[] {
+  const out: any[] = [];
+  try {
+    const hooksJsonl = path.join(workspaceRoot, '.autodev', 'hooks-events.jsonl');
+    if (!fs.existsSync(hooksJsonl)) { return out; }
+    const stat = fs.statSync(hooksJsonl);
+    const readFrom = Math.max(0, stat.size - 64 * 1024);
+    const fd = fs.openSync(hooksJsonl, 'r');
+    const buf = Buffer.alloc(stat.size - readFrom);
+    fs.readSync(fd, buf, 0, buf.length, readFrom);
+    fs.closeSync(fd);
+    const lines = buf.toString('utf8').split('\n').filter(l => l.trim());
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let ev: any;
+      try { ev = JSON.parse(lines[i]); } catch { continue; }
+      const ts = ev?.timestamp ? Date.parse(ev.timestamp) : NaN;
+      if (Number.isFinite(ts) && ts < sinceMs) { break; }
+      out.unshift(ev);
+    }
+  } catch { /* ignore */ }
+  return out;
+}
+
+/**
+ * The error text a failed turn left in its hook records since `sinceMs`
+ * (StopFailure / SessionEnd / ProviderError `error`, `message`,
+ * `last_assistant_message`, `reason`). Used to classify a provider OUTAGE.
+ */
+export function recentFailureText(workspaceRoot: string, sinceMs: number): string {
+  const parts: string[] = [];
+  for (const ev of recentHookRecords(workspaceRoot, sinceMs)) {
+    const name = String(ev?.hook_event_name ?? '');
+    if (name !== 'StopFailure' && name !== 'SessionEnd' && name !== 'ProviderError' && ev?.event_type !== 'error') { continue; }
+    for (const k of ['error', 'message', 'last_assistant_message', 'reason', 'detail']) {
+      const v = ev?.[k];
+      if (typeof v === 'string' && v.trim()) { parts.push(v); }
+    }
+  }
+  return parts.join('\n');
+}
+
+/**
+ * Did the provider run TOOLS since `sinceMs`? A narrower test than WORK_EVENTS:
+ * a failed turn can still narrate its own error as an AgentMessage, so only tool
+ * activity proves mid-turn that a down provider is answering again.
+ */
+const TOOL_WORK_EVENTS = new Set<string>(['PreToolUse', 'PostToolUse', 'Reasoning', 'StepEnded']);
+export function hooksShowToolWorkSince(workspaceRoot: string, sinceMs: number): boolean {
+  return recentHookRecords(workspaceRoot, sinceMs).some(ev => TOOL_WORK_EVENTS.has(String(ev?.hook_event_name ?? '')));
+}

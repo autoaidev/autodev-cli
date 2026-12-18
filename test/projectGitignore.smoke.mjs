@@ -17,7 +17,7 @@ console.log('projectGitignore');
 ok('fresh project gets .claude/, .grok/ and .autodev/', () => {
   const root = ws();
   const added = ensureProjectGitignore(root);
-  for (const e of ['.claude/', '.grok/', '.autodev/', '.mcp.json', 'CLAUDE.md']) {
+  for (const e of ['.claude/', '.grok/', '.autodev/', '.mcp.json', 'CLAUDE.md', '.opencode/', '.github/copilot/settings.json', '.github/copilot-instructions.md', '.vscode/autodev.json', '.env', 'SOUL.md']) {
     assert.ok(lines(root).includes(e), `${e} in .gitignore`);
     assert.ok(added.includes(e));
   }

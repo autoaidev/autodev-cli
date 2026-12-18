@@ -16,9 +16,15 @@ export const PROJECT_GITIGNORE_ENTRIES: readonly string[] = [
   '.mcp.json', 'opencode.json', '.opencode.json', 'AGENTS.md', 'CLAUDE.md', 'GROK.md',
   '.claude/settings.json', '.claude/settings.local.json',
   '.vscode/mcp.json', '.vscode/settings.json',
-  '.openai.json', '.copilot-instructions.md',
+  '.openai.json', '.copilot-instructions.md', '.github/copilot-instructions.md',
+  '.vscode/autodev.json', '.opencode/',
+  // Copilot CLI hooks and MCP servers (written per workspace)
+  '.github/copilot/settings.json', '.github/copilot/settings.local.json',
+  // Environment files hold keys; never commit them
+  '.env', '.env.local',
   // AI-managed task/state files that should not pollute the repo
   'TODO.md', 'DONE.md', 'TASKS.md', 'NOTES.md', 'SCRATCHPAD.md', 'JOURNAL.md', 'CONTRACTS.md',
+  'SOUL.md', 'LESSONS.md',
   '.autodev-journal/', 'media/profile/', 'media/skills/', 'media/templates/',
   'media/AUTODEV*.md', 'media/SUBAGENT_QUICK_REF.md',
   // Test/tool artifact output dirs — junk written by QA swarms, Playwright MCP,

@@ -33,6 +33,9 @@ export interface PendingSteer {
   text: string;
   /** Enqueue time (ms since epoch). */
   ts: number;
+  /** Office feed row to ack as delivered when the steered turn completes — kept on disk
+   *  so a steer finished by the restart-drain (no live ack callback) is still acked. */
+  messageId?: string;
 }
 
 export const PENDING_STEERS_FILE = '.autodev/pending-steers.jsonl';
@@ -57,7 +60,10 @@ export function readPendingSteers(root: string): PendingSteer[] {
     try { obj = JSON.parse(t); } catch { continue; } // torn / bad line → skip
     const o = obj as Partial<PendingSteer>;
     if (!o || typeof o.id !== 'string' || typeof o.text !== 'string') { continue; }
-    byId.set(o.id, { id: o.id, text: o.text, ts: typeof o.ts === 'number' ? o.ts : Date.now() });
+    byId.set(o.id, {
+      id: o.id, text: o.text, ts: typeof o.ts === 'number' ? o.ts : Date.now(),
+      ...(typeof o.messageId === 'string' && o.messageId ? { messageId: o.messageId } : {}),
+    });
   }
   // Preserve first-seen order (Map keeps insertion order; last-value wins but the
   // key's position is its first insertion, which is the delivery order we want).

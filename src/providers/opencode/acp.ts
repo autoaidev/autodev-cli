@@ -287,12 +287,18 @@ export function steerOpencodeAcp(root: string, text: string, log: (msg: string) 
  * the steered turn COMPLETES; null when no live session exists (caller keeps the
  * steer queued and retries via {@link ensureOpencodeAcpSteer}).
  */
-export function steerOpencodeAcpTracked(root: string, text: string, log: (msg: string) => void): Promise<AcpTurnResult> | null {
+export function steerOpencodeAcpTracked(root: string, text: string, log: (msg: string) => void, key?: string): Promise<AcpTurnResult> | null {
   const sess = _acpSessions.get(root);
   if (!sess || !sess.isAlive()) { return null; }
-  const p = sess.steerTracked(text);
+  const p = sess.steerTracked(text, key);
   if (p) { log(`OpenCode ACP: durable steer delivered to live session (${text.length} chars) — awaiting completion`); }
   return p;
+}
+
+/** Withdraw a durable steer still held by the live session (not yet sent). */
+export function withdrawOpencodeAcpSteer(root: string, key: string): boolean {
+  const sess = _acpSessions.get(root);
+  return !!sess && sess.withdrawSteer(key);
 }
 
 /**
@@ -301,14 +307,14 @@ export function steerOpencodeAcpTracked(root: string, text: string, log: (msg: s
  * result, or null when the session could not be brought up.
  */
 export async function ensureOpencodeAcpSteer(
-  root: string, model: string | undefined, text: string, log: (msg: string) => void,
+  root: string, model: string | undefined, text: string, log: (msg: string) => void, key?: string,
 ): Promise<AcpTurnResult | null> {
   if (!opencodeAcpEnabled()) { return null; }
   const sess = _getOrCreate(root, model, log, undefined);
   try { await sess.ensureReady(); }
   catch (err) { log(`OpenCode ACP: durable-steer ensureReady failed (${(err as Error)?.message ?? err})`); return null; }
   if (sess.sessionId) { _latestSessionIds.set(root, sess.sessionId); }
-  const p = sess.steerTracked(text);
+  const p = sess.steerTracked(text, key);
   if (!p) { return null; }
   log(`OpenCode ACP: durable steer (re)delivered on restart-drain (${text.length} chars) — awaiting completion`);
   return p;

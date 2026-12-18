@@ -256,6 +256,16 @@ export class AcpSession {
   private _wantSessionId: string | undefined; // id to session/load on (re)start
   private _ready: Promise<void> | null = null;
   private _busy = false;
+  /** The current turn's primary session/prompt has not resolved yet. A tracked steer
+   *  arriving now is HELD here (not sent) and sent the moment that prompt ends — the
+   *  same point the agent would have started it anyway — so it can still be
+   *  withdrawn (e.g. the model already read the message through check_messages). */
+  private _primaryPending = false;
+  /** cancel() was called during the current turn: steers held behind it must NOT be
+   *  sent when its prompt ends — Stop has to really stop. They stay in the durable
+   *  queue (resolved 'not-sent') and go out at the next real turn. */
+  private _turnCancelRequested = false;
+  private _held: Array<{ text: string; key?: string; resolve: (r: AcpTurnResult) => void }> = [];
   private _startCount = 0;
   private earlyStderr = '';
   /** True WHILE session/load is replaying prior history — every session/update
@@ -660,6 +670,8 @@ export class AcpSession {
     this._ready = null;
     this._sink = null;
     this._busy = false;
+    this._primaryPending = false;
+    this._failHeld('not-sent');
     this._activity = undefined;
     this._flushOpenTools('interrupted'); // Bug B: close any tools open when the agent dies
     this._loading = false; // never strand the session/load replay guard on a dead child
@@ -861,6 +873,8 @@ export class AcpSession {
     await this.ensureReady();
     const gen = ++this._turnGen;
     this._busy = true;
+    this._primaryPending = true;
+    this._turnCancelRequested = false;
     this._sink = sink;
     this._turnHadOutput = false;
     this._cancelKilled = false;
@@ -914,7 +928,15 @@ export class AcpSession {
       const outcome = await Promise.race([
         (async (): Promise<AcpTurnResult> => {
           const r = await this._promptRequest(promptText);
+          // The primary prompt ended: send any steers held during it (they join
+          // _inflight and are drained below, exactly as if grok had queued them).
           const c = classifyAcpResult(r);
+          if (gen === this._turnGen) {
+            this._primaryPending = false;
+            // A cancelled (Stopped) turn must not start the held steers: keep them unsent.
+            if (c.stopReason === 'cancelled' || this._turnCancelRequested) { this._failHeld('not-sent'); }
+            else { this._flushHeld(); }
+          }
           // Bug A: drain any STEERED (queued) continuation prompts before declaring
           // the turn done — the agent stays WORKING until the ACP queue is empty.
           try { await this._drainInflight(); } catch { /* resolve on exit */ }
@@ -971,7 +993,12 @@ export class AcpSession {
       // (after a forced cancel) must never clear the next turn's busy/sink.
       this._sink = null;
       this._busy = false;
+      this._primaryPending = false;
       this._activity = undefined;
+      // The primary prompt never resolved (watchdog / exception): held steers were not
+      // sent. Hand them to a live session, else report them unsent (the durable queue
+      // keeps them for the next boundary).
+      if (this.isAlive() && !cancelled && !this._turnCancelRequested) { this._flushHeld(); } else { this._failHeld('not-sent'); }
     }
     res.emptyOutput = res.clean && !cancelled && !this._turnHadOutput;
     if (cancelled) {
@@ -1010,11 +1037,42 @@ export class AcpSession {
    * it (Bug A). Used by the durable-steer queue to ack / de-queue a steer only on
    * completion, so a restart mid-steer re-delivers it (at-least-once).
    */
-  steerTracked(text: string): Promise<AcpTurnResult> | null {
+  steerTracked(text: string, key?: string): Promise<AcpTurnResult> | null {
     if (!this.isAlive() || !this._sessionId) { return null; }
     const t = text.trim();
     if (!t) { return null; }
+    if (this._primaryPending) {
+      return new Promise<AcpTurnResult>((resolve) => { this._held.push({ text: t, key, resolve }); });
+    }
     return this._promptRequest(t).then((r) => classifyAcpResult(r));
+  }
+
+  /**
+   * Take back a steer that is still HELD (its turn's primary prompt is running, so it
+   * was never sent). Resolves its steerTracked promise with stopReason 'withdrawn'.
+   * False when it was already sent — the agent has it then and it can't be recalled.
+   */
+  withdrawSteer(key: string): boolean {
+    const i = key ? this._held.findIndex((h) => h.key === key) : -1;
+    if (i < 0) { return false; }
+    const [h] = this._held.splice(i, 1);
+    try { h.resolve({ clean: false, stopReason: 'withdrawn' }); } catch { /* ignore */ }
+    return true;
+  }
+
+  private _flushHeld(): void {
+    for (const h of this._held.splice(0)) {
+      this._promptRequest(h.text).then(
+        (r) => h.resolve(classifyAcpResult(r)),
+        (e) => h.resolve({ clean: false, stopReason: 'error', error: String((e as Error)?.message ?? e) }),
+      );
+    }
+  }
+
+  private _failHeld(stopReason: string): void {
+    for (const h of this._held.splice(0)) {
+      try { h.resolve({ clean: false, stopReason }); } catch { /* ignore */ }
+    }
   }
 
   /** Send a tracked session/prompt (primary or steer) and register it in
@@ -1089,6 +1147,7 @@ export class AcpSession {
    *  session/cancel and returns. Use {@link cancelTurn} to also wait for the turn
    *  to end (with the SIGKILL + restart escalation). */
   cancel(): void {
+    if (this._busy) { this._turnCancelRequested = true; }
     if (!this.isAlive() || !this._sessionId) { return; }
     this._send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: this._sessionId } });
     this._flushOpenTools('cancelled'); // Bug B: close any tools open at cancel
@@ -1188,6 +1247,8 @@ export class AcpSession {
     this._ready = null;
     this._sink = null;
     this._busy = false;
+    this._primaryPending = false;
+    this._failHeld('not-sent');
     this._activity = undefined;
     this._flushOpenTools('interrupted'); // Bug B: close any tools open at teardown
     this._loading = false; // never strand the session/load replay guard on teardown

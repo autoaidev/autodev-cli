@@ -30,8 +30,8 @@ import { getOpenCodeSessionIdFromHooks, isOpenCodeCliActive, openCodeExitedClean
 import { runClaudeCompact, runClaudeClear } from './providers/claudeCliProvider';
 import { runClaudeTuiCompact, runClaudeTuiClear, getClaudeTuiLatestSessionId, isClaudeTuiBusy, getClaudeTuiLastActivity, forceIdleClaudeTui, steerClaudeTui, closeClaudeTuiClient, claudeCliPersistentEnabled } from './providers/claudeTuiProvider';
 import { sendCopilotSdkPrompt, isCopilotSdkBusy, getLatestCopilotSdkSessionId, readCopilotSdkOutputSince, closeCopilotSdkSession, closeAllCopilotSdkSessions, steerCopilotSdk, copilotCliPersistentEnabled } from './providers/copilotSdkProvider';
-import { runOpencodeSdkCompact, getOpencodeSdkLatestSessionId, isOpencodeSdkBusy, getOpencodeSdkActivity, closeOpencodeSdkClient, forceIdleOpencodeSdk, steerOpencodeSdk, opencodeCliPersistentEnabled, opencodeAcpEnabled, hasOpencodeAcpSession, steerOpencodeAcpTracked, ensureOpencodeAcpSteer } from './providers/opencodeSdkProvider';
-import { isGrokTuiBusy, getGrokTuiLastActivity, steerGrokTui, closeGrokTuiSession, forceIdleGrokTui, steerGrokAcp, isGrokAcpBusy, grokAcpEnabled, hasGrokAcpSession, steerGrokAcpTracked, ensureGrokAcpSteer } from './providers/grokTuiProvider';
+import { runOpencodeSdkCompact, getOpencodeSdkLatestSessionId, isOpencodeSdkBusy, getOpencodeSdkActivity, closeOpencodeSdkClient, forceIdleOpencodeSdk, steerOpencodeSdk, opencodeCliPersistentEnabled, opencodeAcpEnabled, hasOpencodeAcpSession, steerOpencodeAcpTracked, ensureOpencodeAcpSteer, withdrawOpencodeAcpSteer } from './providers/opencodeSdkProvider';
+import { isGrokTuiBusy, getGrokTuiLastActivity, steerGrokTui, closeGrokTuiSession, forceIdleGrokTui, steerGrokAcp, isGrokAcpBusy, grokAcpEnabled, hasGrokAcpSession, steerGrokAcpTracked, ensureGrokAcpSteer, withdrawGrokAcpSteer } from './providers/grokTuiProvider';
 import { enqueuePendingSteer, readPendingSteers, removePendingSteer } from './pendingSteers';
 import { getLatestUsage } from './providers/base/usageRegistry';
 import { sumTranscriptUsage } from './core/claudeUsage';
@@ -987,7 +987,7 @@ export class TaskLoopRunner implements LoopControl {
     // in setMeta so it merges into every frame, notably agent_online, where the
     // office records it against the agent for the per-agent model badge.
     const effectiveModel = resolveConfiguredModel(settings);
-    this._webhook?.setMeta({ provider: settings.provider, cliVersion: CLI_VERSION, model: effectiveModel, workDir: root, hostname: this._hostname, gitRepo: this._gitRepo, gitBranch: this._gitBranch });
+    this._webhook?.setMeta({ provider: settings.provider, steerMode: this._steerMode(settings.provider), cliVersion: CLI_VERSION, model: effectiveModel, workDir: root, hostname: this._hostname, gitRepo: this._gitRepo, gitBranch: this._gitBranch });
 
     this._discordPoller = (settings.discordToken && settings.discordChannelId && settings.discordOwners)
       ? new DiscordPoller(settings.discordToken, settings.discordChannelId, settings.discordOwners)
@@ -1038,6 +1038,7 @@ export class TaskLoopRunner implements LoopControl {
           // provider here, a grok/opencode loop (whose hooks are Claude-style) is
           // mis-detected as 'claude' by the office's hook-based fallback.
           provider:           this._settings?.provider,
+          steerMode:          this._steerMode(this._settings?.provider),
           cliVersion:         CLI_VERSION,
           model:              this._settings ? resolveConfiguredModel(this._settings) : undefined,
           hostname:           this._hostname,
@@ -1093,7 +1094,8 @@ export class TaskLoopRunner implements LoopControl {
       // (LoopControl.enqueue → TodoTaskVerifier); its deferred task_ack is routed
       // back through the poller at the same moment as before.
       this._webhookPoller.setEnqueuer(this._enqueuer);
-      this._webhookPoller.setOnSteer((text, onDelivered, id) => void this._steerWithEvents(text, id, 'queue', onDelivered));
+      this._webhookPoller.setOnSteer((text, onDelivered, id, messageId) => void this._onOfficeSteer(text, onDelivered, id, messageId));
+      this._webhookPoller.setOnSteerWithdrawn((messageId) => { this._withdrawSteer(messageId); });
       this._webhookPoller.setOnCommand((cmd) => this._handleCommand(cmd));
       this._webhookPoller.setOnMcpUpdate((entries) => this._handleMcpUpdate(entries));
       this._webhookPoller.setOnSkillUpdate((skills) => this._handleSkillUpdate(skills));
@@ -1175,6 +1177,7 @@ export class TaskLoopRunner implements LoopControl {
     });
     this._notifyWebhook('agent_online', {
       provider:           settings.provider,
+      steerMode:          this._steerMode(settings.provider),
       cliVersion:         CLI_VERSION,
       model:              effectiveModel,
       hostname:           this._hostname,
@@ -1857,7 +1860,8 @@ export class TaskLoopRunner implements LoopControl {
     }
     // Dedup against a server reconnect-replay while it's still buffered.
     if (this._pendingSteers.some(s => s.text === clean)) { onDelivered?.(); return 'buffered'; }
-    this._pendingSteers.push({ text: clean, onDelivered, ...(meta ? { meta } : {}) });
+    const bufferedMessageId = steerId ? this._steerMessageIds.get(steerId) : undefined;
+    this._pendingSteers.push({ text: clean, onDelivered, ...(meta ? { meta } : {}), ...(bufferedMessageId ? { messageId: bufferedMessageId } : {}) });
     this._cb?.log(`⚡ Steer queued for next turn boundary: "${clean.slice(0, 80)}"`);
     this._wakeIdleSleep();
     return 'buffered';
@@ -1865,7 +1869,7 @@ export class TaskLoopRunner implements LoopControl {
 
   /** Flush steers buffered during a run into TODO at a turn boundary (no active
    *  provider run), so a provider's own TODO rewrite can't clobber them. */
-  private _pendingSteers: Array<{ text: string; onDelivered?: () => void; meta?: PendingSteerMeta }> = [];
+  private _pendingSteers: Array<{ text: string; onDelivered?: () => void; meta?: PendingSteerMeta; messageId?: string }> = [];
 
   /** Harness steers held for a task that is not running (prepended at its dispatch). Bounded: HELD_STEERS_MAX. */
   private readonly _heldSteers = new Map<string, HeldSteer[]>();
@@ -1941,6 +1945,9 @@ export class TaskLoopRunner implements LoopControl {
   // id → onDelivered (the server outbox ack). The latest replay's callback wins;
   // fired ONLY when the steered turn completes.
   private readonly _acpSteerAcks = new Map<string, () => void>();
+  // A2A delivery id → office feed row id (metadata.messageId), persisted with the
+  // durable steer so a restart-drain can still ack it (Sent → Delivered).
+  private readonly _steerMessageIds = new Map<string, string>();
 
   /**
    * Synthesize a stable local steer id for an INSTANT steer that arrived with no
@@ -1954,6 +1961,22 @@ export class TaskLoopRunner implements LoopControl {
   }
 
   /** Which persistent-ACP steer path applies to this provider (null = none). */
+  /**
+   * How this loop's provider takes an instant message (steer), reported on
+   * agent_online so the office tells the sender the truth:
+   *  - 'live': injected into the running turn (claude-tui / persistent claude-cli,
+   *    copilot-sdk / persistent copilot-cli, opencode-sdk, grok-tui pane);
+   *  - 'step': a queued prompt to the persistent ACP process, run when the current
+   *    step ends (grok ACP, opencode ACP) — acked when that steered turn completes;
+   *  - 'turn': buffered to the next turn boundary — acked when it is queued there.
+   */
+  _steerMode(provider: string | undefined): 'live' | 'step' | 'turn' {
+    const p = provider ?? '';
+    if (this._acpSteerKind(p)) { return 'step'; }
+    if (usesClaudeTuiClient(p) || usesCopilotSdkSession(p) || usesOpencodeSdkServer(p) || p === 'grok-tui') { return 'live'; }
+    return 'turn';
+  }
+
   private _acpSteerKind(provider: string): 'grok' | 'opencode' | null {
     // grok-acp is ACP by definition (G8): its steers must be persisted before the
     // ack and redelivered at turn boundaries like every other ACP provider — it
@@ -1983,12 +2006,13 @@ export class TaskLoopRunner implements LoopControl {
       return;
     }
     // Persist BEFORE ack. enqueue is a no-op (returns false) if already queued.
-    enqueuePendingSteer(root, { id, text, ts: Date.now() });
+    const messageId = this._steerMessageIds.get(id);
+    enqueuePendingSteer(root, { id, text, ts: Date.now(), ...(messageId ? { messageId } : {}) });
     if (onDelivered) { this._acpSteerAcks.set(id, onDelivered); }
     const kind = this._acpSteerKind(provider);
     const p = kind === 'opencode'
-      ? steerOpencodeAcpTracked(root, text, m => this._cb?.log(m))
-      : steerGrokAcpTracked(root, text, m => this._cb?.log(m));
+      ? steerOpencodeAcpTracked(root, text, m => this._cb?.log(m), id)
+      : steerGrokAcpTracked(root, text, m => this._cb?.log(m), id);
     if (!p) {
       // No live session this instant — leave it queued; the boundary drain (which
       // can spawn + session/load the process) will (re)deliver it. Not acked.
@@ -2008,6 +2032,7 @@ export class TaskLoopRunner implements LoopControl {
       (res) => {
         if (res && res.clean) { this._settleAcpSteer(root, id); return; }
         this._acpSteerInflight.delete(id); // kept queued for redelivery
+        if (res?.stopReason === 'withdrawn') { return; } // _withdrawSteer already de-queued it
         this._cb?.log(`⚡ Durable steer did not complete cleanly (id=${id}, ${res?.stopReason ?? 'unknown'}) — kept queued for redelivery`);
       },
       () => { this._acpSteerInflight.delete(id); }, // errored → kept queued
@@ -2032,8 +2057,8 @@ export class TaskLoopRunner implements LoopControl {
       void (async () => {
         try {
           const res = kind === 'opencode'
-            ? await ensureOpencodeAcpSteer(root, model, s.text, m => this._cb?.log(m))
-            : await ensureGrokAcpSteer(root, provider as 'grok-cli' | 'grok-tui' | 'grok-acp', model, s.text, m => this._cb?.log(m));
+            ? await ensureOpencodeAcpSteer(root, model, s.text, m => this._cb?.log(m), s.id)
+            : await ensureGrokAcpSteer(root, provider as 'grok-cli' | 'grok-tui' | 'grok-acp', model, s.text, m => this._cb?.log(m), s.id);
           if (res === null) {
             // Couldn't bring up a session — keep it queued, retry next boundary.
             this._acpSteerInflight.delete(s.id);
@@ -2042,6 +2067,7 @@ export class TaskLoopRunner implements LoopControl {
           // Settle ONLY on a clean completion — a redelivered steer torn down again
           // stays queued (do NOT markDeliverySeen) so the next boundary retries it.
           if (res.clean) { this._settleAcpSteer(root, s.id); }
+          else if (res.stopReason === 'withdrawn') { this._acpSteerInflight.delete(s.id); }
           else {
             this._acpSteerInflight.delete(s.id);
             this._cb?.log(`⚡ Durable steer redelivery not clean (id=${s.id}, ${res.stopReason}) — kept queued`);
@@ -2055,7 +2081,9 @@ export class TaskLoopRunner implements LoopControl {
 
   /** A steered turn completed: de-queue, stop the server replay, fire the ack. */
   private _settleAcpSteer(root: string, id: string): void {
+    const messageId = readPendingSteers(root).find((s) => s.id === id)?.messageId ?? this._steerMessageIds.get(id);
     removePendingSteer(root, id);
+    this._steerMessageIds.delete(id);
     // Mark the delivery seen so the server stops re-delivering it even if the ack
     // callback for this instance is gone (a restart-drain has no server callback).
     try { this._webhookPoller?.markDeliverySeen(id); } catch { /* ignore */ }
@@ -2063,6 +2091,12 @@ export class TaskLoopRunner implements LoopControl {
     const cb = this._acpSteerAcks.get(id);
     this._acpSteerAcks.delete(id);
     try { cb?.(); } catch { /* ignore */ }
+    // The live ack callback (poller) acks the office feed row itself. A steer finished
+    // by the restart-drain has none, so ack the row persisted with it: the steered
+    // turn completed, so the model has it.
+    if (!cb && messageId) {
+      try { this._webhookPoller?.sendSteerAck(messageId); } catch { /* ignore */ }
+    }
     this._cb?.log(`⚡ Durable steer completed + de-queued (id=${id})`);
   }
 
@@ -2211,6 +2245,48 @@ export class TaskLoopRunner implements LoopControl {
   onSteerDelivered(listener: SteerDeliveredListener): () => void {
     this._steerDeliveredListeners.add(listener);
     return () => { this._steerDeliveredListeners.delete(listener); };
+  }
+
+  /**
+   * The office says the model already READ this message (check_messages / get_tasks
+   * mid-turn), so the steer copy must not be submitted again. Drops it from the
+   * durable ACP queue (and recalls it from the live session if it is still held
+   * there, unsent) and from the next-turn buffer. A steer already handed to the
+   * model can't be recalled — it is simply left alone. Returns whether one was dropped.
+   */
+  _withdrawSteer(messageId: string): boolean {
+    if (!messageId) { return false; }
+    let dropped = false;
+    const root = this._workspaceRoot;
+    if (root) {
+      for (const s of readPendingSteers(root)) {
+        if (s.messageId !== messageId) { continue; }
+        const inflight = this._acpSteerInflight.has(s.id);
+        const recalled = inflight && (withdrawGrokAcpSteer(root, s.id) || withdrawOpencodeAcpSteer(root, s.id));
+        if (inflight && !recalled) { continue; } // already with the model
+        removePendingSteer(root, s.id);
+        this._acpSteerInflight.delete(s.id);
+        this._acpSteerAcks.delete(s.id);
+        try { this._webhookPoller?.markDeliverySeen(s.id); } catch { /* ignore */ }
+        dropped = true;
+      }
+    }
+    const before = this._pendingSteers.length;
+    this._pendingSteers = this._pendingSteers.filter((s) => s.messageId !== messageId);
+    if (this._pendingSteers.length !== before) { dropped = true; }
+    if (dropped) { this._cb?.log(`⚡ Steer withdrawn — the model already read it via the office (message ${messageId})`); }
+    return dropped;
+  }
+
+  /**
+   * An office steer frame. `onDelivered` (the poller's) marks it seen and acks the feed
+   * row `messageId` as delivered; the id is also kept for the durable ACP path, which
+   * persists it (synchronously inside _handleSteer) so a restart-drain can ack it.
+   */
+  private _onOfficeSteer(text: string, onDelivered: () => void, id?: string, messageId?: string): Promise<SteerReceipt['delivery'] | 'dropped'> {
+    if (id && messageId) { this._steerMessageIds.set(id, messageId); }
+    return this._steerWithEvents(text, id, 'queue', onDelivered)
+      .finally(() => { if (id) { this._steerMessageIds.delete(id); } });
   }
 
   /** _handleSteer + the steer-delivered event. The caller's ack fires unchanged. */

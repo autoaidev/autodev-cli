@@ -49,7 +49,8 @@ export class WebSocketPoller {
   private _fragChunks: Buffer[] = [];
   private _onConnect: (() => void) | null = null;
   private _onTaskAppend: (() => void) | null = null;
-  private _onSteer: ((text: string, onDelivered: () => void, id?: string) => void) | null = null;
+  private _onSteer: ((text: string, onDelivered: () => void, id?: string, messageId?: string) => void) | null = null;
+  private _onSteerWithdrawn: ((messageId: string) => void) | null = null;
   private _onCommand: ((cmd: string) => void) | null = null;
   private _onMcpUpdate: ((entries: Record<string, unknown>) => void) | null = null;
   private _onSkillUpdate: ((skills: unknown[]) => void) | null = null;
@@ -110,8 +111,34 @@ export class WebSocketPoller {
   setOnTaskAppend(cb: () => void): void { this._onTaskAppend = cb; }
 
   /** Called when an instant/steer message arrives — delivered live, NOT queued to TODO.
-   *  The 3rd arg is the A2A delivery id (dedup key for the durable-steer queue). */
-  setOnSteer(cb: (text: string, onDelivered: () => void, id?: string) => void): void { this._onSteer = cb; }
+   *  The 3rd arg is the A2A delivery id (dedup key for the durable-steer queue); the
+   *  4th the office feed row id (metadata.messageId) — onDelivered already acks it, the
+   *  loop only persists it so a steer delivered after a restart can still be acked. */
+  setOnSteer(cb: (text: string, onDelivered: () => void, id?: string, messageId?: string) => void): void { this._onSteer = cb; }
+
+  /** Called when the office says the model already read an instant message through
+   *  check_messages / get_tasks, so the loop must drop its steer copy of it. */
+  setOnSteerWithdrawn(cb: (messageId: string) => void): void { this._onSteerWithdrawn = cb; }
+
+  /**
+   * Tell the office an instant message / steer reached the model: the office stamps
+   * the feed row's delivered_at (Sent → Delivered). Rides the task_ack statusUpdate
+   * with metadata.messageId (an office without the field ignores it). Queued while
+   * reconnecting, so an ack from a restart-drain survives a not-yet-open socket.
+   */
+  sendSteerAck(messageId: string): void {
+    if (!messageId) { return; }
+    try {
+      this.sendFrame({
+        statusUpdate: {
+          taskId:    messageId,
+          contextId: this.slug,
+          status:    { state: 'TASK_STATE_WORKING' },
+          metadata:  { event: 'task_ack', messageId },
+        },
+      });
+    } catch { /* best-effort */ }
+  }
 
   /** Mark a delivery id seen (dedup) — used by the durable-steer queue when a
    *  steered turn completes on a restart-drain that has no server ack callback. */
@@ -584,6 +611,13 @@ export class WebSocketPoller {
       return;
     }
 
+    // ── Instant message already read via the office MCP ──────────────────────
+    if (msgType === 'steer_withdrawn') {
+      const id = msg['messageId'];
+      if (typeof id === 'string' && id) { this._onSteerWithdrawn?.(id); }
+      return;
+    }
+
     // ── VNC frames from pixel-office ─────────────────────────────────────────
 
     // ── MCP update from pixel-office ─────────────────────────────────────────
@@ -783,7 +817,18 @@ export class WebSocketPoller {
         // seen only AFTER the steer is durably handled — mid-turn injection or a
         // successful TODO append. On failure we leave it unseen so the server's
         // reconnect replay re-delivers it instead of silently dropping it.
-        this._onSteer?.(steerText, () => { if (taskId) { this._markSeenDelivery(taskId); } }, taskId);
+        // Office 1.x+ names the feed row to stamp delivered. onDelivered fires when
+        // the steer is handed over: fed into the running turn (claude-tui, persistent
+        // claude-cli / copilot-cli, copilot-sdk, opencode-sdk, grok-tui), when the
+        // steered ACP turn completes (grok / opencode ACP), or — for providers that
+        // only take steers at the next turn boundary (one-shot claude-cli,
+        // copilot-cli, …) — when it is queued for that boundary, i.e. "delivered to
+        // its queue", not yet read by the model. Absent on older offices → no ack.
+        const messageId = typeof meta['messageId'] === 'string' && meta['messageId'] ? meta['messageId'] as string : undefined;
+        this._onSteer?.(steerText, () => {
+          if (taskId) { this._markSeenDelivery(taskId); }
+          if (messageId) { this.sendSteerAck(messageId); }
+        }, taskId, messageId);
         return;
       }
 

@@ -987,7 +987,7 @@ export class TaskLoopRunner implements LoopControl {
     // in setMeta so it merges into every frame, notably agent_online, where the
     // office records it against the agent for the per-agent model badge.
     const effectiveModel = resolveConfiguredModel(settings);
-    this._webhook?.setMeta({ provider: settings.provider, cliVersion: CLI_VERSION, model: effectiveModel, workDir: root, hostname: this._hostname, gitRepo: this._gitRepo, gitBranch: this._gitBranch });
+    this._webhook?.setMeta({ provider: settings.provider, steerMode: this._steerMode(settings.provider), cliVersion: CLI_VERSION, model: effectiveModel, workDir: root, hostname: this._hostname, gitRepo: this._gitRepo, gitBranch: this._gitBranch });
 
     this._discordPoller = (settings.discordToken && settings.discordChannelId && settings.discordOwners)
       ? new DiscordPoller(settings.discordToken, settings.discordChannelId, settings.discordOwners)
@@ -1038,6 +1038,7 @@ export class TaskLoopRunner implements LoopControl {
           // provider here, a grok/opencode loop (whose hooks are Claude-style) is
           // mis-detected as 'claude' by the office's hook-based fallback.
           provider:           this._settings?.provider,
+          steerMode:          this._steerMode(this._settings?.provider),
           cliVersion:         CLI_VERSION,
           model:              this._settings ? resolveConfiguredModel(this._settings) : undefined,
           hostname:           this._hostname,
@@ -1176,6 +1177,7 @@ export class TaskLoopRunner implements LoopControl {
     });
     this._notifyWebhook('agent_online', {
       provider:           settings.provider,
+      steerMode:          this._steerMode(settings.provider),
       cliVersion:         CLI_VERSION,
       model:              effectiveModel,
       hostname:           this._hostname,
@@ -1959,6 +1961,22 @@ export class TaskLoopRunner implements LoopControl {
   }
 
   /** Which persistent-ACP steer path applies to this provider (null = none). */
+  /**
+   * How this loop's provider takes an instant message (steer), reported on
+   * agent_online so the office tells the sender the truth:
+   *  - 'live': injected into the running turn (claude-tui / persistent claude-cli,
+   *    copilot-sdk / persistent copilot-cli, opencode-sdk, grok-tui pane);
+   *  - 'step': a queued prompt to the persistent ACP process, run when the current
+   *    step ends (grok ACP, opencode ACP) — acked when that steered turn completes;
+   *  - 'turn': buffered to the next turn boundary — acked when it is queued there.
+   */
+  _steerMode(provider: string | undefined): 'live' | 'step' | 'turn' {
+    const p = provider ?? '';
+    if (this._acpSteerKind(p)) { return 'step'; }
+    if (usesClaudeTuiClient(p) || usesCopilotSdkSession(p) || usesOpencodeSdkServer(p) || p === 'grok-tui') { return 'live'; }
+    return 'turn';
+  }
+
   private _acpSteerKind(provider: string): 'grok' | 'opencode' | null {
     // grok-acp is ACP by definition (G8): its steers must be persisted before the
     // ack and redelivered at turn boundaries like every other ACP provider — it
@@ -2074,7 +2092,8 @@ export class TaskLoopRunner implements LoopControl {
     this._acpSteerAcks.delete(id);
     try { cb?.(); } catch { /* ignore */ }
     // The live ack callback (poller) acks the office feed row itself. A steer finished
-    // by the restart-drain has none, so ack the row persisted with it: the model has it.
+    // by the restart-drain has none, so ack the row persisted with it: the steered
+    // turn completed, so the model has it.
     if (!cb && messageId) {
       try { this._webhookPoller?.sendSteerAck(messageId); } catch { /* ignore */ }
     }

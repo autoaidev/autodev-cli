@@ -146,5 +146,38 @@ await ok('AcpSession: a steer held behind the running prompt can be withdrawn un
   sess.close();
 });
 
+await ok('AcpSession: Stop (cancelled primary prompt) does NOT send held steers — they stay unsent', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'steer-stop-'));
+  const sess = new AcpSession({
+    root, bin: process.execPath,
+    spec: { buildArgs: () => [FAKE], narrationTitle: 'test', decodeUpdate: decodeAcpUpdateStandard },
+    hooks: { emitHook: () => {}, log: () => {} },
+  });
+  await sess.ensureReady();
+  let out = '';
+  const turn = sess.runTurn('CANCELLABLE primary', (t) => { out += t; });
+  await sleep(30);
+  const held = sess.steerTracked('HELD-AFTER-STOP', 'k1');
+  assert.equal(await sess.cancelTurn({ graceMs: 3000, restart: false }), true);
+  const r = await held;
+  assert.equal(r.clean, false, 'not reported as delivered');
+  assert.equal(r.stopReason, 'not-sent');
+  assert.equal((await turn).stopReason, 'cancelled');
+  assert.equal(sess.isBusy(), false, 'nothing started after Stop');
+  let next = '';
+  await sess.runTurn('next real turn', (t) => { next += t; });
+  assert.doesNotMatch(out + next, /HELD-AFTER-STOP/, 'the agent never received the held steer');
+  sess.close();
+});
+
+await ok('steerMode reported to the office matches how the provider takes a steer', async () => {
+  const r = new TaskLoopRunner();
+  assert.equal(r._steerMode('grok-acp'), 'step');
+  assert.equal(r._steerMode('claude-tui'), 'live');
+  assert.equal(r._steerMode('copilot-sdk'), 'live');
+  assert.equal(r._steerMode('codex'), 'turn');
+  assert.equal(r._steerMode(undefined), 'turn');
+});
+
 console.log(`steerDeliveryAck: ${pass} passed`);
 process.exit(0);

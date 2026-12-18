@@ -19,6 +19,7 @@ import { appendFileSync as fsAppend } from 'node:fs';
 let buf = '';
 const queue = [];
 let running = false;
+let cancellable = null; // the running CANCELLABLE job, ended only by session/cancel
 
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (c) => {
@@ -80,7 +81,11 @@ function handle(msg) {
     pump();
     return;
   }
-  if (msg.method === 'session/cancel') { return; } // notification, no reply
+  if (msg.method === 'session/cancel') {
+    // CANCELLABLE prompt: honour the cancel like grok/opencode (stopReason 'cancelled').
+    if (cancellable) { const j = cancellable; cancellable = null; reply(j.id, { stopReason: 'cancelled' }); running = false; pump(); }
+    return; // notification, no reply
+  }
 }
 
 function pump() {
@@ -130,6 +135,7 @@ function pump() {
     return;
   }
   update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: job.text + '\n' } });
+  if (job.text.includes('CANCELLABLE')) { cancellable = job; return; } // runs until session/cancel
   if (job.text.includes('HANG')) {
     // Never resolve this prompt — the client's per-turn watchdog must fire.
     update({ sessionUpdate: 'tool_call', toolCallId: 'tc-hang', title: 'sleep', rawInput: {} });

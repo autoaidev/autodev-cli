@@ -817,8 +817,13 @@ export class WebSocketPoller {
         // seen only AFTER the steer is durably handled — mid-turn injection or a
         // successful TODO append. On failure we leave it unseen so the server's
         // reconnect replay re-delivers it instead of silently dropping it.
-        // Office 1.x+ names the feed row to stamp delivered once the model has the
-        // steer. Absent on older offices → no ack (nothing to stamp).
+        // Office 1.x+ names the feed row to stamp delivered. onDelivered fires when
+        // the steer is handed over: fed into the running turn (claude-tui, persistent
+        // claude-cli / copilot-cli, copilot-sdk, opencode-sdk, grok-tui), when the
+        // steered ACP turn completes (grok / opencode ACP), or — for providers that
+        // only take steers at the next turn boundary (one-shot claude-cli,
+        // copilot-cli, …) — when it is queued for that boundary, i.e. "delivered to
+        // its queue", not yet read by the model. Absent on older offices → no ack.
         const messageId = typeof meta['messageId'] === 'string' && meta['messageId'] ? meta['messageId'] as string : undefined;
         this._onSteer?.(steerText, () => {
           if (taskId) { this._markSeenDelivery(taskId); }

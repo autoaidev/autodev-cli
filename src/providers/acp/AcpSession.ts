@@ -261,6 +261,10 @@ export class AcpSession {
    *  same point the agent would have started it anyway — so it can still be
    *  withdrawn (e.g. the model already read the message through check_messages). */
   private _primaryPending = false;
+  /** cancel() was called during the current turn: steers held behind it must NOT be
+   *  sent when its prompt ends — Stop has to really stop. They stay in the durable
+   *  queue (resolved 'not-sent') and go out at the next real turn. */
+  private _turnCancelRequested = false;
   private _held: Array<{ text: string; key?: string; resolve: (r: AcpTurnResult) => void }> = [];
   private _startCount = 0;
   private earlyStderr = '';
@@ -870,6 +874,7 @@ export class AcpSession {
     const gen = ++this._turnGen;
     this._busy = true;
     this._primaryPending = true;
+    this._turnCancelRequested = false;
     this._sink = sink;
     this._turnHadOutput = false;
     this._cancelKilled = false;
@@ -925,8 +930,13 @@ export class AcpSession {
           const r = await this._promptRequest(promptText);
           // The primary prompt ended: send any steers held during it (they join
           // _inflight and are drained below, exactly as if grok had queued them).
-          if (gen === this._turnGen) { this._primaryPending = false; this._flushHeld(); }
           const c = classifyAcpResult(r);
+          if (gen === this._turnGen) {
+            this._primaryPending = false;
+            // A cancelled (Stopped) turn must not start the held steers: keep them unsent.
+            if (c.stopReason === 'cancelled' || this._turnCancelRequested) { this._failHeld('not-sent'); }
+            else { this._flushHeld(); }
+          }
           // Bug A: drain any STEERED (queued) continuation prompts before declaring
           // the turn done — the agent stays WORKING until the ACP queue is empty.
           try { await this._drainInflight(); } catch { /* resolve on exit */ }
@@ -988,7 +998,7 @@ export class AcpSession {
       // The primary prompt never resolved (watchdog / exception): held steers were not
       // sent. Hand them to a live session, else report them unsent (the durable queue
       // keeps them for the next boundary).
-      if (this.isAlive()) { this._flushHeld(); } else { this._failHeld('not-sent'); }
+      if (this.isAlive() && !cancelled && !this._turnCancelRequested) { this._flushHeld(); } else { this._failHeld('not-sent'); }
     }
     res.emptyOutput = res.clean && !cancelled && !this._turnHadOutput;
     if (cancelled) {
@@ -1137,6 +1147,7 @@ export class AcpSession {
    *  session/cancel and returns. Use {@link cancelTurn} to also wait for the turn
    *  to end (with the SIGKILL + restart escalation). */
   cancel(): void {
+    if (this._busy) { this._turnCancelRequested = true; }
     if (!this.isAlive() || !this._sessionId) { return; }
     this._send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: this._sessionId } });
     this._flushOpenTools('cancelled'); // Bug B: close any tools open at cancel

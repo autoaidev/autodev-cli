@@ -29,7 +29,7 @@ import {
 import { CANCELLED_EXIT_CODE, cancelBudget, cancelGraceMs, waitUntil, withTimeout } from '../base/cancel';
 // Re-export the durable-steer primitives so the task loop can reach them through
 // the same opencodeSdkProvider barrel it already uses.
-export { opencodeAcpEnabled, hasOpencodeAcpSession, steerOpencodeAcpTracked, ensureOpencodeAcpSteer } from './acp';
+export { opencodeAcpEnabled, hasOpencodeAcpSession, steerOpencodeAcpTracked, ensureOpencodeAcpSteer, withdrawOpencodeAcpSteer } from './acp';
 
 // ---------------------------------------------------------------------------
 // Minimal TypeScript interfaces for the parts of the SDK we use.

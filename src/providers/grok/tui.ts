@@ -2417,12 +2417,18 @@ export function hasGrokAcpSession(root: string): boolean {
  * only then), or null when no live session exists (the caller keeps it queued and
  * retries via {@link ensureGrokAcpSteer} at the next boundary).
  */
-export function steerGrokAcpTracked(root: string, text: string, log: (msg: string) => void): Promise<import('./GrokAcpSession').AcpTurnResult> | null {
+export function steerGrokAcpTracked(root: string, text: string, log: (msg: string) => void, key?: string): Promise<import('./GrokAcpSession').AcpTurnResult> | null {
   const sess = _acpSessions.get(root);
   if (!sess || !sess.isAlive()) { return null; }
-  const p = sess.steerTracked(text);
+  const p = sess.steerTracked(text, key);
   if (p) { log(`Grok ACP: durable steer delivered to live session (${text.length} chars) — awaiting completion`); }
   return p;
+}
+
+/** Withdraw a durable steer still held by the live session (not yet sent to grok). */
+export function withdrawGrokAcpSteer(root: string, key: string): boolean {
+  const sess = _acpSessions.get(root);
+  return !!sess && sess.withdrawSteer(key);
 }
 
 /**
@@ -2434,14 +2440,14 @@ export function steerGrokAcpTracked(root: string, text: string, log: (msg: strin
  * live session.
  */
 export async function ensureGrokAcpSteer(
-  root: string, providerId: GrokPersistentProviderId, model: string | undefined, text: string, log: (msg: string) => void,
+  root: string, providerId: GrokPersistentProviderId, model: string | undefined, text: string, log: (msg: string) => void, key?: string,
 ): Promise<import('./GrokAcpSession').AcpTurnResult | null> {
   if (!grokAcpEnabled()) { return null; }
   const sess = await ensureAcpSession(root, providerId, model, log, undefined);
   try { await sess.ensureReady(); }
   catch (err) { log(`Grok ACP: durable-steer ensureReady failed (${(err as Error)?.message ?? err})`); return null; }
   if (sess.sessionId) { try { saveSessionId(root, providerId, sess.sessionId); } catch { /* ignore */ } }
-  const p = sess.steerTracked(text);
+  const p = sess.steerTracked(text, key);
   if (!p) { return null; }
   log(`Grok ACP: durable steer (re)delivered on restart-drain (${text.length} chars) — awaiting completion`);
   return p;

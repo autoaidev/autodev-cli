@@ -168,9 +168,23 @@ export class WebhookPoller {
   }
 
   /** Register a callback for instant/steer messages (delivered live, not queued). */
-  setOnSteer(cb: (text: string, onDelivered: () => void, id?: string) => void): void {
+  setOnSteer(cb: (text: string, onDelivered: () => void, id?: string, messageId?: string) => void): void {
     if (this._impl instanceof WebSocketPoller) {
       this._impl.setOnSteer(cb);
+    }
+  }
+
+  /** The office says the model already read this instant message (drop the steer copy). */
+  setOnSteerWithdrawn(cb: (messageId: string) => void): void {
+    if (this._impl instanceof WebSocketPoller) {
+      this._impl.setOnSteerWithdrawn(cb);
+    }
+  }
+
+  /** Ack an instant message's office feed row as delivered. No-op over HTTP. */
+  sendSteerAck(messageId: string): void {
+    if (this._impl instanceof WebSocketPoller) {
+      this._impl.sendSteerAck(messageId);
     }
   }
 

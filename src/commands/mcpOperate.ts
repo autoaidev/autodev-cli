@@ -24,6 +24,7 @@ import { applySkillsToSoul } from '../connect';
 import { ConfigManager } from '../configManager';
 import { CONSENT_KEYS, consentIgnored, consentSince, WAKE_HEADER } from '../core/localConsent';
 import { CLI_VERSION } from '../version';
+import { machineIdentity } from '../machineIdentity';
 import { buildNotificationEvent } from '../core/liveNarration';
 import { extractClaudeUsage, type ClaudeUsagePayload } from '../core/claudeUsage';
 import { redactSecrets, redactDeep, redactUrl } from '../core/redactSecrets';
@@ -810,6 +811,7 @@ export function mcpOperateCommand(program: Command): void {
           log: (l) => process.stderr.write(l + '\n'),
           meta: {
             provider: 'mcp-operator', cliVersion: CLI_VERSION,
+            ...machineIdentity(), // where the bridge runs (salted machine hash, OS user, platform)
             // The MCP-only agent's worker provider drives real turns; announce its
             // effective model (undefined when it runs an account default) so the
             // office can badge the model. 'mcp-operator' is only the transport marker.

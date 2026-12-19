@@ -56,7 +56,7 @@ const DOMAINS = [
   ['Core loop & auto-advance', ['00-identity', '00-auto-advance', '00-clerk', '07-core-loop', '12-todo-format', '08-thinking']],
   ['Done-gate: self-verify, critic & QA', ['00b-self-verifiable-work', '00-critic-swarm', '00-qa-swarm', '00i-qa-swarm', '00d-turn-end-retrospective']],
   ['Planning', ['00e-long-horizon-planning', '00m-autoplan', '00j-deferred-task-resolution']],
-  ['Swarms & workflows', ['00f-swarm-orchestration', '00g-swarm-living-documents', '00k-internal-workflows', '09-parallel-panel', '19-subagent-context-management', '06-core-rules']],
+  ['Swarms & workflows', ['00f-swarm-orchestration', '00g-swarm-living-documents', '00k-internal-workflows', '09-parallel-panel', '19-subagent-context-management', '06-core-rules', '21-clean-up-after-work']],
   ['Memory, living docs & continuity', ['02-memory-mcp', '03-living-docs', '01-learning', '16-journal', '17-issue-tracking', '18-knowledgebase', '20-project-graph', '00l-compaction-continuity', '00n-context-checkpoints']],
   ['Skills', ['00h-shared-skills', '04-skill-files', '05-skill-creation']],
   ['Discovery & verification', ['00a-proactive-discovery', '10-codebase-verification', '11-git-debug-security']],
@@ -77,7 +77,7 @@ const PRIORITY_KEYWORDS = [
   'deferred task', 'save progress', 'resume', 'checkpoint', 'compaction',
   'memory', 'remember', 'recall', 'living docs', 'skill', '.claude/skills',
   'discovery sweep', 'startup', 'find work', 'contracts', 'email a teammate',
-  'SOUL', 'identity', 'project graph', 'durable facts', 'subagent context',
+  'SOUL', 'identity', 'project graph', 'durable facts', 'subagent context', 'clean up', 'close browser',
 ];
 
 // --- Read each pillar's Digest (line 1) + keywords (line 2). ------------------

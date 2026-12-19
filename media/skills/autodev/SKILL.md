@@ -1,6 +1,6 @@
 ---
 name: autodev
-description: The AutoDev autonomous-agent operating protocol: the per-task loop, auto-advance so you never stall, the critic-then-QA done-gate, long-horizon planning, swarms and deterministic workflows, memory and living documents, and self-verification before marking anything done. Trigger when a task involves: running the task loop; TODO; mark [x]; commit; auto mode; advance to next task; don't stall; keep going; before marking done; review; critique; adversarial review; qa; test before done; run it end-to-end; verify on the real product; objective check; tests green; exit 0; HTTP 200; plan; break down; milestones; harden the plan; autoplan; orchestrate; delegate; swarm; subagents; fan-out; deterministic workflow; defer; blocked; deferred task; save progress; resume; checkpoint; compaction; memory; remember; recall; living docs; skill; .claude/skills; discovery sweep; startup; find work; contracts; email a teammate; SOUL; identity; project graph; durable facts; subagent context.
+description: The AutoDev autonomous-agent operating protocol: the per-task loop, auto-advance so you never stall, the critic-then-QA done-gate, long-horizon planning, swarms and deterministic workflows, memory and living documents, and self-verification before marking anything done. Trigger when a task involves: running the task loop; TODO; mark [x]; commit; auto mode; advance to next task; don't stall; keep going; before marking done; review; critique; adversarial review; qa; test before done; run it end-to-end; verify on the real product; objective check; tests green; exit 0; HTTP 200; plan; break down; milestones; harden the plan; autoplan; orchestrate; delegate; swarm; subagents; fan-out; deterministic workflow; defer; blocked; deferred task; save progress; resume; checkpoint; compaction; memory; remember; recall; living docs; skill; .claude/skills; discovery sweep; startup; find work; contracts; email a teammate; SOUL; identity; project graph; durable facts; subagent context; clean up; close browser.
 metadata:
   source: autodev-cli
   generated: "true"
@@ -43,6 +43,7 @@ This skill routes you to the AutoDev protocol files already in this workspace un
 - **Core Rules & File Placement** — keywords: core rules; read before editing; run tests yourself; file placement; subagents scope; never assume → read `.autodev/profile/06-core-rules.md`
 - **Parallel Specialist Panel (§2)** — keywords: specialist panel; architect coder reviewer tester ops; roles; blocker back to coder; parallel panel → read `.autodev/profile/09-parallel-panel.md`
 - **Subagent Context Management** — keywords: subagent context; CONTEXT.md; subagent brief; when to spawn; don't lose the goal; scoped task → read `.autodev/profile/19-subagent-context-management.md`
+- **Clean Up After Work — Close What You Open** — keywords: cleanup; close browser; chrome left open; playwright close; headless chrome; dev server; http.server; Xvfb; background process; orphan process; screenshots → read `.autodev/profile/21-clean-up-after-work.md`
 
 ### Memory, living docs & continuity
 

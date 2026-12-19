@@ -317,6 +317,14 @@ export const PROFILE_SECTIONS: ProfileSection[] = [
       'Invariants: a claim needs source or inference:true; an artifact needs version; an evaluation needs rubric. Version facts with graph_supersede (never delete).',
     ],
   },
+  {
+    id: '21-clean-up-after-work', label: 'Clean Up After Work — Close What You Open', file: '21-clean-up-after-work.md',
+    keyRules: [
+      'A task is NOT done while processes you started for it still run: close every browser you launched (Playwright browser.close() in finally / MCP browser_close) before reporting done.',
+      'Stop the dev servers, http.server, Xvfb, tunnels and watchers you started — track the PID ($!) and kill <pid>; never pkill -f, never touch other users\' processes.',
+      'Delete temp browser profiles, scratch worktrees and big screenshot folders you made, then list your own leftovers to confirm nothing is still running.',
+    ],
+  },
 ];
 
 /** Returns all section IDs in order — useful as the default "all enabled" value. */

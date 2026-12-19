@@ -37,6 +37,36 @@ function collect(val: string, acc: string[]): string[] {
   return acc;
 }
 
+/** The raw argv the root program parsed (commander keeps it on the root command). */
+function rootRawArgs(c: Command): string[] {
+  let cur: Command = c;
+  while (cur.parent) { cur = cur.parent; }
+  const raw = (cur as unknown as { rawArgs?: string[] }).rawArgs;
+  return Array.isArray(raw) ? raw : process.argv;
+}
+
+/**
+ * Split `mcp add` operands into name / [path] / args-after-`--`. Commander hands back all
+ * operands in one list (before and after `--`), so the count after the first raw `--` tells
+ * which trailing operands are passthrough stdio args.
+ */
+export function splitAddOperands(operands: string[], rawArgs: string[]): {
+  name: string; path?: string; passthrough: string[]; error?: string;
+} {
+  const dash = rawArgs.indexOf('--');
+  const after = dash >= 0 ? rawArgs.slice(dash + 1) : [];
+  const nAfter = Math.min(after.length, operands.length);
+  const before = operands.slice(0, operands.length - nAfter);
+  const passthrough = operands.slice(operands.length - nAfter);
+  if (before.length > 2) {
+    return { name: before[0] ?? '', passthrough, error: `Unexpected extra argument(s): ${before.slice(2).join(' ')}. Put server args after \`--\` or use --arg.` };
+  }
+  if (before.length === 0) {
+    return { name: '', passthrough, error: 'Missing <name>: `autodev mcp add <name> [path] --command <c> [-- args…]`.' };
+  }
+  return { name: before[0], path: before[1], passthrough };
+}
+
 function sync(root: string): void {
   ConfigManager.syncProjectMcpServers(root, (m) => log.gray(m));
 }
@@ -510,8 +540,8 @@ export function mcpCommand(program: Command): void {
 
   // autodev mcp add <name> [options] [path]
   cmd
-    .command('add <name> [path]')
-    .description('Add a user MCP server (stdio via --command, remote via --url, or a known catalog server by name + --key/--demo-key)')
+    .command('add <name> [path] [passthrough...]')
+    .description('Add a user MCP server (stdio via --command, remote via --url, or a known catalog server by name + --key/--demo-key). Stdio args may also follow `--`: `mcp add x --command npx -- -y pkg`')
     .option('--command <c>', 'stdio launcher (e.g. uvx, npx, python)')
     .option('--arg <a>', 'stdio argument (repeatable; use --arg=-y for dash-prefixed values)', collect, [])
     .option('--env <kv>', 'stdio env var KEY=VALUE (repeatable)', collect, [])
@@ -520,12 +550,30 @@ export function mcpCommand(program: Command): void {
     .option('--sse', 'remote transport is SSE (default http)')
     .option('--key <k>', 'bearer key for a known remote catalog server (e.g. a SyntheticMem agt_ key)')
     .option('--demo-key', 'fetch a free ephemeral key for a known remote catalog server (SyntheticMem)')
-    .action(async (name: string, p: string | undefined, opts: {
+    .action(async (_name: string, _p: string | undefined, _rest: string[], opts: {
       command?: string; arg?: string[]; env?: string[];
       url?: string; header?: string[]; sse?: boolean;
       key?: string; demoKey?: boolean;
-    }) => {
+    }, command: Command) => {
+      // Commander merges operands before AND after `--`, so `add x --command echo -- --version`
+      // used to make `--version` the [path] — the server was written to ./--version/.mcp.json.
+      // Split them back using the raw argv: everything after `--` is stdio args.
+      const split = splitAddOperands(command.args, rootRawArgs(command));
+      if (split.error) { log.error(split.error); process.exit(1); }
+      const name = split.name;
+      const p = split.path;
+      if (p !== undefined && !(fs.existsSync(p) && fs.statSync(p).isDirectory())) {
+        log.error(`Path "${p}" is not an existing directory. (Server args go after \`--\` or in --arg; the optional [path] must be a project folder.)`);
+        process.exit(1);
+      }
       const root = resolveRoot(p);
+      if (split.passthrough.length > 0) {
+        if (!opts.command) {
+          log.error('Arguments after `--` are stdio args and need --command <c>.');
+          process.exit(1);
+        }
+        opts.arg = [...(opts.arg ?? []), ...split.passthrough];
+      }
 
       // Built-in names are owned by the sync — a user entry with one would be
       // dropped or overwritten on the next sync, so refuse instead of lying.
@@ -587,8 +635,13 @@ export function mcpCommand(program: Command): void {
       const user = loadProjectUserMcp(root);
       user[name] = entry;
       saveProjectUserMcp(root, user);
+      // Never claim success without a stored entry (e.g. dropped by validation).
+      if (!loadProjectUserMcp(root)[name]) {
+        log.error(`MCP server "${name}" was not saved to ${path.join(root, '.mcp.json')}.`);
+        process.exit(1);
+      }
       sync(root);
-      log.success(`Added MCP server "${name}" and propagated to all providers.`);
+      log.success(`Added MCP server "${name}" to ${path.join(root, '.mcp.json')} and propagated to all providers.`);
     });
 
   // autodev mcp remove <name> [path]

@@ -41,7 +41,11 @@ What happens:
    [configuration.md](configuration.md#office-root-resolution).
 3. **Roster.** `GET /api/offices/<slug>/agents`. A character is skipped when it is already
    running here, already online elsewhere, or its folder contains `.autodev/stopped` (the
-   desktop app's Stop writes that marker).
+   desktop app's Stop writes that marker). Characters that run on a cloud VM are never
+   started here (`skipping <name>: runs on a cloud VM`): the roster row has `runsOnVm: true`
+   or a `placement` (leader `spawn_agent` remote/ephemeral teammates, `start_remote_task`
+   characters), or, on older servers, a `deployerAgentId` / the `Remote · ` name; a 409 from
+   the credentials endpoint is treated the same way (1.10.8).
    Before this first fetch comes the optional **leader step** (`--leader` / `--no-leader`,
    see [below](#the-leader-agent)), so a Lead created there is spawned with everyone else.
 4. **Per character:**

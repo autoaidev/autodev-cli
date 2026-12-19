@@ -22,6 +22,43 @@ export interface RosterAgent {
   model?: string;
   /** Server-flagged team leader (GET /agents rows carry `isLeader`). */
   isLeader?: boolean;
+  /** Runs on a cloud VM (see isCloudRosterRow) — never started locally. */
+  cloud?: boolean;
+}
+
+/** Placement / kind values that mean "this character runs on its own VM". */
+const CLOUD_KINDS = new Set(['remote', 'ephemeral', 'cloud', 'vm', 'remote-run', 'remote_run', 'remote_task', 'remote-task']);
+/** Name prefix of the characters `start_remote_task` creates (fallback marker for older servers). */
+export const REMOTE_NAME_PREFIX = 'Remote · ';
+
+function cloudKind(v: unknown): boolean {
+  if (typeof v === 'string') { return CLOUD_KINDS.has(v.trim().toLowerCase()); }
+  if (v && typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    return cloudKind(o.kind) || cloudKind(o.type) || cloudKind(o.placement);
+  }
+  return false;
+}
+const present = (v: unknown): boolean => v !== null && v !== undefined && v !== '' && v !== 0 && v !== false;
+
+/**
+ * Does this roster row run on a cloud VM (and so must never be started on this machine)?
+ * Markers, any one is enough:
+ *  - `placement` remote|ephemeral (pixel-office 954459e/c185e5a: `{kind, expiresAt}` or a bare string),
+ *    `runsOnVm: true` (c185e5a), placement kind remote_task (start_remote_task characters),
+ *    or `kind` / `runsOn` / `location` with a cloud value;
+ *  - a remote-run link: `remoteRunId` / `remote_run_id` / `remoteRun`;
+ *  - `deployerAgentId` / `deployer_agent_id` (a character bound to a deployer VM agent);
+ *  - fallback: the "Remote · " name start_remote_task gives its characters.
+ */
+export function isCloudRosterRow(a: Record<string, unknown>): boolean {
+  // pixel-office 21a1446+: `runsOnVm` is authoritative when sent; the rest are fallbacks for older servers.
+  if (typeof a.runsOnVm === 'boolean') { return a.runsOnVm || cloudKind(a.placement); }
+  if (cloudKind(a.placement) || cloudKind(a.kind) || cloudKind(a.runsOn) || cloudKind(a.location)) { return true; }
+  if (a.cloud === true || a.isCloud === true || a.isRemote === true || a.runsOnVm === true) { return true; }
+  if (present(a.remoteRunId) || present(a.remote_run_id) || present(a.remoteRun)) { return true; }
+  if (present(a.deployerAgentId) || present(a.deployer_agent_id)) { return true; }
+  return typeof a.name === 'string' && a.name.startsWith(REMOTE_NAME_PREFIX);
 }
 
 /**
@@ -57,6 +94,7 @@ export function parseRosterResponse(json: unknown): RosterAgent[] | null {
       // so the ★ can fall back to the leader id the leader step reported.
       isLeader: typeof a.isLeader === 'boolean' ? a.isLeader
         : typeof a.is_leader === 'boolean' ? a.is_leader : undefined,
+      ...(isCloudRosterRow(a) ? { cloud: true } : {}),
     });
   }
   return out;
@@ -69,6 +107,8 @@ export interface RosterPlan {
   stop: string[];
   /** Skipped: online from somewhere else (don't flap its WebSocket). */
   onlineElsewhere: RosterAgent[];
+  /** Skipped: runs on a cloud VM (roster marker, or the server refused its credentials with 409). */
+  cloud: RosterAgent[];
   /** Skipped: the workspace carries a user "stay stopped" marker. */
   userStopped: RosterAgent[];
   /** The roster came back EMPTY while loops are running — removals were skipped. */
@@ -85,17 +125,18 @@ export interface RosterPlan {
 export function planRosterChanges(
   roster: RosterAgent[],
   active: Iterable<string>,
-  opts: { isStopped?: (a: RosterAgent) => boolean } = {},
+  opts: { isStopped?: (a: RosterAgent) => boolean; isCloud?: (a: RosterAgent) => boolean } = {},
 ): RosterPlan {
   const activeIds = new Set(active);
   const rosterIds = new Set(roster.map((a) => a.id));
-  const plan: RosterPlan = { start: [], stop: [], onlineElsewhere: [], userStopped: [], suspiciousEmpty: false };
+  const plan: RosterPlan = { start: [], stop: [], onlineElsewhere: [], cloud: [], userStopped: [], suspiciousEmpty: false };
 
   const seen = new Set<string>();
   for (const a of roster) {
     if (seen.has(a.id)) { continue; }            // duplicate row → act once
     seen.add(a.id);
     if (activeIds.has(a.id)) { continue; }       // already running / in flight here
+    if (a.cloud || opts.isCloud?.(a)) { plan.cloud.push(a); continue; } // its own VM runs it
     if (a.isConnected) { plan.onlineElsewhere.push(a); continue; }
     if (opts.isStopped?.(a)) { plan.userStopped.push(a); continue; }
     plan.start.push(a);

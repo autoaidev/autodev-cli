@@ -5,7 +5,7 @@ import { spawn, ChildProcess } from 'child_process';
 import { Command } from 'commander';
 import { log } from '../logger';
 import { applyWsUrl } from '../connect';
-import { fetchJsonAuth, preflight } from '../core/officeAuth';
+import { fetchJsonAuth, preflight, HttpError } from '../core/officeAuth';
 import { applyLeaderFlag, setOfficeLeader } from '../core/officeLeader';
 import { DEFAULT_BASE_URL, loadUserConfig } from '../core/userConfig';
 import { isUserStopped } from '../core/stopMarker';
@@ -279,6 +279,8 @@ export function officeCommand(program: Command): void {
       const isDir = (p: string): boolean => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
       // Logged once per character (the watcher re-tries every poll).
       const notedSkip = new Map<string, string>();
+      // Characters the server refused credentials for with 409 (cloud teammates).
+      const cloudIds = new Set<string>();
       const skipOnce = (a: RosterAgent, key: string, msg: string, level: 'error' | 'gray' = 'error'): void => {
         if (notedSkip.get(a.id) === key) { return; }
         notedSkip.set(a.id, key);
@@ -356,10 +358,21 @@ export function officeCommand(program: Command): void {
           try {
             if (!attached) { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); }
             // Fetch this character's credentials → ready-made wsUrl (token+endpoint).
-            const credsRes = await fetchJsonAuth<{ success?: boolean; data?: CredentialsData; error?: string }>(
-              `${base}/api/offices/${encodeURIComponent(slug)}/agents/${encodeURIComponent(a.id)}/credentials`,
-              token,
-            );
+            let credsRes: { success?: boolean; data?: CredentialsData; error?: string };
+            try {
+              credsRes = await fetchJsonAuth<{ success?: boolean; data?: CredentialsData; error?: string }>(
+                `${base}/api/offices/${encodeURIComponent(slug)}/agents/${encodeURIComponent(a.id)}/credentials`,
+                token,
+              );
+            } catch (err) {
+              // 409 = the server refuses local credentials: a cloud teammate on its own VM.
+              if (err instanceof HttpError && err.status === 409) {
+                cloudIds.add(a.id);
+                skipOnce(a, 'cloud', `  • skipping ${a.name}: runs on a cloud VM`, 'gray');
+                return;
+              }
+              throw err;
+            }
             const rawWs = credsRes?.data?.wsUrl;
             if (!credsRes?.success || !rawWs) {
               log.error(`  ${a.name}: no credentials (${credsRes?.error ?? 'missing wsUrl'})`);
@@ -537,6 +550,7 @@ export function officeCommand(program: Command): void {
         reconcilePlacements(roster);
         const plan = planRosterChanges(roster, [...children.keys(), ...starting.keys(), ...draining.keys()], {
           isStopped: (a) => isUserStopped(workspaceFor(a)),
+          isCloud: (a) => cloudIds.has(a.id),
         });
 
         // ── Removals ──
@@ -551,6 +565,9 @@ export function officeCommand(program: Command): void {
         for (const id of plan.stop) { stopRemoved(id); }
 
         // ── Skips (logged once each) ──
+        for (const a of plan.cloud) {             // runs on its own VM — never start it here
+          skipOnce(a, 'cloud', `  • skipping ${star(a)}${a.name}: runs on a cloud VM`, 'gray');
+        }
         const online = new Set(plan.onlineElsewhere.map((a) => a.id));
         for (const a of plan.onlineElsewhere) {   // online elsewhere — don't flap its WS
           if (!notedOnline.has(a.id)) {

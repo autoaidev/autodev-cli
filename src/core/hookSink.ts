@@ -23,6 +23,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { HookBus, HOOK_LINE_KEYS, HOOKS_EVENTS_FILE } from './hookBus';
 import { readCurrentTurn } from '../harness/currentTurn';
+import { maybePruneHookEvents } from './hookEventsPrune';
 
 export interface RecordHookEventOptions {
   /**
@@ -79,7 +80,9 @@ export function recordHookEvent(
     }
     const dir = path.join(root, '.autodev');
     if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
-    fs.appendFileSync(path.join(dir, HOOKS_EVENTS_FILE), JSON.stringify(line) + '\n', 'utf8');
+    const file = path.join(dir, HOOKS_EVENTS_FILE);
+    fs.appendFileSync(file, JSON.stringify(line) + '\n', 'utf8');
+    maybePruneHookEvents(file);
     return true;
   } catch {
     return false; /* non-critical telemetry */

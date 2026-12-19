@@ -196,7 +196,13 @@ autodev config set provider grok-acp        # write one key
 autodev config set taskTimeoutMinutes 60
 autodev config set gitEnabled yes           # true/false, 1/0, yes/no, on/off
 autodev config set customProfileRefs docs/style.md,docs/api.md   # ["docs/style.md","docs/api.md"]
+autodev config set hookEvents.maxSizeMb 100 --user   # ~/.autodev/config.json
+autodev config set hookEvents.autoPrune off --user   # never prune hook logs
 ```
+
+- `config set <key> <value> --user`: write a key in `~/.autodev/config.json` instead.
+  Keys: `hookEvents.maxSizeMb` (number, `0` disables pruning) and `hookEvents.autoPrune`
+  (boolean). Other keys in the file are kept.
 
 - `config set <key> <value> [path]`: the key must exist in the settings schema; an unknown
   key exits 1. The value is parsed by the type of the key's default:
@@ -215,6 +221,15 @@ autodev config set customProfileRefs docs/style.md,docs/api.md   # ["docs/style.
   deprecated key prints a warning, and the confirmation masks secret values.
 - `config get <key> [path] [--reveal]`: print one value, masked like the listing.
   `--reveal` prints it unmasked. Objects and arrays print as JSON.
+
+### `autodev hooks prune [path]`
+
+Prune `.autodev/hooks-events*.jsonl` in the workspace and `~/.autodev/hooks-events*.jsonl`
+now, to the configured cap (see [configuration.md](configuration.md#hook-event-log-size)).
+Prints each file's size before and after.
+
+- `--max-mb <n>`: use this cap instead (works even when auto-prune is disabled).
+- `--no-global`: skip `~/.autodev`.
 
 ### `autodev tail-output [path]`
 

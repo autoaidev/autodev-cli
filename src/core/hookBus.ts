@@ -45,6 +45,7 @@ import { redactDeep, redactSecrets } from './redactSecrets';
 import { EventRing, RING_MAX_BYTES, RING_MAX_EVENTS, formatCursor, parseCursor, type EventDraft, type RingEntry } from '../harness/ring';
 import { EnvelopeNormalizer, preTruncateStrings, type NormalizerOptions, type NormalizerTimers } from '../harness/normalize';
 import { removeCurrentTurn, writeCurrentTurn } from '../harness/currentTurn';
+import { maybePruneHookEvents, rebasePrunedOffset } from './hookEventsPrune';
 import type { EventType, HarnessErrorCode, HarnessEvent, Liveness, LoopState, TurnOutcome } from '../harness/types';
 
 // ── constants ──────────────────────────────────────────────────────────────
@@ -494,6 +495,7 @@ export class HookBus {
         try {
           fs.mkdirSync(path.dirname(this.file), { recursive: true });
           fs.appendFileSync(this.file, json + '\n', 'utf8');
+          maybePruneHookEvents(this.file);
         } catch { /* telemetry write must never break a task */ }
       }
       this._emitRawLine(line, json, 'record');
@@ -915,8 +917,11 @@ export class HookBus {
         return;
       }
       if ((this._tailIno !== null && st.ino !== this._tailIno) || st.size < this._tailOffset) {
-        // Rotated (new inode) or truncated (shrunk): restart from the top.
-        this._tailOffset = 0; this._partial = null; this._skipToNewline = false;
+        // Pruned by hookEventsPrune: map the offset into the new file. Otherwise
+        // rotated (new inode) or truncated (shrunk): restart from the top.
+        const re = rebasePrunedOffset(this.file, this._tailOffset, this._tailIno, st);
+        if (re !== null) { this._tailOffset = re; }
+        else { this._tailOffset = 0; this._partial = null; this._skipToNewline = false; }
       }
       this._tailIno = st.ino;
       if (st.size <= this._tailOffset) { return; }

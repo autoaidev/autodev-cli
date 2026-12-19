@@ -3,6 +3,7 @@ import * as path from 'path';
 import { updateJsonConfig, readJsonConfig } from './core/jsoncFile';
 import { attachedPaths, isAttachedRoot, LOOP_ROOT_ENV } from './core/attachedFolder';
 import { ensureGitExclude } from './core/projectGitignore';
+import { hookPruneSnippet } from './core/hookEventsPrune';
 
 // ---------------------------------------------------------------------------
 // Hooks manager — installs/removes autodev command hooks for both:
@@ -119,8 +120,13 @@ const HOOK_SCRIPTS_MARKER = '// __autodev_hooks_script__';
  *        (AUTODEV_LOOP_ROOT = this workspace), so the user's own Claude /
  *        Copilot sessions in their project never report to the office.
  *        Non-attached workspaces: unchanged.
+ *   v5 — cap the sink: after the append, prune it to its newest ~25% when it
+ *        is over `hookEvents.maxSizeMb` (default 50 MB; core/hookEventsPrune).
  */
-export const HOOK_SCRIPTS_VERSION = 4;
+export const HOOK_SCRIPTS_VERSION = 5;
+
+/** Shared JS (embedded in both scripts): the size cap (core/hookEventsPrune). */
+const HOOK_PRUNE_JS = hookPruneSnippet();
 
 /**
  * Shared JS (embedded in both scripts): the attached-folder gate. Reads the raw
@@ -174,6 +180,7 @@ const fs = require('fs'), p = require('path');
 const [,, jsonlPath, injectEvent, injectProvider] = process.argv;
 ${HOOK_TURN_STAMP_JS}
 ${HOOK_LOOP_GATE_JS}
+${HOOK_PRUNE_JS}
 let s = '';
 process.stdin.on('data', c => s += c).on('end', () => {
   try {
@@ -187,6 +194,7 @@ process.stdin.on('data', c => s += c).on('end', () => {
     stampTurn(d, jsonlPath);
     fs.mkdirSync(p.dirname(jsonlPath), { recursive: true });
     fs.appendFileSync(jsonlPath, JSON.stringify(d) + '\\n');
+    autodevPruneHookFile(fs, jsonlPath, require('os').homedir(), process.env);
   } catch { }
 });
 `;
@@ -205,6 +213,7 @@ const fs = require('fs'), p = require('path');
 const [,, jsonlPath, payloadFile] = process.argv;
 ${HOOK_TURN_STAMP_JS}
 ${HOOK_LOOP_GATE_JS}
+${HOOK_PRUNE_JS}
 try {
   if (!loopAllowed(jsonlPath)) { throw 0; }
   const d = JSON.parse(fs.readFileSync(payloadFile, 'utf8'));
@@ -212,6 +221,7 @@ try {
   stampTurn(d, jsonlPath);
   fs.mkdirSync(p.dirname(jsonlPath), { recursive: true });
   fs.appendFileSync(jsonlPath, JSON.stringify(d) + '\\n');
+  autodevPruneHookFile(fs, jsonlPath, require('os').homedir(), process.env);
 } catch { } finally {
   try { fs.unlinkSync(payloadFile); } catch { }
 }

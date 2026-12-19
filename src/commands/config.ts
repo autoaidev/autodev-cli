@@ -8,7 +8,8 @@ import { writeFileSecure } from '../core/secureFile';
 import { maskSettingValue, maskSettings, formatSettingValue } from '../core/redactSecrets';
 import { coerceSettingValue } from '../core/settingsCoerce';
 import { PROVIDERS } from '../providers';
-import { loadUserConfig, userConfigPath } from '../core/userConfig';
+import { loadUserConfig, updateUserConfig, userConfigPath } from '../core/userConfig';
+import { HOOK_EVENTS_DEFAULT_MAX_MB } from '../core/hookEventsPrune';
 
 function configPath(cwd: string): string {
   // Read path: prefer the canonical .autodev/settings.json, fall back to the
@@ -37,6 +38,35 @@ function saveSettings(cwd: string, settings: AutodevSettings, setKey?: string): 
   omitDefaultedKeys(settings, raw);
   // settings.json holds serverApiKey + the wsUrl token — write owner-only.
   writeFileSecure(file, JSON.stringify(settings, null, 2) + '\n');
+}
+
+/** `config set --user` keys: dotted path → schema default (drives coercion). */
+const USER_SET_KEYS: Record<string, unknown> = {
+  'hookEvents.maxSizeMb': HOOK_EVENTS_DEFAULT_MAX_MB,
+  'hookEvents.autoPrune': true,
+};
+
+function setUserKey(key: string, value: string): void {
+  if (!(key in USER_SET_KEYS)) {
+    log.error(`Unknown user key "${key}". Valid: ${Object.keys(USER_SET_KEYS).join(', ')}`);
+    process.exit(1);
+    return;
+  }
+  const res = coerceSettingValue(value, USER_SET_KEYS[key]);
+  if (!res.ok) { log.error(`Invalid value for "${key}": ${res.error}`); process.exit(1); return; }
+  if (key === 'hookEvents.maxSizeMb' && (res.value as number) < 0) { log.error('hookEvents.maxSizeMb must be >= 0 (0 disables pruning)'); process.exit(1); return; }
+  const [top, sub] = key.split('.');
+  const cur = loadUserConfigRaw()[top];
+  const obj = { ...(cur && typeof cur === 'object' && !Array.isArray(cur) ? cur as Record<string, unknown> : {}), [sub]: res.value };
+  if (!updateUserConfig({ [top]: obj })) { log.error(`Could not update ${userConfigPath()} (unparseable?) — edit it by hand.`); process.exit(1); return; }
+  log.success(`Set ${key} = ${String(res.value)} in ${userConfigPath()}`);
+}
+
+function loadUserConfigRaw(): Record<string, unknown> {
+  try {
+    const o = JSON.parse(fs.readFileSync(userConfigPath(), 'utf8'));
+    return o && typeof o === 'object' && !Array.isArray(o) ? o : {};
+  } catch { return {}; }
 }
 
 const isConsentKey = (k: string): k is ConsentKey => (CONSENT_KEYS as readonly string[]).includes(k);
@@ -92,8 +122,10 @@ export function configCommand(program: Command): void {
   // autodev config set <key> <value> [path]
   cmd
     .command('set <key> <value> [path]')
-    .description('Set a config value')
-    .action((key: string, value: string, workspacePath: string | undefined) => {
+    .description('Set a config value (--user: a key in ~/.autodev/config.json, e.g. hookEvents.maxSizeMb)')
+    .option('--user', `Write the user config instead. Keys: ${Object.keys(USER_SET_KEYS).join(', ')}`)
+    .action((key: string, value: string, workspacePath: string | undefined, sopts: { user?: boolean }) => {
+      if (sopts.user) { setUserKey(key, value); return; }
       const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
       if (isConsentKey(key)) {
         const on = coerceSettingValue(value, false);

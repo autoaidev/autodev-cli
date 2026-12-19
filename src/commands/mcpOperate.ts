@@ -33,6 +33,7 @@ import { fmtNode, renderNeighbors, renderMap, renderSearch, renderToc } from '..
 import { createOperateStatusController, classifyHook } from '../core/operateStatus';
 import { newestGrokSessionDir } from '../providers/grok/sessions';
 import { parseGrokEventLine, classifyGrokActivity, grokEventToHook, isOfficeMcpToolName, grokAssistantText } from '../core/grokEvents';
+import { pruneAllHookEvents, rebasePrunedOffset } from '../core/hookEventsPrune';
 
 /**
  * `autodev mcp-operate` — run a local stdio MCP server that lets a pure MCP
@@ -211,6 +212,10 @@ export function mcpOperateCommand(program: Command): void {
       }
       // Everything below goes to stdout as MCP frames — keep it clean; log to stderr.
       process.stderr.write(`autodev mcp-operate → ${redactUrl(endpoint)}\n`);
+      // Cap hooks-events*.jsonl (workspace + ~/.autodev) — core/hookEventsPrune.
+      for (const r of pruneAllHookEvents([cwd])) {
+        if (r.result === 'pruned') { process.stderr.write(`autodev mcp-operate: pruned ${r.file} (${r.before} → ${r.after} bytes)\n`); }
+      }
 
       const send = (msg: unknown): void => { process.stdout.write(JSON.stringify(msg) + '\n'); };
       const rl = readline.createInterface({ input: process.stdin, terminal: false });
@@ -1118,7 +1123,11 @@ export function mcpOperateCommand(program: Command): void {
           if (!socket) { return; }               // wait until the presence socket is up
           try {
             if (!fs.existsSync(hooksJsonl)) { return; }
-            const size = fs.statSync(hooksJsonl).size;
+            const hst = fs.statSync(hooksJsonl);
+            const size = hst.size;
+            // Shrunk: pruned by hookEventsPrune (map the offset) or truncated by
+            // hand (skip to EOF — never replay the kept backlog).
+            if (size < offset) { offset = rebasePrunedOffset(hooksJsonl, offset, null, hst) ?? size; }
             if (size <= offset) { return; }
             // A live loop owns forwarding — swallow new bytes (advance past them) and
             // skip forwarding/narration/status so nothing is double-shipped.

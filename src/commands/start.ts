@@ -18,6 +18,7 @@ import { installShutdownSignals, onShutdown, requestShutdown, shutdownTimeoutMs 
 import { addRemoteRunOptions } from './remote';
 import { RemoteRunOptions, runRemoteCommand } from '../remote/run';
 import { ExitWhenDoneWatcher, exitWhenDoneFromEnv, firstTaskTimeoutMs, writeRemoteResult, buildRemoteResult } from '../core/exitWhenDone';
+import { pruneAllHookEvents } from '../core/hookEventsPrune';
 
 /**
  * Exit code when another loop / harness owns the workspace root (EX_TEMPFAIL):
@@ -46,6 +47,8 @@ export function rootLockWaitMs(env: NodeJS.ProcessEnv = process.env): number {
 
 const PROVIDERS = ['claude-cli', 'claude-tui', 'copilot-cli', 'copilot-sdk', 'opencode-cli', 'opencode-sdk', 'grok-cli', 'grok-tui', 'grok-acp', 'dummy'] as const;
 
+const fmtMb = (b: number): string => `${(b / 1048576).toFixed(1)} MB`;
+
 export function startCommand(program: Command): void {
   const cmd = program
     .command('start [path]')
@@ -67,6 +70,12 @@ export function startCommand(program: Command): void {
     .action(async (workspacePath: string | undefined, opts: { provider?: string; model?: string; todo?: string; once?: boolean; exitWhenDone?: boolean; firstTaskTimeout?: string; sessionName?: string; force?: boolean; remote?: boolean } & RemoteRunOptions) => {
       if (opts.remote) { await runRemoteCommand(workspacePath, opts); return; }
       const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
+
+      // Cap hooks-events*.jsonl (workspace + ~/.autodev), including files only
+      // external hook scripts write (core/hookEventsPrune; default 50 MB).
+      for (const r of pruneAllHookEvents([cwd])) {
+        if (r.result === 'pruned') { log.gray(`  Pruned ${r.file}: ${fmtMb(r.before)} → ${fmtMb(r.after)}`); }
+      }
 
       // ── Root lock / duplicate-loop guard (core/rootLock.ts) ────────────────
       // One loop per workspace root among CLI processes. Owners:

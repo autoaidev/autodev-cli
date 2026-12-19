@@ -145,6 +145,8 @@ no allowed senders, nothing is accepted.
 | `defaultModel` | desktop app | Shorthand model for the default runner's family; `defaults -m` replaces it |
 | `workspaceRoot` | desktop app | Folder where new offices are created (absolute path) |
 | `workspaceLegacyRoots` | desktop app | Older roots still searched for existing offices; never used for new ones |
+| `hookEvents.maxSizeMb` | `config set --user`, by hand | Cap per `hooks-events*.jsonl` file, in MB. Default `50`; `0` disables pruning |
+| `hookEvents.autoPrune` | `config set --user`, by hand | `false` disables pruning. Default `true` |
 
 The CLI reads `workspaceRoot` and `workspaceLegacyRoots` but never writes them. `login`
 and `defaults` keep keys they don't own. `autodev config --user` prints this file with
@@ -160,6 +162,28 @@ and `defaults` keep keys they don't own. `autodev config --user` prints this fil
   "workspaceLegacyRoots": ["/home/me/old-agents"]
 }
 ```
+
+### Hook event log size
+
+`hooks-events.jsonl` (and `hooks-events-<id>.jsonl`) in `.autodev/` and in `~/.autodev/`
+only ever get appended to. Readers only look at the end, so AutoDev caps them: when a file
+is over `hookEvents.maxSizeMb` (default 50 MB), it is cut down to its newest ~25% of the
+cap. The cut is at a line boundary and the file is replaced in one step (temp file +
+rename), so readers never see a half line. Writers check the size every 500 appends or
+60 s; the generated hook scripts check after each event; `autodev start` and
+`autodev mcp-operate` check every file once at startup. `autodev hooks prune` does it now.
+
+To turn it off, use any of these:
+
+```bash
+autodev config set hookEvents.autoPrune false --user   # or edit ~/.autodev/config.json
+autodev config set hookEvents.maxSizeMb 0 --user
+export AUTODEV_HOOK_EVENTS_MAX_MB=off                  # per process; 0 also disables
+```
+
+`AUTODEV_HOOK_EVENTS_MAX_MB=<n>` overrides the config file (the minimum cap is 1 MB). A
+prune leaves `<file>.prune.json` next to the file, so the loop and the `mcp-operate`
+bridge can carry on reading where they were.
 
 ### Office root resolution
 
@@ -196,6 +220,7 @@ without the marker is refused.
 | `AUTODEV_SHUTDOWN_TIMEOUT_MS` | `3000` | Budget for the graceful shutdown on Ctrl+C / SIGTERM / office removal (offline notice, provider sessions closed) before the process exits anyway |
 | `AUTODEV_MAX_NOPROGRESS_TURNS` | `3` | Consecutive turns with no TODO/workspace change before the task is flagged blocked (never marked done) |
 | `AUTODEV_DEBUG` | unset | Print the IDE launch command |
+| `AUTODEV_HOOK_EVENTS_MAX_MB` | `50` | Cap per `hooks-events*.jsonl` file in MB; overrides `hookEvents` in config.json. `0` or `off` disables pruning |
 
 ### Persistent sessions and ACP
 
@@ -256,7 +281,7 @@ Under `.autodev/`:
 |---|---|
 | `settings.json` | Workspace settings |
 | `session-state.json` | Provider session ids, keyed by provider |
-| `hooks-events.jsonl` | Hook event stream that the loop forwards to the office |
+| `hooks-events.jsonl` | Hook event stream that the loop forwards to the office; capped at 50 MB by default ([Hook event log size](#hook-event-log-size)) |
 | `scripts/hook-append.mjs` | Script the Claude/Copilot hooks run |
 | `pending-steers.jsonl` | Steers accepted but not yet confirmed delivered; replayed after a restart |
 | `seen-deliveries.json` | Office delivery ids already handled (dedup across restarts) |

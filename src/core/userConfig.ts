@@ -43,6 +43,11 @@ export interface UserConfig {
   defaultModel?: string;
   /** Per-family default model ids (`{ grok: 'grok-4', claude: 'opus' }`). */
   defaultModels?: Record<string, string>;
+  /**
+   * hooks-events*.jsonl size cap (core/hookEventsPrune): `maxSizeMb` (default
+   * 50; 0 disables) and `autoPrune` (default true). Read there, not here.
+   */
+  hookEvents?: { maxSizeMb?: number; autoPrune?: boolean };
 }
 
 /** Absolute path to the user login config (~/.autodev/config.json). */
@@ -68,6 +73,8 @@ export function loadUserConfig(): UserConfig {
         defaultModel: typeof obj.defaultModel === 'string' && obj.defaultModel.trim()
           ? obj.defaultModel.trim() : undefined,
         defaultModels: cleanModelMap(obj.defaultModels),
+        hookEvents: obj.hookEvents && typeof obj.hookEvents === 'object' && !Array.isArray(obj.hookEvents)
+          ? obj.hookEvents : undefined,
       };
     }
   } catch { /* missing / unreadable / bad JSON → treat as unconfigured */ }

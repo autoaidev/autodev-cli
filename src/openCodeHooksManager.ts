@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { attachedPaths, isAttachedRoot } from './core/attachedFolder';
+import { hookPruneSnippet } from './core/hookEventsPrune';
 
 // ---------------------------------------------------------------------------
 // OpenCode hooks manager — installs/removes an OpenCode plugin that appends
@@ -23,8 +24,10 @@ const PLUGIN_MARKER   = '// __autodev_opencode_hooks__';
  *   v2 — `AUTODEV_ROOT` env overrides the baked dir; `_task_id`/`_turn_id`
  *        stamped from `.autodev/current-turn.json` at write time (§4.5).
  *   v3 — ignore a current-turn.json whose writer `pid` is dead.
+ *   v4 — cap the sink files (core/hookEventsPrune; checked every 200 appends
+ *        or 60 s per file).
  */
-export const OPENCODE_PLUGIN_VERSION = 3;
+export const OPENCODE_PLUGIN_VERSION = 4;
 const PLUGIN_VERSION_LINE = `${PLUGIN_MARKER} v${OPENCODE_PLUGIN_VERSION}`;
 
 function pluginDir(workspaceRoot: string): string {
@@ -55,6 +58,7 @@ function buildPluginContent(workspaceRoot: string): string {
 // AutoDev hooks plugin for OpenCode — auto-generated, do not edit.
 // Streams tool/session events to Pixel Office via <workspaceRoot>/.autodev/
 import { appendFileSync, mkdirSync, existsSync, readFileSync } from 'fs';
+import * as PRUNE_FS from 'fs';
 import { join } from 'path';
 
 // Workspace dir: AUTODEV_ROOT (set by the autodev process that launched
@@ -173,6 +177,19 @@ const SESSION_MAP: Record<string, string> = {
   'session.next.reasoning.ended':'Reasoning',
 };
 
+// Size cap (core/hookEventsPrune), checked every 200 appends or 60 s per file.
+${hookPruneSnippet()}
+const pruneSeen: Record<string, { n: number; at: number }> = {};
+function maybePrune(file: string): void {
+  const t = pruneSeen[file] || (pruneSeen[file] = { n: 0, at: 0 });
+  t.n++;
+  const now = Date.now();
+  if (t.n < 200 && now - t.at < 60000) { return; }
+  t.n = 0; t.at = now;
+  const env = (typeof process !== 'undefined' && process.env) || {};
+  autodevPruneHookFile(PRUNE_FS, file, env.HOME || env.USERPROFILE || '', env);
+}
+
 function appendEvent(ev: Record<string, unknown>): void {
   try {
     if (!existsSync(AUTODEV_DIR)) { mkdirSync(AUTODEV_DIR, { recursive: true }); }
@@ -181,10 +198,11 @@ function appendEvent(ev: Record<string, unknown>): void {
     const line = JSON.stringify(ev) + '\\n';
     // Always write to global file (used for session-ID discovery)
     appendFileSync(GLOBAL_JSONL, line, 'utf8');
+    maybePrune(GLOBAL_JSONL);
     // Also write to per-session file when we know the session ID
     const sid = typeof ev['session_id'] === 'string' ? ev['session_id'] as string : null;
     const perFile = sessionJsonlPath(sid);
-    if (perFile) { appendFileSync(perFile, line, 'utf8'); }
+    if (perFile) { appendFileSync(perFile, line, 'utf8'); maybePrune(perFile); }
   } catch { }
 }
 

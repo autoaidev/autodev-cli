@@ -285,6 +285,7 @@ import {
 } from './core/providerOutage';
 import type { AgentRemovedInfo } from './core/agentRemoved';
 import { markUserStopped } from './core/stopMarker';
+import { rebasePrunedOffset } from './core/hookEventsPrune';
 
 class ContextLengthError extends Error {
   constructor(readonly rawMessage: string) {
@@ -2962,7 +2963,13 @@ export class TaskLoopRunner implements LoopControl {
         stampForwarderLock();
         try {
           if (!fs.existsSync(hooksJsonl)) { return; }
-          const size = fs.statSync(hooksJsonl).size;
+          const hst = fs.statSync(hooksJsonl);
+          const size = hst.size;
+          if (size < this._hooksFileOffset) {
+            // Shrunk: pruned by hookEventsPrune (map the offset) or truncated
+            // by hand (skip to EOF — never replay the kept backlog).
+            this._hooksFileOffset = rebasePrunedOffset(hooksJsonl, this._hooksFileOffset, null, hst) ?? size;
+          }
           if (size <= this._hooksFileOffset) { return; }
           const fd = fs.openSync(hooksJsonl, 'r');
           const buf = Buffer.alloc(size - this._hooksFileOffset);

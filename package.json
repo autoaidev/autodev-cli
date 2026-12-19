@@ -1,6 +1,6 @@
 {
   "name": "autodev-cli",
-  "version": "1.10.5",
+  "version": "1.10.6",
   "description": "AutoAIDev CLI — autonomous AI task loop with VS Code / Cursor launcher",
   "author": "Peter Ivanov <peter@microweber.com>",
   "license": "MIT",
@@ -69,8 +69,7 @@
     "adm-zip": "^0.6.0",
     "commander": "^12.1.0",
     "imapflow": "^1.0.171",
-    "mailparser": "^3.7.1",
-    "node-pty": "^1.1.0"
+    "mailparser": "^3.7.1"
   },
   "devDependencies": {
     "@types/adm-zip": "^0.5.7",
@@ -84,5 +83,8 @@
     "./harness": "./out/harness/client.js",
     "./*": "./out/*.js",
     "./package.json": "./package.json"
+  },
+  "optionalDependencies": {
+    "node-pty": "^1.1.0"
   }
 }

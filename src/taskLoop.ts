@@ -31,7 +31,7 @@ import { runClaudeCompact, runClaudeClear } from './providers/claudeCliProvider'
 import { runClaudeTuiCompact, runClaudeTuiClear, getClaudeTuiLatestSessionId, isClaudeTuiBusy, getClaudeTuiLastActivity, forceIdleClaudeTui, steerClaudeTui, closeClaudeTuiClient, claudeCliPersistentEnabled } from './providers/claudeTuiProvider';
 import { sendCopilotSdkPrompt, isCopilotSdkBusy, getLatestCopilotSdkSessionId, readCopilotSdkOutputSince, closeCopilotSdkSession, closeAllCopilotSdkSessions, steerCopilotSdk, copilotCliPersistentEnabled } from './providers/copilotSdkProvider';
 import { runOpencodeSdkCompact, getOpencodeSdkLatestSessionId, isOpencodeSdkBusy, getOpencodeSdkActivity, closeOpencodeSdkClient, forceIdleOpencodeSdk, steerOpencodeSdk, opencodeCliPersistentEnabled, opencodeAcpEnabled, hasOpencodeAcpSession, steerOpencodeAcpTracked, ensureOpencodeAcpSteer, withdrawOpencodeAcpSteer } from './providers/opencodeSdkProvider';
-import { isGrokTuiBusy, getGrokTuiLastActivity, steerGrokTui, closeGrokTuiSession, forceIdleGrokTui, steerGrokAcp, isGrokAcpBusy, grokAcpEnabled, hasGrokAcpSession, steerGrokAcpTracked, ensureGrokAcpSteer, withdrawGrokAcpSteer } from './providers/grokTuiProvider';
+import { isGrokTuiBusy, getGrokTuiLastActivity, steerGrokTui, closeGrokTuiSession, forceIdleGrokTui, steerGrokAcp, isGrokAcpBusy, grokAcpEnabled, hasGrokAcpSession, steerGrokAcpTracked, ensureGrokAcpSteer, withdrawGrokAcpSteer, requestGrokRecycle } from './providers/grokTuiProvider';
 import { enqueuePendingSteer, readPendingSteers, removePendingSteer } from './pendingSteers';
 import { getLatestUsage } from './providers/base/usageRegistry';
 import { sumTranscriptUsage } from './core/claudeUsage';
@@ -1709,6 +1709,14 @@ export class TaskLoopRunner implements LoopControl {
     if (c === '/restart') {
       this._cb?.log('🔄 /restart received — restarting loop…');
       this._notifyDiscord('🔄 Restarting loop (/restart received)');
+      // A loop restart alone keeps grok's always-open leader (and the memory it
+      // grew) alive. Also recycle the grok backend — now if idle, else at the end
+      // of the current turn; the session is restored on the next turn.
+      const root = this._workspaceRoot;
+      const provider = this._cb?.getActiveProvider() ?? '';
+      if (root && provider.startsWith('grok')) {
+        try { requestGrokRecycle(root, m => this._cb?.log(m)); } catch { /* best effort */ }
+      }
       void this.restart();
       return;
     }

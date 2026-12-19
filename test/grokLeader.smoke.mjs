@@ -90,11 +90,11 @@ ok('decideLeaderAction: spawn / adopt / reap-stale', () => {
 });
 
 // --- socket/keepalive wait timeouts: env-tunable, robust defaults ----------
-ok('leaderSocketWaitMs/leaderKeepaliveWaitMs: default 30s, env-tunable', () => {
+ok('leaderSocketWaitMs 30s / leaderKeepaliveWaitMs 120s defaults, env-tunable', () => {
   assert.equal(leader.leaderSocketWaitMs({}), 30_000, 'default socket wait raised to 30s');
   assert.equal(leader.leaderSocketWaitMs({ AUTODEV_GROK_LEADER_SOCKET_MS: '60000' }), 60_000);
   assert.equal(leader.leaderSocketWaitMs({ AUTODEV_GROK_LEADER_SOCKET_MS: 'bogus' }), 30_000, 'bad value → default');
-  assert.equal(leader.leaderKeepaliveWaitMs({}), 30_000);
+  assert.equal(leader.leaderKeepaliveWaitMs({}), 120_000, 'keepalive wait raised to 120s (1.10.7)');
   assert.equal(leader.leaderKeepaliveWaitMs({ AUTODEV_GROK_LEADER_KEEPALIVE_MS: '45000' }), 45_000);
 });
 

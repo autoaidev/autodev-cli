@@ -69,7 +69,18 @@ export async function runKeepalive(opts: RunKeepaliveOpts): Promise<void> {
   process.on('SIGTERM', bye);
   process.on('SIGINT', bye);
 
-  await req('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  const init = await req('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  // grok >= 1.0.41 requires `authenticate` before session/new|load (the loop's
+  // AcpSession does the same). Without it a session/load fails, the keepalive
+  // fell through to session/new and the agent silently lost its context.
+  const methods = (((init.result as { authMethods?: Array<{ id?: string }> } | undefined)?.authMethods) ?? [])
+    .map((m) => m?.id).filter((id): id is string => typeof id === 'string');
+  if (methods.length) {
+    const hasKey = !!(process.env['XAI_API_KEY'] || process.env['GROK_API_KEY']);
+    const methodId = (hasKey ? methods.find((m) => m.includes('api_key')) : undefined)
+      ?? methods.find((m) => m === 'cached_token' || m.includes('cached'));
+    if (methodId) { await req('authenticate', { methodId, _meta: { headless: true } }); }
+  }
   let sid: string | undefined = seed;
   if (sid) {
     const r = await req('session/load', { sessionId: sid, cwd, mcpServers: [] });

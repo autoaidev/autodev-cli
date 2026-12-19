@@ -48,6 +48,12 @@ export interface UserConfig {
    * 50; 0 disables) and `autoPrune` (default true). Read there, not here.
    */
   hookEvents?: { maxSizeMb?: number; autoPrune?: boolean };
+  /**
+   * grok backend recycle limits (providers/grok/recycle): `enabled` (default
+   * true), `maxRssMb` (1500), `maxAgeHours` (6), `maxTurns` (150); 0 disables a
+   * single limit. Read there, not here.
+   */
+  grokRecycle?: { enabled?: boolean; maxRssMb?: number; maxAgeHours?: number; maxTurns?: number };
 }
 
 /** Absolute path to the user login config (~/.autodev/config.json). */
@@ -75,6 +81,8 @@ export function loadUserConfig(): UserConfig {
         defaultModels: cleanModelMap(obj.defaultModels),
         hookEvents: obj.hookEvents && typeof obj.hookEvents === 'object' && !Array.isArray(obj.hookEvents)
           ? obj.hookEvents : undefined,
+        grokRecycle: obj.grokRecycle && typeof obj.grokRecycle === 'object' && !Array.isArray(obj.grokRecycle)
+          ? obj.grokRecycle : undefined,
       };
     }
   } catch { /* missing / unreadable / bad JSON → treat as unconfigured */ }

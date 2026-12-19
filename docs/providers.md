@@ -139,7 +139,12 @@ which the loop forwards to the office:
 - **Leader mode** (opt-in, `AUTODEV_GROK_LEADER=1`): a per-workspace grok leader daemon
   plus a keepalive client hold the session warm across loop restarts. Pids are in
   `.autodev/leader.json`; reap with `autodev leader-stop <root>`. If the leader can't start
-  (e.g. on Windows) the loop continues without it.
+  (e.g. on Windows) the loop continues without it and tries the leader again after 10
+  minutes (on Windows, where there is no socket transport, not again in that run).
+- **Recycling:** between turns the grok process (or leader + keepalive) is restarted when it
+  passes `grokRecycle.maxRssMb` (1500 MB), `maxAgeHours` (6) or `maxTurns` (150); the next
+  turn loads the same session. See [configuration](configuration.md#grok-process-recycling).
+  Leader clients left behind by an earlier loop are closed when a new client starts.
 - **Model:** `grokModel`; empty means no `-m`, so the account default applies.
 
 Gotchas:

@@ -620,6 +620,16 @@ export class WebSocketPoller {
 
     // ── VNC frames from pixel-office ─────────────────────────────────────────
 
+    // ── Restart from pixel-office (restart_agent for a non-deployer agent) ────
+    // Same as an office `/restart` command: restart the loop and recycle the
+    // provider process (grok) at a turn boundary. Ignored by CLIs < 1.10.7.
+
+    if (msgType === 'agent_restart') {
+      this._log('WS agent_restart — restarting the loop at the next turn boundary');
+      this._onCommand?.('/restart');
+      return;
+    }
+
     // ── MCP update from pixel-office ─────────────────────────────────────────
 
     if (msgType === 'mcp_update') {

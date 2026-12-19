@@ -494,6 +494,10 @@ export class AcpSession {
    *  in-flight — so the loop never treats the agent as idle mid-queue (Bug A). */
   isBusy(): boolean { return this._busy || this._inflight.size > 0; }
   isAlive(): boolean { return !!this.child && this.child.exitCode === null && !this.child.killed; }
+  /** Alive, starting up, or not started yet — i.e. NOT a session whose process
+   *  has died. A host must reuse such a session instead of building a second one
+   *  (a second one spawns a second process and orphans the first). */
+  isUsable(): boolean { return this.isAlive() || this._ready !== null || this._startCount === 0; }
 
   /** Spawn + initialize + session/new|load, once. Respawns transparently if dead. */
   async ensureReady(): Promise<void> {

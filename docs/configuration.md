@@ -147,6 +147,10 @@ no allowed senders, nothing is accepted.
 | `workspaceLegacyRoots` | desktop app | Older roots still searched for existing offices; never used for new ones |
 | `hookEvents.maxSizeMb` | `config set --user`, by hand | Cap per `hooks-events*.jsonl` file, in MB. Default `50`; `0` disables pruning |
 | `hookEvents.autoPrune` | `config set --user`, by hand | `false` disables pruning. Default `true` |
+| `grokRecycle.enabled` | `config set --user`, by hand | `false` turns off grok process recycling. Default `true` |
+| `grokRecycle.maxRssMb` | `config set --user`, by hand | Recycle when the grok process tree uses more memory (MB). Default `1500`; `0` = no memory limit |
+| `grokRecycle.maxAgeHours` | `config set --user`, by hand | Recycle a grok process older than this. Default `6`; `0` = no age limit |
+| `grokRecycle.maxTurns` | `config set --user`, by hand | Recycle after this many turns. Default `150`; `0` = no turn limit |
 
 The CLI reads `workspaceRoot` and `workspaceLegacyRoots` but never writes them. `login`
 and `defaults` keep keys they don't own. `autodev config --user` prints this file with
@@ -162,6 +166,28 @@ and `defaults` keep keys they don't own. `autodev config --user` prints this fil
   "workspaceLegacyRoots": ["/home/me/old-agents"]
 }
 ```
+
+### Grok process recycling
+
+One grok process serves an agent for many turns (in leader mode: the leader daemon and
+its keepalive). Its memory grows inside grok: a busy agent reached 3.7 GB after about 28
+hours. So after each turn, never during one, AutoDev checks it. When the process tree uses
+more than `grokRecycle.maxRssMb` (default 1500 MB), is older than `grokRecycle.maxAgeHours`
+(6), or has served `grokRecycle.maxTurns` turns (150), AutoDev stops it. The next turn
+starts a new process and loads the same session, so the agent keeps its context. Each
+recycle is logged and posted to the office feed. Memory is read from `/proc` on Linux and
+with one `ps` call on macOS; on Windows it is not measured, so only age and turns apply.
+The office status line shows the memory as "RAM 1.2 GB" (amber from 80% of the limit, red
+above it).
+
+```bash
+autodev config set grokRecycle.maxRssMb 2500 --user
+autodev config set grokRecycle.enabled false --user   # never recycle
+export AUTODEV_GROK_RECYCLE=off                       # per process
+```
+
+An office `restart_agent` (or a `/restart` message) also recycles the grok process: at
+once if the agent is idle, otherwise when the current turn ends.
 
 ### Hook event log size
 
@@ -243,7 +269,9 @@ without the marker is refused.
 | `XAI_API_KEY`, `GROK_API_KEY` | | API-key auth (otherwise grok's cached login) |
 | `GROK_MCP_STARTUP_TIMEOUT_SECS` | from `mcpStartupTimeoutSec` | Kept if you already set it |
 | `AUTODEV_GROK_LEADER` | off | `1`/`true`/`on`/`yes` enables the always-warm leader daemon |
-| `AUTODEV_GROK_LEADER_SOCKET_MS`, `AUTODEV_GROK_LEADER_KEEPALIVE_MS` | 30 s | Leader startup timeouts |
+| `AUTODEV_GROK_LEADER_SOCKET_MS`, `AUTODEV_GROK_LEADER_KEEPALIVE_MS` | 30 s, 120 s | Leader startup timeouts. After a failed start the loop uses the non-leader path and tries the leader again 10 minutes later |
+| `AUTODEV_GROK_RECYCLE` | on | `off`/`0` disables grok process recycling; overrides `grokRecycle.enabled` |
+| `AUTODEV_GROK_RECYCLE_RSS_MB`, `AUTODEV_GROK_RECYCLE_AGE_H`, `AUTODEV_GROK_RECYCLE_TURNS` | 1500, 6, 150 | Recycle limits; override `grokRecycle.*`. `0` disables one limit |
 | `GROK_TMUX_LAUNCH_SPACING_MS` | 10 s | Minimum gap between tmux grok launches |
 | `AUTODEV_GROK_MAX_RUN_MS` | 20 min | Max headless turn length |
 | `AUTODEV_GROK_RESUME_MAX_FAILS` | `3` | Failed resumes before one stateless turn |

@@ -60,7 +60,9 @@ import { GrokAcpSession } from './GrokAcpSession';
 import { AcpSession } from '../acp/AcpSession';
 import type { AcpHostHooks } from './GrokAcpSession';
 import type { ProviderId } from '../../providers';
-import { leaderModeEnabled, ensureLeader, stopLeader } from './leader';
+import { leaderModeEnabled, ensureLeader, stopLeader, readLeaderInfo, isPidAlive, leaderSocketPath, leaderRetryDelayMs } from './leader';
+import type { LeaderFailureKind } from './leader';
+import { currentRecycleLimits, decideRecycle, processTreeRssMb, listProcsLinux, selectStrayLeaderClients } from './recycle';
 import { resolveGrokBin } from '../../core/binDetect';
 
 // ---------------------------------------------------------------------------
@@ -154,7 +156,15 @@ type GrokPersistentProviderId = 'grok-cli' | 'grok-tui' | 'grok-acp';
  *  leader every turn (no retry-churn) and quietly use the non-leader ACP path for
  *  the rest of the run. Cleared by `recoverLeaderPoison` so a deliberate reap can
  *  try a fresh leader again. */
-const _leaderUnavailable = new Set<string>();
+const _leaderUnavailable = new Map<string, number>(); // root → retry-at epoch ms (Infinity = not this run)
+
+/** Is the leader marked unavailable for `root` right now? Expired marks clear. */
+function leaderUnavailable(root: string, now = Date.now()): boolean {
+  const until = _leaderUnavailable.get(root);
+  if (until === undefined) { return false; }
+  if (now >= until) { _leaderUnavailable.delete(root); return false; }
+  return true;
+}
 
 /** Cached probe: does this grok build expose `agent stdio` (the ACP transport)? */
 let _grokAgentStdioSupported: boolean | null = null;
@@ -2117,6 +2127,11 @@ export function sendGrokCliPrompt(
 function makeAcpHooks(root: string, log: (msg: string) => void): AcpHostHooks {
   return {
     emitHook: (name, extra) => {
+      // Office memory signal: at most once a minute (and on every turn end) carry
+      // the backend's RSS on the event as `usage.rssMb` (+ the recycle limit), so
+      // the office status line can show "RAM 1.2 GB" per agent.
+      const mem = backendMemoryUsage(root, name === 'Stop' || name === 'StopFailure');
+      if (mem) { extra = { ...extra, usage: { ...(extra['usage'] as Record<string, unknown> | undefined ?? {}), ...mem } }; }
       if ((name === 'Notification' || name === 'AgentThought') && typeof extra['message'] === 'string') {
         // AgentThought (opt-in reasoning) gets the same redaction; its cap is the
         // AcpSession force-flush size rather than the narration line cap.
@@ -2163,16 +2178,76 @@ function getOrCreateAcpSession(
  * established — this returns the existing non-leader session UNCHANGED. Async
  * because ensuring the leader spawns detached processes on a cold start.
  */
-async function ensureAcpSession(
+/** In-flight ensureAcpSession per root. Every concurrent caller (the turn and
+ *  each queued durable steer drained at a boundary) shares ONE ensure, so they
+ *  all get the SAME session. Without it N queued steers after a restart each
+ *  built their own leader client in the same second; only the last one stayed
+ *  in `_acpSessions` and the rest lived on, attached to the leader, for good. */
+const _ensureInflight = new Map<string, Promise<GrokAcpSession>>();
+
+function ensureAcpSession(
   root: string, providerId: GrokPersistentProviderId, model: string | undefined, log: (msg: string) => void,
   resolvedSessionId: string | undefined,
 ): Promise<GrokAcpSession> {
-  if (leaderModeEnabled() && !_leaderUnavailable.has(root)) {
+  const inflight = _ensureInflight.get(root);
+  if (inflight) { return inflight; }
+  const p = ensureAcpSessionOnce(root, providerId, model, log, resolvedSessionId)
+    .finally(() => { if (_ensureInflight.get(root) === p) { _ensureInflight.delete(root); } });
+  _ensureInflight.set(root, p);
+  return p;
+}
+
+/** Drop the held session for `root`: reap the client's whole tree, then close. */
+function dropAcpSession(root: string): void {
+  const s = _acpSessions.get(root);
+  if (!s) { return; }
+  if (s.pid) { try { killProcessTree(s.pid); } catch { /* ignore */ } }
+  try { s.close(); } catch { /* ignore */ }
+  _acpSessions.delete(root);
+}
+
+/**
+ * Kill leader clients of THIS agent's socket that nothing owns any more: left by
+ * an earlier loop process, or by the pre-1.10.7 concurrent-ensure bug. Linux
+ * only (/proc); same uid only; matched by this agent's own socket path; never
+ * the live keepalive's client and never a session this process holds. By pid —
+ * never `pkill -f`.
+ */
+function sweepStrayLeaderClients(root: string, keepalivePid: number | undefined, log: (msg: string) => void): void {
+  if (process.platform !== 'linux' || typeof process.getuid !== 'function') { return; }
+  try {
+    const socket = leaderSocketPath(root);
+    const keep = new Set<number>();
+    for (const s of _acpSessions.values()) { if (s.pid) { keep.add(s.pid); } }
+    const keepParents = new Set<number>(keepalivePid ? [keepalivePid] : []);
+    const stray = selectStrayLeaderClients(listProcsLinux(), socket, { uid: process.getuid(), keep, keepParents });
+    for (const pid of stray) { try { killProcessTree(pid); } catch { /* ignore */ } }
+    if (stray.length) { log(`grok leader: closed ${stray.length} leftover client process(es) of this agent (pids ${stray.join(', ')})`); }
+  } catch { /* best effort */ }
+}
+
+async function ensureAcpSessionOnce(
+  root: string, providerId: GrokPersistentProviderId, model: string | undefined, log: (msg: string) => void,
+  resolvedSessionId: string | undefined,
+): Promise<GrokAcpSession> {
+  // A recycle asked for while a turn was running (office restart) runs here, at
+  // the next boundary, before any session is reused.
+  if (_recycleRequested.has(root)) { maybeRecycleBackend(root, log); }
+  if (leaderModeEnabled() && !leaderUnavailable(root)) {
     const cached = _acpSessions.get(root);
-    if (cached && cached.isAlive()) { return cached; }
-    if (cached) { try { cached.close(); } catch { /* ignore */ } _acpSessions.delete(root); }
-    const info = await ensureLeader({ root, bin: GROK_BIN, providerId, model, log });
+    // Reuse a usable LEADER client; a non-leader session left from a fallback
+    // window is reused only while it is mid-turn (switch back at a boundary).
+    if (cached && cached.isUsable() && (cached.attachMode || cached.isBusy())) { return cached; }
+    // The held client died (or is a fallback session): reap it before a new one.
+    if (cached) { dropAcpSession(root); }
+    let failure: LeaderFailureKind = 'spawn';
+    const info = await ensureLeader({ root, bin: GROK_BIN, providerId, model, log, onFailure: (k) => { failure = k; } });
     if (info) {
+      const again = _acpSessions.get(root);
+      if (again && again.isUsable()) { return again; }
+      // Loop start (first ensure for this root in this process) and every new
+      // client: close leftover clients of this agent's leader first.
+      sweepStrayLeaderClients(root, info.keepalivePid, log);
       const sess = new GrokAcpSession({
         root, model, bin: GROK_BIN, hooks: makeAcpHooks(root, log),
         initialSessionId: info.sessionId, leaderSocket: info.socket, attachWithoutLoad: true,
@@ -2185,9 +2260,16 @@ async function ensureAcpSession(
     // then fall through — ONCE, quietly — to the non-leader ACP path, which still
     // resumes context via a quiet session/load. On Windows this is the expected
     // steady state until grok exposes a cross-platform leader transport.
-    _leaderUnavailable.add(root);
-    log('grok leader: backend unavailable — using the non-leader ACP path for the rest of this run (will not retry the leader; set AUTODEV_GROK_LEADER_SOCKET_MS to extend the socket wait)');
+    const delay = leaderRetryDelayMs(failure);
+    _leaderUnavailable.set(root, Date.now() + delay);
+    log(Number.isFinite(delay)
+      ? `grok leader: backend unavailable (${failure}) — using the non-leader ACP path, will try the leader again in ${Math.round(delay / 60_000)} min (AUTODEV_GROK_LEADER_SOCKET_MS / AUTODEV_GROK_LEADER_KEEPALIVE_MS extend the waits)`
+      : 'grok leader: backend unavailable (no socket transport on this platform) — using the non-leader ACP path for the rest of this run');
   }
+  // Leaving leader mode (unavailable / retry window): a held leader client must
+  // not be reused as if it were a non-leader session.
+  const held = _acpSessions.get(root);
+  if (held && held.attachMode) { dropAcpSession(root); }
   return getOrCreateAcpSession(root, providerId, model, log, resolvedSessionId);
 }
 
@@ -2198,15 +2280,132 @@ async function ensureAcpSession(
  * re-ensures a FRESH leader with session/new.
  */
 function recoverLeaderPoison(root: string, providerId: GrokPersistentProviderId, log: (msg: string) => void): void {
+  // Thin client first, then the leader (a client outliving its leader can start
+  // a replacement default leader).
+  dropAcpSession(root);
   try { stopLeader(root, log); } catch { /* ignore */ }
   try { clearSessionId(root, providerId); } catch { /* ignore */ }
   _leaderUnavailable.delete(root); // a deliberate reap → allow one fresh leader spawn
-  const s = _acpSessions.get(root);
-  if (s) {
-    if (s.pid) { try { killProcessTree(s.pid); } catch { /* ignore */ } }
-    try { s.close(); } catch { /* ignore */ }
-    _acpSessions.delete(root);
+}
+
+// ---------------------------------------------------------------------------
+// RECYCLE (1.10.7): the long-lived grok backend grows inside the grok binary
+// (3.7 GB after ~28 h for a busy leader). Between turns only, check it against
+// the limits in ./recycle and, when one is crossed, stop it; the next turn starts
+// a fresh process and restores the session through the normal resume path
+// (session/load — in leader mode via the keepalive's seeded session/load).
+// ---------------------------------------------------------------------------
+
+/** Per-root backend bookkeeping: which process (key), since when, turns served. */
+const _backendStats = new Map<string, { key: string; bornAt: number; turns: number }>();
+/** Roots with a pending explicit restart (office restart_agent / `/restart`). */
+const _recycleRequested = new Set<string>();
+/** Last RSS reading per root (shared by the office signal + the recycle check). */
+const _lastRss = new Map<string, { at: number; mb: number | null }>();
+const RSS_SIGNAL_EVERY_MS = 60_000;
+
+interface BackendIdentity { key: string; pids: Array<number | undefined>; bornAt: number; leader: boolean }
+
+/** The grok backend currently serving `root`, or null when none is running. */
+function backendIdentity(root: string): BackendIdentity | null {
+  const sess = _acpSessions.get(root);
+  const prev = _backendStats.get(root);
+  if (sess?.attachMode || (!sess && leaderModeEnabled())) {
+    const info = readLeaderInfo(root);
+    if (info && isPidAlive(info.pid)) {
+      const key = `leader:${info.pid}`;
+      const born = Date.parse(info.startedAt);
+      return { key, pids: [info.pid, info.keepalivePid, sess?.pid], bornAt: Number.isFinite(born) ? born : (prev?.key === key ? prev.bornAt : Date.now()), leader: true };
+    }
   }
+  if (sess && sess.isAlive() && sess.pid) {
+    const key = `acp:${sess.pid}`;
+    return { key, pids: [sess.pid], bornAt: prev?.key === key ? prev.bornAt : Date.now(), leader: false };
+  }
+  return null;
+}
+
+function backendRssMb(root: string, id: BackendIdentity, maxAgeMs: number): number | null {
+  const now = Date.now();
+  const c = _lastRss.get(root);
+  if (c && now - c.at < maxAgeMs) { return c.mb; }
+  const mb = processTreeRssMb(id.pids);
+  _lastRss.set(root, { at: now, mb });
+  return mb;
+}
+
+/** `{ rssMb, rssLimitMb }` for the office status line, at most once a minute
+ *  (or `force`, at a turn end); null when not due / not measurable. */
+function backendMemoryUsage(root: string, force: boolean): Record<string, number> | null {
+  try {
+    const c = _lastRss.get(root);
+    if (!force && c && Date.now() - c.at < RSS_SIGNAL_EVERY_MS) { return null; }
+    const id = backendIdentity(root);
+    if (!id) { return null; }
+    const mb = backendRssMb(root, id, force ? 2_000 : 0);
+    if (mb === null) { return null; }
+    const lim = currentRecycleLimits();
+    const out: Record<string, number> = { rssMb: Math.round(mb) };
+    if (lim.enabled && lim.maxRssMb > 0) { out['rssLimitMb'] = lim.maxRssMb; }
+    return out;
+  } catch { return null; }
+}
+
+/**
+ * Check the backend for `root` and recycle it if a limit is crossed (or a
+ * restart was requested). `countTurn` at a turn end; `busy` = a turn or a queued
+ * steer is still running (then nothing happens — never mid-turn). Returns true
+ * when it recycled. Never throws.
+ */
+function maybeRecycleBackend(root: string, log: (msg: string) => void, opts: { countTurn?: boolean; busy?: boolean } = {}): boolean {
+  try {
+    const requested = _recycleRequested.has(root);
+    const id = backendIdentity(root);
+    if (!id) { if (requested && !opts.busy) { _recycleRequested.delete(root); } return false; }
+    let st = _backendStats.get(root);
+    if (!st || st.key !== id.key) { st = { key: id.key, bornAt: id.bornAt, turns: 0 }; _backendStats.set(root, st); }
+    if (opts.countTurn) { st.turns++; }
+    const limits = currentRecycleLimits();
+    const busy = !!opts.busy || !!_acpSessions.get(root)?.isBusy();
+    if (busy) { return false; }
+    const rssMb = (limits.enabled && limits.maxRssMb > 0) || requested ? backendRssMb(root, id, 2_000) : null;
+    const verdict = decideRecycle({ rssMb, ageMs: Date.now() - st.bornAt, turns: st.turns, busy, requested }, limits);
+    if (!verdict.recycle) { return false; }
+    const what = id.leader ? 'leader backend' : 'process';
+    const mem = rssMb !== null ? `, ${Math.round(rssMb)} MB` : '';
+    // Client FIRST, then the leader: a leader client that sees its leader die
+    // can start a replacement default leader before it is killed.
+    dropAcpSession(root);
+    if (id.leader) { try { stopLeader(root, log); } catch { /* ignore */ } }
+    _backendStats.delete(root);
+    _lastRss.delete(root);
+    _recycleRequested.delete(root);
+    const msg = `♻️ Recycled the grok ${what} (${verdict.reason}; ${st.turns} turns${mem}) — the session is restored on the next turn`;
+    log(msg);
+    _emitGrokHook(root, 'Notification', { message: msg, title: 'grok recycled' });
+    return true;
+  } catch (err) {
+    log(`grok recycle: check failed (${(err as Error)?.message ?? err})`);
+    return false;
+  }
+}
+
+/**
+ * Ask for the grok backend of `root` to be restarted (office restart_agent /
+ * `/restart`). Idle → now; mid-turn → at the end of the turn (never mid-turn).
+ * The session is restored on the next turn.
+ */
+export function requestGrokRecycle(root: string, log: (msg: string) => void): 'now' | 'queued' | 'none' {
+  _recycleRequested.add(root);
+  const busy = _busyRoots.has(root) || !!_acpSessions.get(root)?.isBusy() || _ensureInflight.has(root);
+  if (busy) { log('♻️ grok: restart requested — the process is recycled when the current turn ends'); return 'queued'; }
+  return maybeRecycleBackend(root, log) ? 'now' : 'none';
+}
+
+/** Test seam: the pure parts live in ./recycle; this exposes the per-root state. */
+export function __grokRecycleStateForTest(root: string): { turns: number; key?: string; requested: boolean } {
+  const st = _backendStats.get(root);
+  return { turns: st?.turns ?? 0, key: st?.key, requested: _recycleRequested.has(root) };
 }
 
 /**
@@ -2334,6 +2533,10 @@ export function sendGrokAcpPrompt(
     // A turn WE cancelled (cancelGrokTurn → AcpSession.cancelTurn) reports the
     // CANCELLED_EXIT_CODE; AcpSession already emitted Stop{stop_reason:'cancelled'}.
     const code = (res.stopReason === 'cancelled' && _cancelRequested.has(root)) ? CANCELLED_EXIT_CODE : (res.clean ? 0 : 1);
+    // Turn boundary: recycle a bloated / old backend BEFORE the loop sees the exit
+    // file, so the next turn (or a steer drained at this boundary) starts fresh.
+    // A steer still queued inside grok keeps it busy → checked again next turn.
+    maybeRecycleBackend(root, log, { countTurn: true });
     try { fs.writeFileSync(exitFile, `${code}\n`, 'utf8'); } catch { /* ignore */ }
     _busyRoots.delete(root);
   })();

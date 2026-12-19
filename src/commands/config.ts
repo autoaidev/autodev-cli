@@ -10,6 +10,7 @@ import { coerceSettingValue } from '../core/settingsCoerce';
 import { PROVIDERS } from '../providers';
 import { loadUserConfig, updateUserConfig, userConfigPath } from '../core/userConfig';
 import { HOOK_EVENTS_DEFAULT_MAX_MB } from '../core/hookEventsPrune';
+import { RECYCLE_DEFAULTS } from '../providers/grok/recycle';
 
 function configPath(cwd: string): string {
   // Read path: prefer the canonical .autodev/settings.json, fall back to the
@@ -44,6 +45,12 @@ function saveSettings(cwd: string, settings: AutodevSettings, setKey?: string): 
 const USER_SET_KEYS: Record<string, unknown> = {
   'hookEvents.maxSizeMb': HOOK_EVENTS_DEFAULT_MAX_MB,
   'hookEvents.autoPrune': true,
+  // grok process recycle (providers/grok/recycle.ts): 0 disables one limit,
+  // enabled=false disables recycling.
+  'grokRecycle.enabled': RECYCLE_DEFAULTS.enabled,
+  'grokRecycle.maxRssMb': RECYCLE_DEFAULTS.maxRssMb,
+  'grokRecycle.maxAgeHours': RECYCLE_DEFAULTS.maxAgeHours,
+  'grokRecycle.maxTurns': RECYCLE_DEFAULTS.maxTurns,
 };
 
 function setUserKey(key: string, value: string): void {
@@ -55,6 +62,7 @@ function setUserKey(key: string, value: string): void {
   const res = coerceSettingValue(value, USER_SET_KEYS[key]);
   if (!res.ok) { log.error(`Invalid value for "${key}": ${res.error}`); process.exit(1); return; }
   if (key === 'hookEvents.maxSizeMb' && (res.value as number) < 0) { log.error('hookEvents.maxSizeMb must be >= 0 (0 disables pruning)'); process.exit(1); return; }
+  if (key.startsWith('grokRecycle.max') && (res.value as number) < 0) { log.error(`${key} must be >= 0 (0 disables that limit)`); process.exit(1); return; }
   const [top, sub] = key.split('.');
   const cur = loadUserConfigRaw()[top];
   const obj = { ...(cur && typeof cur === 'object' && !Array.isArray(cur) ? cur as Record<string, unknown> : {}), [sub]: res.value };

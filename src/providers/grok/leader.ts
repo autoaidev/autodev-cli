@@ -147,10 +147,29 @@ export function leaderSocketWaitMs(env: NodeJS.ProcessEnv = process.env): number
 }
 
 /** Env-tunable wait (ms) for the keepalive client to establish/session-load a warm
- *  session. Env: AUTODEV_GROK_LEADER_KEEPALIVE_MS (default 30s). */
+ *  session. Env: AUTODEV_GROK_LEADER_KEEPALIVE_MS. Default 120s (was 30s): the
+ *  keepalive's session/load of a long session (hundreds of turns) on a loaded box
+ *  — e.g. six agents cold-starting together after a reboot — took longer than
+ *  30s, and that one timeout dropped the agent to `--no-leader` for the whole run. */
 export function leaderKeepaliveWaitMs(env: NodeJS.ProcessEnv = process.env): number {
   const n = Number.parseInt(String(env['AUTODEV_GROK_LEADER_KEEPALIVE_MS'] ?? ''), 10);
-  return Number.isFinite(n) && n > 0 ? n : 30_000;
+  return Number.isFinite(n) && n > 0 ? n : 120_000;
+}
+
+/** Why ensureLeader gave up: the socket never appeared (no usable AF_UNIX
+ *  transport — the Windows case), or spawning / the keepalive session failed. */
+export type LeaderFailureKind = 'socket' | 'spawn' | 'keepalive';
+
+/**
+ * How long to stay on the non-leader path after a failed leader start before
+ * trying the leader again. PURE. A missing socket on Windows is structural (grok
+ * has no other transport) → not again this run; everything else is usually
+ * transient (slow cold start, auth not ready yet after a reboot) → retry after
+ * 10 min instead of staying `--no-leader` until the loop restarts.
+ */
+export function leaderRetryDelayMs(kind: LeaderFailureKind, platform: NodeJS.Platform = process.platform): number {
+  if (kind === 'socket' && platform === 'win32') { return Number.POSITIVE_INFINITY; }
+  return 10 * 60_000;
 }
 
 /** Best-effort tail of the leader's stderr log — surfaced in the failure log so a
@@ -186,6 +205,8 @@ export interface EnsureLeaderOpts {
   providerId: ProviderId;
   model?: string;
   log: (msg: string) => void;
+  /** Called once with the failure kind when null is returned. */
+  onFailure?: (kind: LeaderFailureKind) => void;
 }
 
 /**
@@ -196,7 +217,9 @@ export interface EnsureLeaderOpts {
  * non-leader ACP path). Never throws.
  */
 export async function ensureLeader(opts: EnsureLeaderOpts): Promise<LeaderInfo | null> {
-  const { root, bin, providerId, model, log } = opts;
+  const { root, bin, providerId, model } = opts;
+  const log = opts.log;
+  const fail = (kind: LeaderFailureKind): null => { try { opts.onFailure?.(kind); } catch { /* ignore */ } return null; };
   const existing = readLeaderInfo(root);
   if (existing && leaderHealthy(existing)) {
     log(`grok leader: adopting live backend (leader=${existing.pid} keepalive=${existing.keepalivePid ?? '?'} sid=${(existing.sessionId ?? '').slice(0, 8)}…)`);
@@ -222,10 +245,10 @@ export async function ensureLeader(opts: EnsureLeaderOpts): Promise<LeaderInfo |
       stdio: ['ignore', 'ignore', leaderErrFd],
       env: { ...process.env, TERM: process.env['TERM'] || 'xterm-256color' },
     });
-  } catch (err) { log(`grok leader: spawn failed (${(err as Error)?.message ?? err})`); return null; }
+  } catch (err) { log(`grok leader: spawn failed (${(err as Error)?.message ?? err})`); return fail('spawn'); }
   leaderChild.unref();
   const leaderPid = leaderChild.pid;
-  if (!leaderPid) { log('grok leader: no pid after spawn'); return null; }
+  if (!leaderPid) { log('grok leader: no pid after spawn'); return fail('spawn'); }
   const sockWaitMs = leaderSocketWaitMs();
   const sockOk = await waitUntil(() => { try { return fs.existsSync(socket); } catch { return false; } }, sockWaitMs);
   if (!sockOk) {
@@ -239,7 +262,7 @@ export async function ensureLeader(opts: EnsureLeaderOpts): Promise<LeaderInfo |
     const err = tailErr(root);
     log(`grok leader: socket never appeared after ${Math.round(sockWaitMs / 1000)}s at ${socket} (leader pid ${leaderPid} ${stillAlive ? 'still running' : 'already exited'}${err ? `; stderr: ${err}` : '; no stderr'}) — reaping`);
     try { killProcessTree(leaderPid); } catch { /* ignore */ }
-    return null;
+    return fail('socket');
   }
 
   // 2) Spawn the KEEPALIVE client, detached — it holds the session warm. Seed it
@@ -257,18 +280,21 @@ export async function ensureLeader(opts: EnsureLeaderOpts): Promise<LeaderInfo |
       // node (no window) — the inverse of the app's ELECTRON_RUN_AS_NODE trap.
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', TERM: process.env['TERM'] || 'xterm-256color' },
     });
-  } catch (err) { log(`grok leader: keepalive spawn failed (${(err as Error)?.message ?? err})`); try { killProcessTree(leaderPid); } catch { /* ignore */ } return null; }
+  } catch (err) { log(`grok leader: keepalive spawn failed (${(err as Error)?.message ?? err})`); try { killProcessTree(leaderPid); } catch { /* ignore */ } return fail('spawn'); }
   kaChild.unref();
   const keepalivePid = kaChild.pid;
   const kaWaitMs = leaderKeepaliveWaitMs();
-  const gotSid = await waitUntil(() => readSidFile(sidFile) !== null, kaWaitMs);
+  // Stop waiting as soon as the keepalive (or the leader) has died — it exits on
+  // an auth / session failure, and waiting out the full window helps nobody.
+  const gotSid = await waitUntil(() => readSidFile(sidFile) !== null || !isPidAlive(keepalivePid) || !isPidAlive(leaderPid), kaWaitMs)
+    && readSidFile(sidFile) !== null;
   const sessionId = readSidFile(sidFile) || undefined;
   if (!keepalivePid || !gotSid || !sessionId) {
     const err = tailErr(root);
     log(`grok leader: keepalive failed to establish a session within ${Math.round(kaWaitMs / 1000)}s (keepalive pid ${keepalivePid ?? 'none'}${err ? `; leader stderr: ${err}` : ''}) — reaping`);
     if (keepalivePid) { try { killProcessTree(keepalivePid); } catch { /* ignore */ } }
     try { killProcessTree(leaderPid); } catch { /* ignore */ }
-    return null;
+    return fail('keepalive');
   }
 
   const info: LeaderInfo = { pid: leaderPid, socket, startedAt: new Date().toISOString(), keepalivePid, sessionId, root };

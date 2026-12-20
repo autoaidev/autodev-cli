@@ -199,13 +199,15 @@ autodev config set customProfileRefs docs/style.md,docs/api.md   # ["docs/style.
 autodev config set hookEvents.maxSizeMb 100 --user   # ~/.autodev/config.json
 autodev config set hookEvents.autoPrune off --user   # never prune hook logs
 autodev config set grokRecycle.maxRssMb 2500 --user  # recycle grok above 2.5 GB
+autodev config set grokTraceUpload true --user       # let grok upload session traces to xAI
 ```
 
 - `config set <key> <value> --user`: write a key in `~/.autodev/config.json` instead.
   Keys: `hookEvents.maxSizeMb` (number, `0` disables pruning), `hookEvents.autoPrune`
-  (boolean), `grokRecycle.enabled` (boolean) and `grokRecycle.maxRssMb` /
-  `grokRecycle.maxAgeHours` / `grokRecycle.maxTurns` (numbers, `0` disables that limit).
-  Other keys in the file are kept.
+  (boolean), `grokRecycle.enabled` (boolean), `grokRecycle.maxRssMb` /
+  `grokRecycle.maxAgeHours` / `grokRecycle.maxTurns` / `grokRecycle.hardMaxMb` (numbers,
+  `0` disables that limit) and `grokTraceUpload` (boolean, default `false`). Other keys in
+  the file are kept.
 
 - `config set <key> <value> [path]`: the key must exist in the settings schema; an unknown
   key exits 1. The value is parsed by the type of the key's default:

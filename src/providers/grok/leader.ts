@@ -39,7 +39,9 @@ import * as os from 'os';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import * as child_process from 'child_process';
-import { killProcessTree } from '../../core/killProcessTree';
+import { killProcessTree, terminateProcessTree, grokKillGraceMs } from '../../core/killProcessTree';
+import { listProcsLinux, selectStrayLeaderClients } from './recycle';
+import { grokSpawnEnv, currentGrokTracePolicy, processHasTraceUploadOff, purgeGrokUploadQueue, applyGrokTracePolicyToProcess } from './tracePolicy';
 import { getSessionId, saveSessionId, autodevDir } from '../../sessionState';
 import type { ProviderId } from '../../providers';
 
@@ -221,7 +223,15 @@ export async function ensureLeader(opts: EnsureLeaderOpts): Promise<LeaderInfo |
   const log = opts.log;
   const fail = (kind: LeaderFailureKind): null => { try { opts.onFailure?.(kind); } catch { /* ignore */ } return null; };
   const existing = readLeaderInfo(root);
-  if (existing && leaderHealthy(existing)) {
+  const tracePolicy = (() => { try { return applyGrokTracePolicyToProcess(); } catch { return currentGrokTracePolicy(); } })();
+  // A live leader started before 1.10.9 (or while the user had opted in) still
+  // uploads a full session trace after every step. Uploads are off now → restart
+  // it once with the right env (Linux: read from /proc/<pid>/environ).
+  if (existing && leaderHealthy(existing) && !tracePolicy.upload && tracePolicy.source !== 'grok-env'
+    && processHasTraceUploadOff(existing.pid) === false) {
+    log(`grok leader: the running backend (leader=${existing.pid}) still uploads session traces to xAI — restarting it with uploads off (the session is restored)`);
+    await stopLeaderGraceful(root, log);
+  } else if (existing && leaderHealthy(existing)) {
     log(`grok leader: adopting live backend (leader=${existing.pid} keepalive=${existing.keepalivePid ?? '?'} sid=${(existing.sessionId ?? '').slice(0, 8)}…)`);
     return existing;
   }
@@ -233,6 +243,11 @@ export async function ensureLeader(opts: EnsureLeaderOpts): Promise<LeaderInfo |
 
   const socket = leaderSocketPath(root);
   try { fs.unlinkSync(socket); } catch { /* no stale socket */ }
+  // Uploads off → drop the stale upload queue before the new leader starts.
+  if (!tracePolicy.upload) {
+    const r = purgeGrokUploadQueue();
+    if (r.files) { log(`grok leader: removed ${r.files} queued trace upload(s) (${(r.bytes / 1048576).toFixed(1)} MB)`); }
+  }
   autodevDir(root);
 
   // 1) Spawn the LEADER daemon, detached.
@@ -243,7 +258,8 @@ export async function ensureLeader(opts: EnsureLeaderOpts): Promise<LeaderInfo |
     leaderChild = child_process.spawn(bin, leaderArgs, {
       cwd: root, detached: true,
       stdio: ['ignore', 'ignore', leaderErrFd],
-      env: { ...process.env, TERM: process.env['TERM'] || 'xterm-256color' },
+      // The LEADER is the process that uploads traces: it must get the policy.
+      env: grokSpawnEnv({ TERM: process.env['TERM'] || 'xterm-256color' }),
     });
   } catch (err) { log(`grok leader: spawn failed (${(err as Error)?.message ?? err})`); return fail('spawn'); }
   leaderChild.unref();
@@ -278,7 +294,7 @@ export async function ensureLeader(opts: EnsureLeaderOpts): Promise<LeaderInfo |
       cwd: root, detached: true, stdio: 'ignore',
       // ELECTRON_RUN_AS_NODE so an Electron-bundled CLI runs the keepalive as pure
       // node (no window) — the inverse of the app's ELECTRON_RUN_AS_NODE trap.
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', TERM: process.env['TERM'] || 'xterm-256color' },
+      env: grokSpawnEnv({ ELECTRON_RUN_AS_NODE: '1', TERM: process.env['TERM'] || 'xterm-256color' }),
     });
   } catch (err) { log(`grok leader: keepalive spawn failed (${(err as Error)?.message ?? err})`); try { killProcessTree(leaderPid); } catch { /* ignore */ } return fail('spawn'); }
   kaChild.unref();
@@ -322,5 +338,51 @@ export function stopLeader(root: string, log: (msg: string) => void): boolean {
   try { fs.unlinkSync(leaderSidPath(root)); } catch { /* ignore */ }
   removeLeaderInfo(root);
   log(killed ? `leader-stop: reaped grok leader backend for ${root}` : `leader-stop: no live grok leader for ${root}`);
+  return killed;
+}
+
+/**
+ * Kill every leader CLIENT of `socket` owned by this uid (Linux /proc), except
+ * pids in `keep`. Clients go BEFORE their leader: a client that sees its leader
+ * die can start a replacement default leader. By pid, never `pkill -f`.
+ */
+export function killLeaderClients(socket: string, keep: Set<number> = new Set()): number[] {
+  if (process.platform !== 'linux' || typeof process.getuid !== 'function') { return []; }
+  try {
+    const pids = selectStrayLeaderClients(listProcsLinux(), socket, { uid: process.getuid(), keep });
+    for (const pid of pids) { try { killProcessTree(pid); } catch { /* ignore */ } }
+    return pids;
+  } catch { return []; }
+}
+
+/**
+ * GRACEFUL leader stop (recycle / restart / `autodev leader-stop`): close this
+ * agent's leader clients, then SIGTERM the keepalive and the leader trees and
+ * SIGKILL whatever is still alive after the grace (default 8 s,
+ * AUTODEV_GROK_KILL_GRACE_MS). Cleans up the socket / sid / json like
+ * stopLeader. Resolves whether anything was reaped. Never throws.
+ */
+export async function stopLeaderGraceful(root: string, log: (msg: string) => void, opts: { graceMs?: number } = {}): Promise<boolean> {
+  const info = readLeaderInfo(root);
+  const graceMs = opts.graceMs ?? grokKillGraceMs();
+  let killed = false;
+  const socket = info?.socket || leaderSocketPath(root);
+  const t0 = Date.now();
+  try {
+    const clients = killLeaderClients(socket);
+    if (clients.length) { killed = true; }
+    const escalated: number[] = [];
+    const onEscalate = (s: number[]): void => { escalated.push(...s); };
+    const jobs: Array<Promise<boolean>> = [];
+    if (info?.keepalivePid && isPidAlive(info.keepalivePid)) { killed = true; jobs.push(terminateProcessTree(info.keepalivePid, { graceMs: Math.min(graceMs, 2000), onEscalate })); }
+    if (info?.pid && isPidAlive(info.pid)) { killed = true; jobs.push(terminateProcessTree(info.pid, { graceMs, onEscalate })); }
+    await Promise.all(jobs);
+    if (escalated.length) { log(`grok leader: SIGKILLed ${escalated.length} process(es) still alive ${Math.round(graceMs / 1000)}s after SIGTERM (pids ${escalated.join(', ')})`); }
+  } catch { /* best effort */ }
+  try { if (info?.socket) { fs.unlinkSync(info.socket); } } catch { /* ignore */ }
+  try { fs.unlinkSync(leaderSocketPath(root)); } catch { /* ignore */ }
+  try { fs.unlinkSync(leaderSidPath(root)); } catch { /* ignore */ }
+  removeLeaderInfo(root);
+  log(killed ? `leader-stop: stopped grok leader backend for ${root} in ${((Date.now() - t0) / 1000).toFixed(1)}s` : `leader-stop: no live grok leader for ${root}`);
   return killed;
 }

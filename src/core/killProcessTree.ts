@@ -287,3 +287,56 @@ export async function killProcessTreeAndWait(
     }
   } catch { return false; }
 }
+
+/**
+ * GRACEFUL tree stop: SIGTERM the whole tree rooted at `pid` (descendants
+ * first, then the group + the pid), wait up to `graceMs` (default 8 s) for every
+ * process of it to exit, then SIGKILL whatever is left and wait up to
+ * `killWaitMs` (default 3 s) more. The tree is snapshotted ONCE before the
+ * SIGTERM, so re-parented children are still escalated. Same self/ancestor
+ * protection as killProcessTree. Resolves true when the whole tree is gone.
+ * `graceMs <= 0` → straight SIGKILL. Never throws.
+ */
+export async function terminateProcessTree(
+  pid: number,
+  opts?: { graceMs?: number; killWaitMs?: number; onEscalate?: (survivors: number[]) => void },
+): Promise<boolean> {
+  try {
+    if (!Number.isInteger(pid) || pid <= 1) { return true; }
+    const graceMs = Math.max(0, opts?.graceMs ?? 8000);
+    const killWaitMs = Math.max(0, opts?.killWaitMs ?? 3000);
+    const table = snapshotProcessTable();
+    const protectedPids = selfAndAncestors(table);
+    if (protectedPids.has(pid)) { return false; }
+    const tree = [pid, ...(table ? descendantsIn(table, pid) : [])].filter((p) => !protectedPids.has(p));
+    const waitGone = async (ms: number): Promise<boolean> => {
+      const deadline = Date.now() + ms;
+      for (;;) {
+        if (!tree.some(isPidAlive)) { return true; }
+        if (Date.now() >= deadline) { return false; }
+        await new Promise<void>((r) => setTimeout(r, 50));
+      }
+    };
+    if (graceMs > 0) {
+      killProcessTree(pid, { signal: 'SIGTERM', table });
+      if (await waitGone(graceMs)) { return true; }
+    }
+    const survivors = tree.filter(isPidAlive);
+    try { opts?.onEscalate?.(survivors); } catch { /* ignore */ }
+    if (process.platform === 'win32') {
+      killProcessTree(pid);
+    } else {
+      // Survivors individually (a re-parented child is no longer in pid's tree),
+      // then the tree walk for anything spawned since the snapshot.
+      for (const p of survivors) { if (p !== pid) { try { process.kill(p, 'SIGKILL'); } catch { /* gone */ } } }
+      killProcessTree(pid);
+    }
+    return waitGone(killWaitMs);
+  } catch { return false; }
+}
+
+/** Grace for stopping a grok process tree: env AUTODEV_GROK_KILL_GRACE_MS (default 8000; 0 = SIGKILL at once). */
+export function grokKillGraceMs(env: NodeJS.ProcessEnv = process.env): number {
+  const v = Number(env['AUTODEV_GROK_KILL_GRACE_MS']);
+  return Number.isFinite(v) && v >= 0 ? v : 8000;
+}

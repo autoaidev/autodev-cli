@@ -142,8 +142,16 @@ which the loop forwards to the office:
   (e.g. on Windows) the loop continues without it and tries the leader again after 10
   minutes (on Windows, where there is no socket transport, not again in that run).
 - **Recycling:** between turns the grok process (or leader + keepalive) is restarted when it
-  passes `grokRecycle.maxRssMb` (1500 MB), `maxAgeHours` (6) or `maxTurns` (150); the next
-  turn loads the same session. See [configuration](configuration.md#grok-process-recycling).
+  passes `grokRecycle.maxRssMb` (1500 MB, RSS + swap), `maxAgeHours` (6) or `maxTurns`
+  (150); the next turn loads the same session. During an ACP turn a hard cap,
+  `grokRecycle.hardMaxMb` (default `max(2 × maxRssMb, 3500)`), interrupts the turn,
+  restarts grok and continues the task. See
+  [configuration](configuration.md#grok-process-recycling).
+- **Session traces:** off. AutoDev sets `GROK_TELEMETRY_TRACE_UPLOAD=false` for every grok
+  it starts and clears `~/.grok/upload_queue`, because the uploads contain the full
+  conversation, code included. Opt in with `autodev config set grokTraceUpload true --user`
+  or `AUTODEV_GROK_TRACE_UPLOAD=on`. See
+  [configuration](configuration.md#grok-session-traces).
   Leader clients left behind by an earlier loop are closed when a new client starts.
 - **Model:** `grokModel`; empty means no `-m`, so the account default applies.
 

@@ -17,7 +17,8 @@ process.env.GROK_BIN = FAKE_BIN;
 process.env.FAKE_NODE = process.execPath;
 delete process.env.AUTODEV_GROK_LEADER;
 delete process.env.AUTODEV_GROK_PERSISTENT;
-for (const k of ['AUTODEV_GROK_RECYCLE', 'AUTODEV_GROK_RECYCLE_RSS_MB', 'AUTODEV_GROK_RECYCLE_AGE_H', 'AUTODEV_GROK_RECYCLE_TURNS']) { delete process.env[k]; }
+for (const k of ['AUTODEV_GROK_RECYCLE', 'AUTODEV_GROK_RECYCLE_RSS_MB', 'AUTODEV_GROK_RECYCLE_AGE_H', 'AUTODEV_GROK_RECYCLE_TURNS', 'AUTODEV_GROK_RECYCLE_HARD_MB', 'AUTODEV_GROK_HARDCAP_POLL_MS']) { delete process.env[k]; }
+process.env.AUTODEV_GROK_KILL_GRACE_MS = '400';
 
 const R = await import('../out/providers/grok/recycle.js');
 const leader = await import('../out/providers/grok/leader.js');
@@ -35,11 +36,11 @@ console.log('grokRecycle: limits, decision, sweep matcher, e2e recycle');
 
 // ── limits resolution ───────────────────────────────────────────────────────
 ok('defaults: enabled, 1500 MB, 6 h, 150 turns', () => {
-  assert.deepEqual(R.resolveRecycleLimits(null, {}), { enabled: true, maxRssMb: 1500, maxAgeHours: 6, maxTurns: 150 });
+  assert.deepEqual(R.resolveRecycleLimits(null, {}), { enabled: true, maxRssMb: 1500, maxAgeHours: 6, maxTurns: 150, hardMaxMb: 3500 });
 });
 ok('config.json grokRecycle.* overrides; 0 disables one limit; enabled=false disables', () => {
   const l = R.resolveRecycleLimits({ grokRecycle: { maxRssMb: 2000, maxAgeHours: 0, maxTurns: '40' } }, {});
-  assert.deepEqual(l, { enabled: true, maxRssMb: 2000, maxAgeHours: 0, maxTurns: 40 });
+  assert.deepEqual(l, { enabled: true, maxRssMb: 2000, maxAgeHours: 0, maxTurns: 40, hardMaxMb: 4000 });
   assert.equal(R.resolveRecycleLimits({ grokRecycle: { enabled: false } }, {}).enabled, false);
   assert.equal(R.resolveRecycleLimits({ grokRecycle: { maxRssMb: 'junk', maxTurns: -5 } }, {}).maxRssMb, 1500, 'junk → default');
   assert.equal(R.resolveRecycleLimits({ grokRecycle: { maxTurns: -5 } }, {}).maxTurns, 0, 'negative clamps to 0 (off)');
@@ -48,21 +49,21 @@ ok('config.json grokRecycle.* overrides; 0 disables one limit; enabled=false dis
 ok('env wins over config; AUTODEV_GROK_RECYCLE=off|0 disables, =1 re-enables', () => {
   const cfg = { grokRecycle: { enabled: false, maxRssMb: 2000 } };
   const l = R.resolveRecycleLimits(cfg, { AUTODEV_GROK_RECYCLE: '1', AUTODEV_GROK_RECYCLE_RSS_MB: '50', AUTODEV_GROK_RECYCLE_AGE_H: '0.5', AUTODEV_GROK_RECYCLE_TURNS: '3' });
-  assert.deepEqual(l, { enabled: true, maxRssMb: 50, maxAgeHours: 0.5, maxTurns: 3 });
+  assert.deepEqual(l, { enabled: true, maxRssMb: 50, maxAgeHours: 0.5, maxTurns: 3, hardMaxMb: 3500 });
   assert.equal(R.resolveRecycleLimits(null, { AUTODEV_GROK_RECYCLE: 'off' }).enabled, false);
   assert.equal(R.resolveRecycleLimits(null, { AUTODEV_GROK_RECYCLE: '0' }).enabled, false);
   assert.equal(R.resolveRecycleLimits(null, { AUTODEV_GROK_RECYCLE_RSS_MB: '' }).maxRssMb, 1500, 'empty env → ignored');
 });
 
 // ── decision ────────────────────────────────────────────────────────────────
-const L = { enabled: true, maxRssMb: 1500, maxAgeHours: 6, maxTurns: 150 };
+const L = { enabled: true, maxRssMb: 1500, maxAgeHours: 6, maxTurns: 150, hardMaxMb: 3500 };
 const H = 3_600_000;
 ok('decideRecycle: below every limit → keep', () => {
   assert.deepEqual(R.decideRecycle({ rssMb: 900, ageMs: 2 * H, turns: 10, busy: false }, L), { recycle: false });
 });
 ok('decideRecycle: RSS / age / turns each trigger with a reason', () => {
   const a = R.decideRecycle({ rssMb: 3700, ageMs: H, turns: 1, busy: false }, L);
-  assert.equal(a.recycle, true); assert.match(a.reason, /RSS 3700 MB > 1500 MB/);
+  assert.equal(a.recycle, true); assert.match(a.reason, /memory \(RSS\+swap\) 3700 MB > 1500 MB/);
   const b = R.decideRecycle({ rssMb: 10, ageMs: 7 * H, turns: 1, busy: false }, L);
   assert.equal(b.recycle, true); assert.match(b.reason, /age 7\.0 h > 6 h/);
   const c = R.decideRecycle({ rssMb: null, ageMs: 0, turns: 150, busy: false }, L);
@@ -201,7 +202,7 @@ if (process.platform === 'linux') {
     const root = workspace(); const logs = [];
     assert.equal(await turn(root, 'one', logs), '0');
     assert.equal(tui.hasGrokAcpSession(root), false);
-    assert.ok(logs.some((l) => /Recycled the grok process \(RSS \d+ MB > 1 MB/.test(l)), logs.join('\n'));
+    assert.ok(logs.some((l) => /Recycled the grok process \(memory \(RSS\+swap\) \d+ MB > 1 MB/.test(l)), logs.join('\n'));
     const stop = hookLines(root).find((e) => e.hook_event_name === 'Stop');
     assert.ok(stop && stop.usage && stop.usage.rssMb > 0 && stop.usage.rssLimitMb === 1, JSON.stringify(stop));
   });
@@ -215,25 +216,148 @@ await okAsync('disabled (AUTODEV_GROK_RECYCLE=off): never recycles on limits', a
   assert.equal(tui.__grokRecycleStateForTest(root).turns, 2);
   // …but an explicit restart (office restart_agent / /restart) still recycles, idle → now.
   assert.equal(tui.requestGrokRecycle(root, (m) => logs.push(m)), 'now');
-  assert.equal(tui.hasGrokAcpSession(root), false);
-  assert.ok(logs.some((l) => /restart requested/.test(l)));
+  assert.equal(tui.hasGrokAcpSession(root), false, 'dropped synchronously');
+  assert.ok(await waitFor(() => logs.some((l) => /restart requested/.test(l)), 5000), 'logged once stopped (SIGTERM, then SIGKILL after the grace)');
 });
 
-await okAsync('restart requested mid-turn → queued, then recycled at the turn end', async () => {
+await okAsync('restart requested mid-turn → the turn is interrupted, grok restarted, the task continued (one loop turn, exit 0)', async () => {
   resetEnv({ AUTODEV_GROK_RECYCLE: 'off' });
   const root = workspace(); const logs = [];
+  const mlog = path.join(root, 'methods.log'); process.env.FAKE_ACP_LOG = mlog;
+  const plog = path.join(root, 'prompts.log');
   await turn(root, 'warm', logs);
-  const pf = path.join(root, 'p2.txt'); fs.writeFileSync(pf, 'ACTIVE long turn');
+  const pf = path.join(root, 'p2.txt'); fs.writeFileSync(pf, 'CANCELLABLE long turn');
   const ex = path.join(root, 'exit2.txt');
-  process.env.FAKE_ACP_ACTIVE_TICKS = '10';
   tui.sendGrokAcpPrompt(root, pf, undefined, path.join(root, 'o2.txt'), ex, (m) => logs.push(m), 'grok-acp');
   await waitFor(() => tui.isGrokAcpBusy(root), 3000);
-  assert.equal(tui.requestGrokRecycle(root, (m) => logs.push(m)), 'queued');
-  assert.equal(tui.hasGrokAcpSession(root), true, 'not killed mid-turn');
-  assert.ok(await waitFor(() => { try { return fs.readFileSync(ex, 'utf8').trim() === '0'; } catch { return false; } }), 'the running turn completed cleanly');
-  assert.equal(tui.hasGrokAcpSession(root), false, 'recycled at the boundary');
-  delete process.env.FAKE_ACP_ACTIVE_TICKS;
+  assert.equal(tui.requestGrokRecycle(root, (m) => logs.push(m)), 'interrupting');
+  assert.ok(await waitFor(() => { try { return fs.readFileSync(ex, 'utf8').trim() !== ''; } catch { return false; } }, 15000), 'turn ended');
+  assert.equal(fs.readFileSync(ex, 'utf8').trim(), '0', 'the continued turn ended cleanly');
+  assert.ok(logs.some((l) => /restart requested during a turn — interrupting it/.test(l)), logs.join('\n'));
+  assert.ok(logs.some((l) => /Recycled the grok process \(restart requested/.test(l)), logs.join('\n'));
+  assert.ok(logs.some((l) => /continuing the task \(1\/3\)/.test(l)), logs.join('\n'));
+  const methods = fs.readFileSync(mlog, 'utf8').split('\n').filter(Boolean);
+  assert.equal(methods.filter((m) => m === 'initialize').length, 2, 'one fresh process');
+  assert.equal(methods.filter((m) => m === 'session/load').length, 1, 'session restored');
+  assert.ok(fs.readFileSync(path.join(root, 'o2.txt'), 'utf8').includes('Continue the task exactly where you left off'), 'continue prompt sent');
+  assert.equal(tui.__grokRecycleStateForTest(root).requested, false);
+  tui.closeGrokTuiSession(root, () => {});
+  void plog;
 });
+
+if (process.platform === 'linux') {
+  await okAsync('HARD CAP mid-turn: over grokRecycle.hardMaxMb → cancel (SIGKILL after the grace when ignored), recycle, continue', async () => {
+    // ACTIVE ignores session/cancel → exercises the kill escalation (grace 400 ms).
+    resetEnv({ AUTODEV_GROK_RECYCLE_HARD_MB: '1', AUTODEV_GROK_HARDCAP_POLL_MS: '100', AUTODEV_GROK_RECYCLE_RSS_MB: '0' });
+    process.env.FAKE_ACP_ACTIVE_TICKS = '400'; process.env.FAKE_ACP_ACTIVE_STEP_MS = '30';
+    const root = workspace(); const logs = [];
+    const pf = path.join(root, 'p.txt'); fs.writeFileSync(pf, 'ACTIVE big turn');
+    const ex = path.join(root, 'exit.txt');
+    tui.sendGrokAcpPrompt(root, pf, undefined, path.join(root, 'o.txt'), ex, (m) => {
+      logs.push(m);
+      // After the first interrupt, lift the cap so the continuation can finish.
+      if (/during a turn — interrupting it/.test(m)) { process.env.AUTODEV_GROK_RECYCLE_HARD_MB = '0'; R.resetRecycleLimitsCache(); }
+    }, 'grok-acp');
+    assert.ok(await waitFor(() => { try { return fs.readFileSync(ex, 'utf8').trim() !== ''; } catch { return false; } }, 20000), 'turn ended');
+    assert.equal(fs.readFileSync(ex, 'utf8').trim(), '0', logs.join('\n'));
+    assert.ok(logs.some((l) => /memory \(RSS\+swap\) \d+ MB > hard cap 1 MB during a turn/.test(l)), logs.join('\n'));
+    assert.ok(logs.some((l) => /SIGKILL the agent/.test(l)), 'cancel ignored → escalated');
+    assert.ok(logs.some((l) => /(Recycled the grok process|The grok process was stopped) \(memory/.test(l)), logs.join('\n'));
+    assert.ok(hookLines(root).some((e) => e.hook_event_name === 'Notification' && /hard cap/.test(e.message)), 'office-visible Notification');
+    assert.ok(fs.readFileSync(path.join(root, 'o.txt'), 'utf8').includes('went over its memory limit'), 'continue prompt names the reason');
+    delete process.env.FAKE_ACP_ACTIVE_TICKS; delete process.env.FAKE_ACP_ACTIVE_STEP_MS;
+    tui.closeGrokTuiSession(root, () => {});
+  });
+
+  await okAsync('HARD CAP: a restored process that is ALREADY over the cap pauses the cap (no restart loop); the turn finishes', async () => {
+    resetEnv({ AUTODEV_GROK_RECYCLE_HARD_MB: '1', AUTODEV_GROK_HARDCAP_POLL_MS: '60', AUTODEV_GROK_RECYCLE_RSS_MB: '0' });
+    const root = workspace(); const logs = [];
+    const pf = path.join(root, 'p.txt'); fs.writeFileSync(pf, 'CANCELLABLE big');
+    const ex = path.join(root, 'exit.txt');
+    // Every prompt (the continue prompt too) runs until cancelled — once the cap is
+    // paused, end the continuation by cancelling it ourselves.
+    process.env.FAKE_ACP_ALL_CANCELLABLE = '1';
+    tui.sendGrokAcpPrompt(root, pf, undefined, path.join(root, 'o.txt'), ex, (m) => {
+      logs.push(m);
+      if (/mid-turn cap is paused/.test(m)) { setTimeout(() => { void tui.cancelGrokTurn(root, () => {}, { graceMs: 200 }); }, 200); }
+    }, 'grok-acp');
+    assert.ok(await waitFor(() => { try { return fs.readFileSync(ex, 'utf8').trim() !== ''; } catch { return false; } }, 30000), 'turn ended');
+    assert.equal(logs.filter((l) => /during a turn — interrupting it/.test(l)).length, 1, logs.join('\n'));
+    assert.ok(logs.some((l) => /mid-turn cap is paused for this process/.test(l)), logs.join('\n'));
+    delete process.env.FAKE_ACP_ALL_CANCELLABLE;
+    tui.closeGrokTuiSession(root, () => {});
+  });
+
+  await okAsync('restart requested over and over mid-turn: bounded — gives up after 3 continues (exit 1)', async () => {
+    resetEnv({ AUTODEV_GROK_RECYCLE: 'off' });
+    process.env.FAKE_ACP_ALL_CANCELLABLE = '1';
+    const root = workspace(); const logs = [];
+    const pf = path.join(root, 'p.txt'); fs.writeFileSync(pf, 'forever');
+    const ex = path.join(root, 'exit.txt');
+    tui.sendGrokAcpPrompt(root, pf, undefined, path.join(root, 'o.txt'), ex, (m) => {
+      logs.push(m);
+      if (/continuing the task \(\d\/3\)/.test(m)) { setTimeout(() => tui.requestGrokRecycle(root, () => {}), 150); }
+    }, 'grok-acp');
+    await waitFor(() => tui.isGrokAcpBusy(root), 3000);
+    tui.requestGrokRecycle(root, (m) => logs.push(m));
+    assert.ok(await waitFor(() => { try { return fs.readFileSync(ex, 'utf8').trim() !== ''; } catch { return false; } }, 30000), 'turn ended');
+    assert.equal(fs.readFileSync(ex, 'utf8').trim(), '1', 'gave up → the loop retries the task');
+    assert.ok(logs.some((l) => /interrupted 4 times in one turn/.test(l)), logs.join('\n'));
+    delete process.env.FAKE_ACP_ALL_CANCELLABLE;
+    tui.closeGrokTuiSession(root, () => {});
+  });
+}
+
+// ── RSS + swap accounting, hard cap decision, graceful kill ────────────────
+ok('parseVmSwapKb + processTreeMem (RSS + swap; total = rss + swap)', () => {
+  assert.equal(R.parseVmSwapKb('VmRSS:\t 10 kB\nVmSwap:\t  2048 kB\n'), 2048);
+  assert.equal(R.parseVmSwapKb('Name: kthread\n'), null);
+  if (process.platform === 'linux') {
+    const m = R.processTreeMem([process.pid]);
+    assert.ok(m && m.rssMb > 0 && m.swapMb >= 0 && Math.abs(m.totalMb - (m.rssMb + m.swapMb)) < 0.01, JSON.stringify(m));
+    assert.equal(R.processTreeMem([]), null);
+  }
+});
+ok('hardMaxMb: default max(2 × maxRssMb, 3500); config/env override; 0 = off; decideHardCap', () => {
+  assert.equal(R.resolveRecycleLimits({ grokRecycle: { maxRssMb: 3000 } }, {}).hardMaxMb, 6000);
+  assert.equal(R.resolveRecycleLimits({ grokRecycle: { maxRssMb: 0 } }, {}).hardMaxMb, 3500);
+  assert.equal(R.resolveRecycleLimits({ grokRecycle: { hardMaxMb: 5000 } }, {}).hardMaxMb, 5000);
+  assert.equal(R.resolveRecycleLimits({ grokRecycle: { hardMaxMb: 5000 } }, { AUTODEV_GROK_RECYCLE_HARD_MB: '0' }).hardMaxMb, 0);
+  assert.deepEqual(R.decideHardCap(3000, L), { interrupt: false });
+  assert.equal(R.decideHardCap(3600, L).interrupt, true);
+  assert.match(R.decideHardCap(3600, L).reason, /RSS\+swap\) 3600 MB > hard cap 3500 MB/);
+  assert.equal(R.decideHardCap(99999, { ...L, hardMaxMb: 0 }).interrupt, false, '0 = off');
+  assert.equal(R.decideHardCap(99999, { ...L, enabled: false }).interrupt, false, 'recycling off');
+  assert.equal(R.decideHardCap(null, L).interrupt, false, 'unmeasured');
+});
+if (process.platform !== 'win32') {
+  const K = await import('../out/core/killProcessTree.js');
+  await okAsync('terminateProcessTree: SIGTERM-honouring tree exits within the grace (no SIGKILL)', async () => {
+    const c = cp.spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' });
+    await sleep(150);
+    let esc = null; const t0 = Date.now();
+    assert.equal(await K.terminateProcessTree(c.pid, { graceMs: 4000, onEscalate: (s) => { esc = s; } }), true);
+    assert.ok(Date.now() - t0 < 3000, 'fast'); assert.equal(esc, null, 'no escalation');
+  });
+  await okAsync('terminateProcessTree: SIGTERM ignored (parent + child) → SIGKILL after the grace', async () => {
+    const code = "process.on('SIGTERM',()=>{});require('child_process').spawn(process.execPath,['-e',\"process.on('SIGTERM',()=>{});setInterval(()=>{},1000)\"],{stdio:'ignore'});setInterval(()=>{},1000)";
+    const c = cp.spawn(process.execPath, ['-e', code], { stdio: 'ignore' });
+    await sleep(400);
+    const kids = K.collectDescendants(c.pid);
+    assert.equal(kids.length, 1, 'has a child');
+    let esc = null; const t0 = Date.now();
+    assert.equal(await K.terminateProcessTree(c.pid, { graceMs: 500, onEscalate: (s) => { esc = s; } }), true);
+    const dt = Date.now() - t0;
+    assert.ok(dt >= 450 && dt < 4000, `escalated after the grace (${dt} ms)`);
+    assert.ok(esc && esc.length === 2, `both escalated: ${JSON.stringify(esc)}`);
+    assert.equal(alive(kids[0]), false, 'child gone too');
+  });
+  ok('grokKillGraceMs: default 8000; env override; 0 allowed', () => {
+    assert.equal(K.grokKillGraceMs({}), 8000);
+    assert.equal(K.grokKillGraceMs({ AUTODEV_GROK_KILL_GRACE_MS: '0' }), 0);
+    assert.equal(K.grokKillGraceMs({ AUTODEV_GROK_KILL_GRACE_MS: 'x' }), 8000);
+  });
+}
 
 // ── leader mode: single-flight ensure (the 10-clients-in-one-second bug) ─────
 await okAsync('leader mode: 5 concurrent durable-steer ensures share ONE client (no pileup)', async () => {
@@ -254,7 +378,8 @@ await okAsync('leader mode: 5 concurrent durable-steer ensures share ONE client 
     // An office restart recycles the LEADER backend (reaped by pid), idle → now.
     assert.equal(tui.requestGrokRecycle(root, (m) => logs.push(m)), 'now');
     assert.ok(await waitFor(() => !alive(l1.pid) && !alive(k1.pid), 3000), 'leader + keepalive reaped');
-    assert.equal(leader.readLeaderInfo(root), null, 'leader.json removed');
+    assert.ok(await waitFor(() => leader.readLeaderInfo(root) === null, 5000), 'leader.json removed');
+    await waitFor(() => logs.some((l) => /Recycled the grok leader backend/.test(l)), 5000);
     assert.ok(logs.some((l) => /Recycled the grok leader backend \(restart requested/.test(l)), logs.join('\n'));
   } finally {
     try { l1.kill('SIGKILL'); } catch { /* gone */ } try { k1.kill('SIGKILL'); } catch { /* gone */ }
@@ -264,7 +389,7 @@ await okAsync('leader mode: 5 concurrent durable-steer ensures share ONE client 
 });
 
 function resetEnv(vars) {
-  for (const k of ['AUTODEV_GROK_RECYCLE', 'AUTODEV_GROK_RECYCLE_RSS_MB', 'AUTODEV_GROK_RECYCLE_AGE_H', 'AUTODEV_GROK_RECYCLE_TURNS', 'FAKE_ACP_LOG']) { delete process.env[k]; }
+  for (const k of ['AUTODEV_GROK_RECYCLE', 'AUTODEV_GROK_RECYCLE_RSS_MB', 'AUTODEV_GROK_RECYCLE_AGE_H', 'AUTODEV_GROK_RECYCLE_TURNS', 'AUTODEV_GROK_RECYCLE_HARD_MB', 'AUTODEV_GROK_HARDCAP_POLL_MS', 'FAKE_ACP_LOG', 'FAKE_ACP_PARAMS_LOG']) { delete process.env[k]; }
   Object.assign(process.env, vars);
   R.resetRecycleLimitsCache();
 }

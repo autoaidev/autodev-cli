@@ -1,6 +1,6 @@
 import * as path from 'path';
 import { Command } from 'commander';
-import { stopLeader } from '../providers/grok/leader';
+import { stopLeaderGraceful } from '../providers/grok/leader';
 import { log } from '../logger';
 
 /**
@@ -15,9 +15,10 @@ export function leaderStopCommand(program: Command): void {
   program
     .command('leader-stop <root>', { hidden: true })
     .description('Reap the grok leader backend for a workspace root (pid-tree reap + cleanup)')
-    .action((rootArg: string) => {
+    .action(async (rootArg: string) => {
       const root = path.resolve(rootArg);
-      try { stopLeader(root, (m) => log.info(m)); } catch (err) { log.error(`leader-stop: ${(err as Error)?.message ?? err}`); }
+      // SIGTERM, then SIGKILL after the grace (AUTODEV_GROK_KILL_GRACE_MS, 8 s).
+      try { await stopLeaderGraceful(root, (m) => log.info(m)); } catch (err) { log.error(`leader-stop: ${(err as Error)?.message ?? err}`); }
       process.exit(0);
     });
 }

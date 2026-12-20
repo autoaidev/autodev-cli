@@ -51,6 +51,11 @@ const USER_SET_KEYS: Record<string, unknown> = {
   'grokRecycle.maxRssMb': RECYCLE_DEFAULTS.maxRssMb,
   'grokRecycle.maxAgeHours': RECYCLE_DEFAULTS.maxAgeHours,
   'grokRecycle.maxTurns': RECYCLE_DEFAULTS.maxTurns,
+  // Mid-turn hard cap on RSS+swap (0 = off; unset = max(2 × maxRssMb, 3500)).
+  'grokRecycle.hardMaxMb': RECYCLE_DEFAULTS.hardMaxMb,
+  // Let grok upload session traces (full conversations, code included) to xAI.
+  // Default false: AutoDev sets GROK_TELEMETRY_TRACE_UPLOAD=false (tracePolicy.ts).
+  grokTraceUpload: false,
 };
 
 function setUserKey(key: string, value: string): void {
@@ -62,8 +67,13 @@ function setUserKey(key: string, value: string): void {
   const res = coerceSettingValue(value, USER_SET_KEYS[key]);
   if (!res.ok) { log.error(`Invalid value for "${key}": ${res.error}`); process.exit(1); return; }
   if (key === 'hookEvents.maxSizeMb' && (res.value as number) < 0) { log.error('hookEvents.maxSizeMb must be >= 0 (0 disables pruning)'); process.exit(1); return; }
-  if (key.startsWith('grokRecycle.max') && (res.value as number) < 0) { log.error(`${key} must be >= 0 (0 disables that limit)`); process.exit(1); return; }
+  if ((key.startsWith('grokRecycle.max') || key === 'grokRecycle.hardMaxMb') && (res.value as number) < 0) { log.error(`${key} must be >= 0 (0 disables that limit)`); process.exit(1); return; }
   const [top, sub] = key.split('.');
+  if (sub === undefined) {
+    if (!updateUserConfig({ [top]: res.value })) { log.error(`Could not update ${userConfigPath()} (unparseable?) — edit it by hand.`); process.exit(1); return; }
+    log.success(`Set ${key} = ${String(res.value)} in ${userConfigPath()}`);
+    return;
+  }
   const cur = loadUserConfigRaw()[top];
   const obj = { ...(cur && typeof cur === 'object' && !Array.isArray(cur) ? cur as Record<string, unknown> : {}), [sub]: res.value };
   if (!updateUserConfig({ [top]: obj })) { log.error(`Could not update ${userConfigPath()} (unparseable?) — edit it by hand.`); process.exit(1); return; }

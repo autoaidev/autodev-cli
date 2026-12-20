@@ -327,11 +327,26 @@ function escapeRegex(s: string): string {
  * - Returns the number of top-level COMPLETED `[x]` lines moved: `(cancelled)`
  *   lines are archived but not counted; `(failed: …)` lines are left in place.
  */
-export function pruneTodoToArchive(todoPath: string, workspaceRoot: string): number {
+export function pruneTodoToArchive(todoPath: string, workspaceRoot: string, opts: { keepNewest?: number } = {}): number {
   if (!fs.existsSync(todoPath)) { return 0; }
 
   const raw = fs.readFileSync(todoPath, 'utf8');
   const lines = raw.split('\n');
+
+  // keepNewest: leave the LAST N archivable [x] lines (file order = newest last)
+  // in TODO.md and archive only the older ones.
+  let keepFrom = -1; // line index from which archivable [x] lines are kept
+  if (typeof opts.keepNewest === 'number' && opts.keepNewest > 0) {
+    const idx: number[] = [];
+    for (let j = 0; j < lines.length; j++) {
+      if (!/^\s*(?:-\s*)?\[x\]/iu.test(lines[j])) { continue; }
+      const pd = parseLine(lines[j], j + 1);
+      if (pd && isFailedLine(pd)) { continue; }
+      idx.push(j);
+    }
+    if (idx.length <= opts.keepNewest) { return 0; }
+    keepFrom = idx[idx.length - opts.keepNewest];
+  }
 
   const keptLines: string[] = [];
   const doneLines: string[] = [];
@@ -353,7 +368,7 @@ export function pruneTodoToArchive(todoPath: string, workspaceRoot: string): num
     const isDone = /^\s*(?:-\s*)?\[x\]/iu.test(line);
     const parsedDone = isDone ? parseLine(line, i + 1) : null;
 
-    if (isDone && parsedDone && isFailedLine(parsedDone)) {
+    if ((isDone && parsedDone && isFailedLine(parsedDone)) || (isDone && keepFrom >= 0 && i >= keepFrom)) {
       keptLines.push(line);
       i++;
     } else if (isDone) {

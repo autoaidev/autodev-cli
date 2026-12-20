@@ -151,6 +151,8 @@ no allowed senders, nothing is accepted.
 | `grokRecycle.maxRssMb` | `config set --user`, by hand | Recycle when the grok process tree uses more memory (MB). Default `1500`; `0` = no memory limit |
 | `grokRecycle.maxAgeHours` | `config set --user`, by hand | Recycle a grok process older than this. Default `6`; `0` = no age limit |
 | `grokRecycle.maxTurns` | `config set --user`, by hand | Recycle after this many turns. Default `150`; `0` = no turn limit |
+| `grokRecycle.hardMaxMb` | `config set --user`, by hand | Hard memory cap checked **during** a turn (MB, RSS + swap). Default `max(2 × maxRssMb, 3500)`; `0` = off |
+| `grokTraceUpload` | `config set --user`, by hand | `true` lets grok upload session traces to xAI. Default `false` (see [Grok session traces](#grok-session-traces)) |
 
 The CLI reads `workspaceRoot` and `workspaceLegacyRoots` but never writes them. `login`
 and `defaults` keep keys they don't own. `autodev config --user` prints this file with
@@ -175,10 +177,24 @@ hours. So after each turn, never during one, AutoDev checks it. When the process
 more than `grokRecycle.maxRssMb` (default 1500 MB), is older than `grokRecycle.maxAgeHours`
 (6), or has served `grokRecycle.maxTurns` turns (150), AutoDev stops it. The next turn
 starts a new process and loads the same session, so the agent keeps its context. Each
-recycle is logged and posted to the office feed. Memory is read from `/proc` on Linux and
-with one `ps` call on macOS; on Windows it is not measured, so only age and turns apply.
+recycle is logged and posted to the office feed. Memory is RSS **plus swap** of the whole
+process tree (a bloated grok sits largely in swap): read from `/proc` on Linux; on macOS
+one `ps` call gives RSS only; on Windows it is not measured, so only age and turns apply.
 The office status line shows the memory as "RAM 1.2 GB" (amber from 80% of the limit, red
-above it).
+above it); hook events carry it as `usage.rssMb` (RSS + swap) and `usage.swapMb`.
+
+A single long turn can grow far past the limit before it ends. So while a turn runs,
+AutoDev also checks every 15 s against a hard cap, `grokRecycle.hardMaxMb` (default
+`max(2 × maxRssMb, 3500)` MB; `0` turns it off). Above it, the turn is cancelled
+(ACP `session/cancel`; grok is killed if it does not stop within the grace), grok is
+restarted, the session is loaded again and the agent gets a short "continue where you
+left off" prompt. All of this is one turn for the loop. If the cap is hit 4 times in one
+turn, the turn fails and the loop retries the task. Only the persistent ACP path
+(`grok-acp`, and `grok-cli`/`grok-tui` when they run over ACP) has the hard cap.
+
+Stopping grok (recycle, restart, `autodev leader-stop`) sends SIGTERM to the process tree
+and SIGKILL to whatever is still running 8 s later (`AUTODEV_GROK_KILL_GRACE_MS`, `0` =
+SIGKILL at once). Shutdown of the loop itself kills its grok processes at once.
 
 ```bash
 autodev config set grokRecycle.maxRssMb 2500 --user
@@ -186,8 +202,40 @@ autodev config set grokRecycle.enabled false --user   # never recycle
 export AUTODEV_GROK_RECYCLE=off                       # per process
 ```
 
+```bash
+autodev config set grokRecycle.hardMaxMb 6000 --user   # mid-turn cap; 0 = off
+export AUTODEV_GROK_RECYCLE_HARD_MB=0                  # per process
+```
+
 An office `restart_agent` (or a `/restart` message) also recycles the grok process: at
-once if the agent is idle, otherwise when the current turn ends.
+once if the agent is idle. During a persistent-ACP turn the turn is interrupted first,
+then grok is restarted and the task continues, as with the hard cap. On the tmux and
+headless paths it happens when the current turn ends.
+
+### Grok session traces
+
+grok can upload a compressed copy of the whole session to xAI after every step. xAI can
+turn this on from their side. The copy holds the full conversation, including your code.
+For a busy agent it was about 40 MB per step, and the files pile up in
+`~/.grok/upload_queue`.
+
+AutoDev turns it off for every grok process it starts (ACP, leader daemon, keepalive,
+leader clients, tmux, headless) by setting `GROK_TELEMETRY_TRACE_UPLOAD=false`. When it
+is off, AutoDev also deletes the files in `~/.grok/upload_queue` (`$GROK_HOME` if set) when
+a grok agent starts. Only regular files in that folder are deleted. A leader daemon started
+by an older AutoDev is restarted once so that it gets the setting. The loop log says which
+way it is set at the first grok turn.
+
+To share traces with xAI:
+
+```bash
+autodev config set grokTraceUpload true --user   # ~/.autodev/config.json
+export AUTODEV_GROK_TRACE_UPLOAD=on              # per process
+```
+
+A `GROK_TELEMETRY_TRACE_UPLOAD` that you export yourself is passed to grok unchanged and
+wins over both. grok's own `[telemetry] trace_upload` in `~/.grok/config.toml` applies only
+to grok processes AutoDev does not start.
 
 ### Hook event log size
 
@@ -302,6 +350,15 @@ without the marker is refused.
 `TODO.md` (and `DONE.md`, `SUMMARY.md`) live at the workspace root. Tasks go under a
 `## Todo` heading as `- [ ] task` lines; `[~]` means in progress and `[x]` means done.
 Office-delivered tasks carry the office id: `- [ ] [<id>] text`.
+
+A turn that ends with its task still `[~]` means the agent says work remains. The task is
+not reported done: it is sent again after the other pending tasks, up to 10 times, and is
+then closed as an unverified forced done. With a `CONTROL.md` verify gate, the gate
+handles it as before.
+
+When `TODO.md` holds more than 60 completed `[x]` lines, the loop moves all but the newest
+50 to `DONE.md` between turns, while no provider turn is running (`AUTODEV_TODO_KEEP_DONE`
+sets the number kept; `0` turns it off). `(failed: …)` lines stay.
 
 Under `.autodev/`:
 

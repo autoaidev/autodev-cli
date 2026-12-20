@@ -10,14 +10,18 @@
 // keepalive's seeded session/load in leader mode).
 //
 // Limits (0 disables a single criterion; enabled=false disables recycling):
-//   RSS   1500 MB  (process + descendants; Linux /proc, macOS one `ps` call,
-//                   Windows: not measured → only age/turns apply)
+//   memory 1500 MB (RSS + swap of process + descendants — 1.10.9: a bloated grok
+//                   sits largely in swap; Linux /proc VmRSS+VmSwap, macOS one `ps`
+//                   call (RSS only), Windows: not measured → only age/turns apply)
 //   age   6 h
 //   turns 150
+//   hard  max(2 × memory, 3500) MB — checked DURING a turn (1.10.9, tui.ts
+//         interruptGrokTurn): cancel the turn, recycle, continue the task.
 // Config: ~/.autodev/config.json `grokRecycle: { enabled, maxRssMb, maxAgeHours,
-// maxTurns }` (`autodev config set grokRecycle.maxRssMb 2000 --user`).
+// maxTurns, hardMaxMb }` (`autodev config set grokRecycle.maxRssMb 2000 --user`).
 // Env wins: AUTODEV_GROK_RECYCLE=off|0 disables; AUTODEV_GROK_RECYCLE_RSS_MB,
-// AUTODEV_GROK_RECYCLE_AGE_H, AUTODEV_GROK_RECYCLE_TURNS override one limit.
+// AUTODEV_GROK_RECYCLE_AGE_H, AUTODEV_GROK_RECYCLE_TURNS,
+// AUTODEV_GROK_RECYCLE_HARD_MB override one limit.
 //
 // Everything decision-shaped here is PURE (unit-tested in
 // test/grokRecycle.smoke.mjs); the /proc readers are thin and best-effort.
@@ -37,10 +41,19 @@ export interface RecycleLimits {
   maxAgeHours: number;
   /** Max turns served by one backend (0 = no turn limit). */
   maxTurns: number;
+  /** MID-TURN hard cap on tree RSS+swap, MB (0 = off): crossing it interrupts
+   *  the running turn, recycles, and continues the task (1.10.9). Default
+   *  max(2 × maxRssMb, 3500). */
+  hardMaxMb: number;
+}
+
+/** Default mid-turn hard cap for a given soft limit. PURE. */
+export function defaultHardMaxMb(maxRssMb: number): number {
+  return Math.max(2 * (maxRssMb > 0 ? maxRssMb : 0), 3500);
 }
 
 export const RECYCLE_DEFAULTS: Readonly<RecycleLimits> = Object.freeze({
-  enabled: true, maxRssMb: 1500, maxAgeHours: 6, maxTurns: 150,
+  enabled: true, maxRssMb: 1500, maxAgeHours: 6, maxTurns: 150, hardMaxMb: defaultHardMaxMb(1500),
 });
 
 function num(v: unknown): number | undefined {
@@ -58,6 +71,7 @@ const OFF = /^(0|off|false|no|disabled?)$/i;
  */
 export function resolveRecycleLimits(configObj: unknown, env: NodeJS.ProcessEnv = {}): RecycleLimits {
   const out: RecycleLimits = { ...RECYCLE_DEFAULTS };
+  let hard: number | undefined;
   const c = configObj && typeof configObj === 'object' ? (configObj as Record<string, unknown>)['grokRecycle'] : undefined;
   if (c && typeof c === 'object' && !Array.isArray(c)) {
     const g = c as Record<string, unknown>;
@@ -65,12 +79,16 @@ export function resolveRecycleLimits(configObj: unknown, env: NodeJS.ProcessEnv 
     out.maxRssMb = num(g['maxRssMb']) ?? out.maxRssMb;
     out.maxAgeHours = num(g['maxAgeHours']) ?? out.maxAgeHours;
     out.maxTurns = num(g['maxTurns']) ?? out.maxTurns;
+    hard = num(g['hardMaxMb']);
   }
   const master = String(env['AUTODEV_GROK_RECYCLE'] ?? '').trim();
   if (master) { out.enabled = !OFF.test(master); }
   out.maxRssMb = num(env['AUTODEV_GROK_RECYCLE_RSS_MB']) ?? out.maxRssMb;
   out.maxAgeHours = num(env['AUTODEV_GROK_RECYCLE_AGE_H']) ?? out.maxAgeHours;
   out.maxTurns = num(env['AUTODEV_GROK_RECYCLE_TURNS']) ?? out.maxTurns;
+  hard = num(env['AUTODEV_GROK_RECYCLE_HARD_MB']) ?? hard;
+  // Unset → derived from the (resolved) soft limit, so raising maxRssMb raises it.
+  out.hardMaxMb = hard ?? defaultHardMaxMb(out.maxRssMb);
   return out;
 }
 
@@ -79,7 +97,7 @@ let _limitsCache: { at: number; key: string; limits: RecycleLimits } | null = nu
 /** Limits from the real ~/.autodev/config.json + process.env (cached 60 s). */
 export function currentRecycleLimits(now = Date.now()): RecycleLimits {
   const env = process.env;
-  const key = ['AUTODEV_GROK_RECYCLE', 'AUTODEV_GROK_RECYCLE_RSS_MB', 'AUTODEV_GROK_RECYCLE_AGE_H', 'AUTODEV_GROK_RECYCLE_TURNS'].map((k) => env[k] ?? '').join('|');
+  const key = ['AUTODEV_GROK_RECYCLE', 'AUTODEV_GROK_RECYCLE_RSS_MB', 'AUTODEV_GROK_RECYCLE_AGE_H', 'AUTODEV_GROK_RECYCLE_TURNS', 'AUTODEV_GROK_RECYCLE_HARD_MB'].map((k) => env[k] ?? '').join('|');
   if (_limitsCache && _limitsCache.key === key && now - _limitsCache.at < 60_000) { return _limitsCache.limits; }
   let cfg: unknown = null;
   try { cfg = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.autodev', 'config.json'), 'utf8')); } catch { cfg = null; }
@@ -92,7 +110,7 @@ export function currentRecycleLimits(now = Date.now()): RecycleLimits {
 export function resetRecycleLimitsCache(): void { _limitsCache = null; }
 
 export interface RecycleInput {
-  /** Backend tree RSS in MB, or null when it could not be measured. */
+  /** Backend tree memory (RSS + swap) in MB, or null when it could not be measured. */
   rssMb: number | null;
   ageMs: number;
   turns: number;
@@ -112,7 +130,7 @@ export function decideRecycle(i: RecycleInput, l: RecycleLimits): { recycle: boo
   if (i.requested) { return { recycle: true, reason: 'restart requested' }; }
   if (!l.enabled) { return { recycle: false }; }
   if (l.maxRssMb > 0 && i.rssMb !== null && i.rssMb > l.maxRssMb) {
-    return { recycle: true, reason: `RSS ${Math.round(i.rssMb)} MB > ${l.maxRssMb} MB` };
+    return { recycle: true, reason: `memory (RSS+swap) ${Math.round(i.rssMb)} MB > ${l.maxRssMb} MB` };
   }
   if (l.maxAgeHours > 0 && i.ageMs > l.maxAgeHours * 3_600_000) {
     return { recycle: true, reason: `age ${(i.ageMs / 3_600_000).toFixed(1)} h > ${l.maxAgeHours} h` };
@@ -123,12 +141,62 @@ export function decideRecycle(i: RecycleInput, l: RecycleLimits): { recycle: boo
   return { recycle: false };
 }
 
-// ── RSS ─────────────────────────────────────────────────────────────────────
+/**
+ * PURE mid-turn hard-cap check: should a RUNNING turn be interrupted because the
+ * backend tree (RSS+swap) crossed `hardMaxMb`? Off when recycling is disabled,
+ * the cap is 0, or memory could not be measured.
+ */
+export function decideHardCap(memMb: number | null, l: RecycleLimits): { interrupt: boolean; reason?: string } {
+  if (!l.enabled || !(l.hardMaxMb > 0) || memMb === null) { return { interrupt: false }; }
+  if (memMb > l.hardMaxMb) { return { interrupt: true, reason: `memory (RSS+swap) ${Math.round(memMb)} MB > hard cap ${l.hardMaxMb} MB` }; }
+  return { interrupt: false };
+}
+
+// ── RSS + swap ──────────────────────────────────────────────────────────────
 
 /** VmRSS (kB) from a /proc/<pid>/status body, or null. PURE. */
 export function parseVmRssKb(status: string): number | null {
   const m = /^VmRSS:\s+(\d+)\s*kB/m.exec(status);
   return m ? Number(m[1]) : null;
+}
+
+/** VmSwap (kB) from a /proc/<pid>/status body, or null (kernel threads / old kernels). PURE. */
+export function parseVmSwapKb(status: string): number | null {
+  const m = /^VmSwap:\s+(\d+)\s*kB/m.exec(status);
+  return m ? Number(m[1]) : null;
+}
+
+/** Memory of a process tree, MB: resident, swapped out, and their sum. */
+export interface TreeMem { rssMb: number; swapMb: number; totalMb: number }
+
+/**
+ * RSS + swap in MB of the given pids AND all their descendants (each pid once).
+ * Much of a bloated grok sits in swap, so RSS alone under-counts it. Linux:
+ * /proc (VmRSS + VmSwap); macOS/other POSIX: one `ps` call (RSS only — no
+ * per-process swap there); Windows: null. Never throws.
+ */
+export function processTreeMem(rootPids: Array<number | undefined>): TreeMem | null {
+  const pids = rootPids.filter((p): p is number => typeof p === 'number' && p > 1);
+  if (!pids.length || process.platform === 'win32') { return null; }
+  try {
+    if (process.platform === 'linux') {
+      const table = snapshotProcessTable();
+      if (!table) { return null; }
+      const all = new Set<number>();
+      for (const p of pids) { all.add(p); for (const d of descendantsIn(table, p)) { all.add(d); } }
+      let rss = 0; let swap = 0; let seen = 0;
+      for (const p of all) {
+        try {
+          const st = fs.readFileSync(`/proc/${p}/status`, 'utf8');
+          const v = parseVmRssKb(st);
+          if (v !== null) { rss += v; seen++; swap += parseVmSwapKb(st) ?? 0; }
+        } catch { /* exited */ }
+      }
+      return seen ? { rssMb: rss / 1024, swapMb: swap / 1024, totalMb: (rss + swap) / 1024 } : null;
+    }
+    const mb = processTreeRssMbPs(pids);
+    return mb === null ? null : { rssMb: mb, swapMb: 0, totalMb: mb };
+  } catch { return null; }
 }
 
 /**
@@ -140,7 +208,8 @@ export function processTreeRssMb(rootPids: Array<number | undefined>): number | 
   const pids = rootPids.filter((p): p is number => typeof p === 'number' && p > 1);
   if (!pids.length || process.platform === 'win32') { return null; }
   try {
-    if (process.platform === 'linux') {
+    if (process.platform !== 'linux') { return processTreeRssMbPs(pids); }
+    {
       const table = snapshotProcessTable();
       if (!table) { return null; }
       const all = new Set<number>();
@@ -151,6 +220,12 @@ export function processTreeRssMb(rootPids: Array<number | undefined>): number | 
       }
       return seen ? kb / 1024 : null;
     }
+  } catch { return null; }
+}
+
+/** RSS-only tree total via one `ps` call (non-Linux POSIX). */
+function processTreeRssMbPs(pids: number[]): number | null {
+  try {
     const r = child_process.spawnSync('ps', ['-A', '-o', 'pid=,ppid=,rss='], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
     if (r.status !== 0 || typeof r.stdout !== 'string') { return null; }
     const table = new Map<number, number>(); const rss = new Map<number, number>();

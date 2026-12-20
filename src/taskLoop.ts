@@ -146,6 +146,16 @@ export function taskHardFailedDuringWait(blockedBeforeWait: boolean, blockedAfte
  */
 export const MAX_STRAND_RETRIES = 3;
 
+/** Completed [x] lines kept in TODO.md at a turn boundary (env AUTODEV_TODO_KEEP_DONE; 0 = off). */
+export function todoKeepDone(env: NodeJS.ProcessEnv = process.env): number {
+  const v = Number(env['AUTODEV_TODO_KEEP_DONE']);
+  return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 50;
+}
+/** A task left [~] (deferred) is continued at most this many times before it is force-closed. */
+export const MAX_DEFERRED_TURNS = 10;
+/** Archive only once this many MORE than the kept count pile up (no rewrite every turn). */
+export const TODO_ARCHIVE_SLACK = 10;
+
 /** Action decided for a single stranded `[~]` task by {@link reconcileStrandedTask}. */
 export type StrandAction = 'reset' | 'block';
 
@@ -543,6 +553,10 @@ export class TaskLoopRunner implements LoopControl {
    *  stranded-[~] cleanup auto-marking them done). Consumed when the loop
    *  re-picks the task for re-dispatch. */
   private _pendingRetry: Set<string> = new MirroredSet((k, v) => this._mirror('pendingRetry', k, v));
+  /** Tasks whose last turn ended DEFERRED ([~] left on purpose) — not a completion. */
+  private _deferredTurn: Set<string> = new Set();
+  /** Consecutive deferred turns per task (capped by MAX_DEFERRED_TURNS). */
+  private _deferredCount: Map<string, number> = new Map();
   /** 1.10.3: the provider is DOWN (5xx / unavailable / overloaded / connection
    *  errors) while running `taskKey`. Outages never use the _hardFailAttempts
    *  budget: the task stays [~] and is probed with outageBackoffMs until the
@@ -849,6 +863,8 @@ export class TaskLoopRunner implements LoopControl {
     this._blockedTasks.clear();
     this._hardFailAttempts.clear();
     this._pendingRetry.clear();
+    this._deferredTurn.clear();
+    this._deferredCount.clear();
     this._outage = null;
     this._strandCount.clear();
     this._noProgressCount.clear();
@@ -1693,6 +1709,36 @@ export class TaskLoopRunner implements LoopControl {
     } catch { /* ignore */ }
   }
 
+  /**
+   * Archive old completed [x] lines: when TODO.md holds more than
+   * keep + TODO_ARCHIVE_SLACK of them, move all but the newest `keep` to DONE.md.
+   * `keep` = env AUTODEV_TODO_KEEP_DONE (default 50; 0 = off). `(failed: …)`
+   * lines are never moved. Returns true when TODO.md changed. Never throws.
+   */
+  private _autoArchiveDone(todoPath: string, root: string): boolean {
+    try {
+      const keep = todoKeepDone();
+      if (keep <= 0) { return false; }
+      let st: fs.Stats;
+      try { st = fs.statSync(todoPath); } catch { return false; }
+      // Cheap gate: re-scan only when the file changed.
+      const sig = `${st.size}:${st.mtimeMs}`;
+      if (this._archiveSig === sig) { return false; }
+      this._archiveSig = sig;
+      const done = parseTodo(todoPath).filter((t) => t.status === 'done' && !isFailedLine(t)).length;
+      if (done <= keep + TODO_ARCHIVE_SLACK) { return false; }
+      const moved = pruneTodoToArchive(todoPath, root, { keepNewest: keep });
+      if (moved <= 0) { return false; }
+      this._pruneTombstones(todoPath);
+      this._cb?.log(`🧹 Archived ${moved} old completed task(s) from TODO.md → DONE.md (keeping the newest ${keep})`);
+      return true;
+    } catch (err) {
+      this._cb?.log(`⚠️ TODO archive failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+  private _archiveSig = '';
+
   /** Dispatch a slash command received from any inbound channel. */
   private _handleCommand(cmd: string): void {
     const c = cmd.trim().toLowerCase();
@@ -1710,8 +1756,9 @@ export class TaskLoopRunner implements LoopControl {
       this._cb?.log('🔄 /restart received — restarting loop…');
       this._notifyDiscord('🔄 Restarting loop (/restart received)');
       // A loop restart alone keeps grok's always-open leader (and the memory it
-      // grew) alive. Also recycle the grok backend — now if idle, else at the end
-      // of the current turn; the session is restored on the next turn.
+      // grew) alive. Also recycle the grok backend — now if idle; during a
+      // persistent-ACP turn the turn is interrupted first, grok restarted and the
+      // task continued on the restored session (1.10.9); otherwise at turn end.
       const root = this._workspaceRoot;
       const provider = this._cb?.getActiveProvider() ?? '';
       if (root && provider.startsWith('grok')) {
@@ -3415,6 +3462,14 @@ export class TaskLoopRunner implements LoopControl {
         } catch { return true; } // file absent = still running
       })();
 
+      // TODO.md bloat (1.10.9): at an idle turn boundary, move completed [x] lines
+      // beyond the newest TODO_KEEP_DONE into DONE.md (a busy agent had 601 done
+      // items / 594 KB in TODO.md). Only while no provider run is active — grok
+      // rewrites TODO.md itself during its turn (see _drainPendingSteers).
+      if (!cliIsRunning && this._workspaceRoot && this._autoArchiveDone(todoPath, this._workspaceRoot)) {
+        tasks = parseTodo(todoPath);
+      }
+
       // If no [ ] task but CLI is still running and there's a [~] task in flight,
       // treat that [~] task as the current one and wait — don't interrupt the process.
       let watchingInProgress = false;
@@ -3463,7 +3518,9 @@ export class TaskLoopRunner implements LoopControl {
           task = retryTask;
           isRetryRedispatch = true;
           this._pendingRetry.delete(retryTask.id ?? retryTask.text);
-          this._cb?.log(`⟳ Re-dispatching provider-retry task: ${discordLabel(task.text)}`);
+          this._cb?.log(this._deferredCount.has(retryTask.id ?? retryTask.text)
+            ? `⟳ Continuing deferred [~] task: ${discordLabel(task.text)}`
+            : `⟳ Re-dispatching provider-retry task: ${discordLabel(task.text)}`);
         }
       }
 
@@ -3662,8 +3719,11 @@ export class TaskLoopRunner implements LoopControl {
         // counter so the backoff/give-up budget keeps advancing.
         this._blockedTasks.delete(taskKey);
         if (!isRetryRedispatch && !resumeSteer) { this._hardFailAttempts.delete(taskKey); }
-        // An interrupt-steer resume is NOT a new attempt (§3.5).
-        const attempts = (this._taskAttempts.get(taskKey) ?? 0) + (resumeSteer ? 0 : 1);
+        // An interrupt-steer resume is NOT a new attempt (§3.5), and neither is
+        // continuing a task the agent deferred ([~], work remains — bounded by
+        // MAX_DEFERRED_TURNS and the no-progress escalation instead).
+        const deferredContinue = isRetryRedispatch && this._deferredCount.has(taskKey);
+        const attempts = (this._taskAttempts.get(taskKey) ?? 0) + (resumeSteer || deferredContinue ? 0 : 1);
         this._taskAttempts.set(taskKey, Math.max(1, attempts));
         // With the verify gate active, the attempt ceiling becomes the fix-round
         // budget (initial dispatch + max_fix_rounds + mechanical headroom). Without
@@ -4196,6 +4256,43 @@ export class TaskLoopRunner implements LoopControl {
             }
           }
           this._cb?.log(`Session ID captured for ${activeProvider}`);
+        }
+
+        // DEFERRED guard (1.10.9): the turn ended with the task still [~] — the
+        // agent says work remains. Before, this fell through to the completion
+        // path and the office got task_done(verified) for an unfinished task, which
+        // was never resumed. Now it stays open and is re-dispatched after the other
+        // pending tasks (the _pendingRetry hook), up to MAX_DEFERRED_TURNS times;
+        // the no-progress escalation above still bounds a stalled one.
+        {
+          const dKey = task.id ?? task.text;
+          // With a CONTROL.md verify gate active the gate owns a [~] turn (verify →
+          // reset/re-dispatch, attempt budget) exactly as before.
+          if (this._deferredTurn.delete(dKey) && !isGateActive(this._controlSpec)) {
+            let stillOpen = true;
+            try {
+              const cur = parseTodo(todoPath).find(t => (task.id && t.id === task.id) || t.text === task.text);
+              stillOpen = !!cur && cur.status === 'in-progress';
+            } catch { /* treat as open */ }
+            const n = (this._deferredCount.get(dKey) ?? 0) + 1;
+            if (stillOpen && n <= MAX_DEFERRED_TURNS) {
+              this._deferredCount.set(dKey, n);
+              this._pendingRetry.add(dKey);
+              this._cb?.log(`↩️ Task left [~] (the agent says work remains) — not reporting it done; continuing it after other pending tasks (${n}/${MAX_DEFERRED_TURNS}): ${discordLabel(task.text)}`);
+              this._clearCurrentTask();
+              continue;
+            }
+            if (stillOpen) {
+              // Past the cap: the old behaviour, but honest — forced [x], unverified.
+              this._cb?.log(`↩️ Task deferred ${MAX_DEFERRED_TURNS} times — auto-marking [x] (reported unverified): ${discordLabel(task.text)}`);
+              this._forcedDone.add(dKey);
+              await todoWriter.markDone(todoPath, task).catch(() => {}); // cancel-ok: guarded by the cancel invariant below
+            }
+            this._deferredCount.delete(dKey);
+          } else if (this._deferredCount.has(dKey)) {
+            // Finished after being deferred: reset its count.
+            this._deferredCount.delete(dKey);
+          }
         }
 
         // Cancel invariant — before the verify gate (git reset / commit / markDone).
@@ -5622,6 +5719,10 @@ export class TaskLoopRunner implements LoopControl {
         }
 
         if (decision.kind === 'deferred') {
+          // The agent left the task [~] on purpose (the prompt says: "if you cannot
+          // finish it this turn, leave it [~]") — NOT a completion (see the
+          // deferred guard after the wait).
+          this._deferredTurn.add(task.id ?? task.text);
           this._cb?.log(`↩️ CLI exited with task [~] deferred — moving to next pending task: ${discordLabel(task.text)}`);
           cleanup();
           resolve();

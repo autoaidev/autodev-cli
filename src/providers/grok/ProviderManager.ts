@@ -11,6 +11,7 @@ import { GrokProviderNormalizer } from './ProviderNormalizer';
 import { GrokProviderUsage } from './ProviderUsage';
 import { sendGrokCliPrompt, sendGrokTuiPrompt, sendGrokAcpPrompt, cancelGrokTurn } from './tui';
 import { applyMcpStartupEnv } from '../../core/mcpStartupTimeout';
+import { announceGrokTracePolicy } from './tracePolicy';
 
 export class GrokCliProvider extends ProviderManager {
   readonly id: ProviderId = 'grok-cli';
@@ -36,6 +37,8 @@ export class GrokCliProvider extends ProviderManager {
     // config.toml — the env var below is what it actually honors. Set it (only if
     // unset) so the grok child inherits it.
     applyMcpStartupEnv('grok', req.settings);
+    // Trace upload off unless opted in; first call logs it + purges the queue.
+    announceGrokTracePolicy(ctx.log);
     sendGrokCliPrompt(req.root, req.combinedFile, req.resolvedSessionId, req.stdoutFile, req.exitFile,
       ctx.log, req.settings.grokModel || undefined, ctx.showOutput);
     return {};
@@ -69,6 +72,8 @@ export class GrokTuiProvider extends ProviderManager {
     // config.toml startup_timeout_sec). launchSession also stamps it onto the
     // tmux pane env, since that pane inherits the tmux server env, not ours.
     applyMcpStartupEnv('grok', req.settings);
+    // Trace upload off unless opted in; first call logs it + purges the queue.
+    announceGrokTracePolicy(ctx.log);
     sendGrokTuiPrompt(req.root, req.combinedFile, req.resolvedSessionId, req.stdoutFile, req.exitFile,
       ctx.log, req.settings.grokModel || undefined, ctx.showOutput);
     return {};
@@ -119,6 +124,8 @@ export class GrokAcpProvider extends ProviderManager {
   async dispatch(req: DispatchRequest, ctx: { log: Logger; showOutput?: () => void }): Promise<DispatchOutcome> {
     // Honor GROK_MCP_STARTUP_TIMEOUT_SECS (grok ignores config.toml's value).
     applyMcpStartupEnv('grok', req.settings);
+    // Trace upload off unless opted in; first call logs it + purges the queue.
+    announceGrokTracePolicy(ctx.log);
     // ALWAYS the persistent ACP path — never gated by grokAcpEnabled(): that is
     // the whole point of this provider. sendGrokAcpPrompt spawns/reuses the
     // per-root GrokAcpSession, streams the turn to stdoutFile, and writes exitFile.

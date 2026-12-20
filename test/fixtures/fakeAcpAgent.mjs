@@ -16,6 +16,9 @@
 import process from 'node:process';
 import { appendFileSync as fsAppend } from 'node:fs';
 
+// Optional: record what the env says about grok trace uploads (tracePolicy tests).
+if (process.env.FAKE_ACP_ENV_LOG) { try { fsAppend(process.env.FAKE_ACP_ENV_LOG, String(process.env.GROK_TELEMETRY_TRACE_UPLOAD ?? '<unset>') + '\n'); } catch { /* ignore */ } }
+
 let buf = '';
 const queue = [];
 let running = false;
@@ -135,7 +138,7 @@ function pump() {
     return;
   }
   update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: job.text + '\n' } });
-  if (job.text.includes('CANCELLABLE')) { cancellable = job; return; } // runs until session/cancel
+  if (job.text.includes('CANCELLABLE') || process.env.FAKE_ACP_ALL_CANCELLABLE === '1') { cancellable = job; return; } // runs until session/cancel
   if (job.text.includes('HANG')) {
     // Never resolve this prompt — the client's per-turn watchdog must fire.
     update({ sessionUpdate: 'tool_call', toolCallId: 'tc-hang', title: 'sleep', rawInput: {} });

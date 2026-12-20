@@ -50,7 +50,7 @@ import { recordHookEvent } from '../../core/hookSink';
 import { RateLimitDetector } from '../../rateLimit';
 import { saveSessionId, getSessionId, clearSessionId } from '../../sessionState';
 import { MCP_STARTUP_TIMEOUT_DEFAULT_SEC } from '../../core/mcpStartupTimeout';
-import { killProcessTree, killProcessTreeAndWait } from '../../core/killProcessTree';
+import { killProcessTree, killProcessTreeAndWait, terminateProcessTree, grokKillGraceMs } from '../../core/killProcessTree';
 import { CANCELLED_EXIT_CODE, cancelBudget, cancelGraceMs, waitUntil } from '../base/cancel';
 import { classifyGrokTurn, GROK_AUTH_MARKERS, GROK_REAUTH_MESSAGE, isGrokAuthFailure } from './authClassify';
 import { scanGrokTurnEnd, scanGrokFirstToken, scanGrokTurnStart, grokLoopForwardHooks } from '../../core/grokEvents';
@@ -60,9 +60,10 @@ import { GrokAcpSession } from './GrokAcpSession';
 import { AcpSession } from '../acp/AcpSession';
 import type { AcpHostHooks } from './GrokAcpSession';
 import type { ProviderId } from '../../providers';
-import { leaderModeEnabled, ensureLeader, stopLeader, readLeaderInfo, isPidAlive, leaderSocketPath, leaderRetryDelayMs } from './leader';
+import { leaderModeEnabled, ensureLeader, stopLeader, stopLeaderGraceful, readLeaderInfo, isPidAlive, leaderSocketPath, leaderRetryDelayMs } from './leader';
 import type { LeaderFailureKind } from './leader';
-import { currentRecycleLimits, decideRecycle, processTreeRssMb, listProcsLinux, selectStrayLeaderClients } from './recycle';
+import { grokSpawnEnv, applyGrokTracePolicyToProcess, GROK_TRACE_ENV } from './tracePolicy';
+import { currentRecycleLimits, decideRecycle, decideHardCap, processTreeMem, listProcsLinux, selectStrayLeaderClients } from './recycle';
 import { resolveGrokBin } from '../../core/binDetect';
 
 // ---------------------------------------------------------------------------
@@ -565,6 +566,14 @@ function ensureGrokSessionDbWal(log: (m: string) => void): void {
   } catch { /* best effort — spacing still serializes */ }
 }
 
+/** `VAR=value` words for the tmux launch `env` so the pane's grok gets the
+ *  trace-upload policy (or the user's own GROK_TELEMETRY_TRACE_UPLOAD). */
+function grokTraceEnvParts(): string[] {
+  try { applyGrokTracePolicyToProcess(); } catch { /* best effort */ }
+  const v = process.env[GROK_TRACE_ENV];
+  return v ? [`${GROK_TRACE_ENV}=${shq(v)}`] : [];
+}
+
 function launchSession(root: string, sessionId: string, resume: boolean, model: string | undefined, log: (m: string) => void): TmuxSession {
   const name = sessionName(root);
   // A stale/dead session for this name must be cleared first.
@@ -597,6 +606,8 @@ function launchSession(root: string, sessionId: string, resume: boolean, model: 
   const parts = [
     'exec', 'env', '-u', 'TMUX', '-u', 'TMUX_PANE', 'TERM=xterm-256color',
     `GROK_MCP_STARTUP_TIMEOUT_SECS=${grokMcpStartupSecs}`,
+    // Trace-upload policy: the pane gets the tmux SERVER's env, so stamp it here.
+    ...grokTraceEnvParts(),
     shq(GROK_BIN),
     '--no-alt-screen', '--always-approve',
     '--cwd', shq(root),
@@ -969,6 +980,7 @@ function runGrokTmuxTurn(
   try { fs.writeFileSync(exitFile, '', 'utf8'); } catch { /* ignore */ }
 
   _cancelRequested.delete(root); // a new turn starts: any stale cancel is spent
+  _interrupts.delete(root);       // …and any stale interrupt
   _busyRoots.add(root);
 
   const POLL_MS       = envNum('AUTODEV_GROK_TUI_POLL_MS', 700);
@@ -1611,11 +1623,10 @@ export function sendGrokPrompt(
         // Give slow MCP servers time to start (grok's default is 30s). Honor a
         // pre-existing value; otherwise apply the default. Grok ignores
         // config.toml's startup_timeout_sec — this env var is the real knob.
-        env: {
-          ...process.env,
+        env: grokSpawnEnv({
           GROK_MCP_STARTUP_TIMEOUT_SECS:
             process.env['GROK_MCP_STARTUP_TIMEOUT_SECS'] || String(MCP_STARTUP_TIMEOUT_DEFAULT_SEC),
-        },
+        }),
       },
     );
   } catch (spawnErr) {
@@ -2232,7 +2243,7 @@ async function ensureAcpSessionOnce(
 ): Promise<GrokAcpSession> {
   // A recycle asked for while a turn was running (office restart) runs here, at
   // the next boundary, before any session is reused.
-  if (_recycleRequested.has(root)) { maybeRecycleBackend(root, log); }
+  if (_recycleRequested.has(root)) { await maybeRecycleBackend(root, log); }
   if (leaderModeEnabled() && !leaderUnavailable(root)) {
     const cached = _acpSessions.get(root);
     // Reuse a usable LEADER client; a non-leader session left from a fallback
@@ -2300,8 +2311,8 @@ function recoverLeaderPoison(root: string, providerId: GrokPersistentProviderId,
 const _backendStats = new Map<string, { key: string; bornAt: number; turns: number }>();
 /** Roots with a pending explicit restart (office restart_agent / `/restart`). */
 const _recycleRequested = new Set<string>();
-/** Last RSS reading per root (shared by the office signal + the recycle check). */
-const _lastRss = new Map<string, { at: number; mb: number | null }>();
+/** Last memory reading per root: RSS+swap total (`mb`) and the swap part. */
+const _lastRss = new Map<string, { at: number; mb: number | null; swapMb?: number }>();
 const RSS_SIGNAL_EVERY_MS = 60_000;
 
 interface BackendIdentity { key: string; pids: Array<number | undefined>; bornAt: number; leader: boolean }
@@ -2325,17 +2336,19 @@ function backendIdentity(root: string): BackendIdentity | null {
   return null;
 }
 
+/** Backend tree memory, RSS + swap, MB (cached `maxAgeMs`). */
 function backendRssMb(root: string, id: BackendIdentity, maxAgeMs: number): number | null {
   const now = Date.now();
   const c = _lastRss.get(root);
   if (c && now - c.at < maxAgeMs) { return c.mb; }
-  const mb = processTreeRssMb(id.pids);
-  _lastRss.set(root, { at: now, mb });
-  return mb;
+  const m = processTreeMem(id.pids);
+  _lastRss.set(root, { at: now, mb: m ? m.totalMb : null, swapMb: m ? m.swapMb : undefined });
+  return m ? m.totalMb : null;
 }
 
-/** `{ rssMb, rssLimitMb }` for the office status line, at most once a minute
- *  (or `force`, at a turn end); null when not due / not measurable. */
+/** `{ rssMb, swapMb, rssLimitMb }` for the office status line, at most once a
+ *  minute (or `force`, at a turn end); null when not due / not measurable.
+ *  `rssMb` is RSS + swap (what the limit is compared to); `swapMb` the swap part. */
 function backendMemoryUsage(root: string, force: boolean): Record<string, number> | null {
   try {
     const c = _lastRss.get(root);
@@ -2346,20 +2359,48 @@ function backendMemoryUsage(root: string, force: boolean): Record<string, number
     if (mb === null) { return null; }
     const lim = currentRecycleLimits();
     const out: Record<string, number> = { rssMb: Math.round(mb) };
+    const sw = _lastRss.get(root)?.swapMb;
+    if (typeof sw === 'number') { out['swapMb'] = Math.round(sw); }
     if (lim.enabled && lim.maxRssMb > 0) { out['rssLimitMb'] = lim.maxRssMb; }
+    if (lim.enabled && lim.hardMaxMb > 0) { out['rssHardLimitMb'] = lim.hardMaxMb; }
     return out;
   } catch { return null; }
 }
 
 /**
+ * Stop the backend `id` of `root`: the held client first (a leader client that
+ * sees its leader die can start a replacement leader), then — leader mode — the
+ * leader + keepalive. SIGTERM, SIGKILL after the grace (AUTODEV_GROK_KILL_GRACE_MS,
+ * 8 s). The session is removed from the map SYNCHRONOUSLY so nothing reuses it
+ * while it shuts down; the returned promise resolves once it is gone.
+ */
+async function stopBackend(root: string, id: BackendIdentity, log: (msg: string) => void): Promise<void> {
+  const s = _acpSessions.get(root);
+  _acpSessions.delete(root);
+  _backendStats.delete(root);
+  _lastRss.delete(root);
+  const graceMs = grokKillGraceMs();
+  if (s) {
+    const pid = s.pid;
+    // A thin leader client holds nothing: SIGKILL. The non-leader process IS the
+    // backend: SIGTERM first so grok can flush its session.
+    if (pid && !id.leader) {
+      await terminateProcessTree(pid, { graceMs, onEscalate: (v) => { if (v.length) { log(`grok: SIGKILLed ${v.length} process(es) still alive ${Math.round(graceMs / 1000)}s after SIGTERM (pids ${v.join(', ')})`); } } });
+    } else if (pid) { try { killProcessTree(pid); } catch { /* ignore */ } }
+    try { s.close(); } catch { /* ignore */ }
+  }
+  if (id.leader) { try { await stopLeaderGraceful(root, log, { graceMs }); } catch { /* ignore */ } }
+}
+
+/**
  * Check the backend for `root` and recycle it if a limit is crossed (or a
  * restart was requested). `countTurn` at a turn end; `busy` = a turn or a queued
- * steer is still running (then nothing happens — never mid-turn). Returns true
- * when it recycled. Never throws.
+ * steer is still running (then nothing happens — the mid-turn path is the hard
+ * cap, see interruptGrokTurn). Resolves true when it recycled. Never throws.
  */
-function maybeRecycleBackend(root: string, log: (msg: string) => void, opts: { countTurn?: boolean; busy?: boolean } = {}): boolean {
+async function maybeRecycleBackend(root: string, log: (msg: string) => void, opts: { countTurn?: boolean; busy?: boolean; force?: string } = {}): Promise<boolean> {
   try {
-    const requested = _recycleRequested.has(root);
+    const requested = _recycleRequested.has(root) || !!opts.force;
     const id = backendIdentity(root);
     if (!id) { if (requested && !opts.busy) { _recycleRequested.delete(root); } return false; }
     let st = _backendStats.get(root);
@@ -2369,18 +2410,16 @@ function maybeRecycleBackend(root: string, log: (msg: string) => void, opts: { c
     const busy = !!opts.busy || !!_acpSessions.get(root)?.isBusy();
     if (busy) { return false; }
     const rssMb = (limits.enabled && limits.maxRssMb > 0) || requested ? backendRssMb(root, id, 2_000) : null;
-    const verdict = decideRecycle({ rssMb, ageMs: Date.now() - st.bornAt, turns: st.turns, busy, requested }, limits);
+    const verdict = opts.force
+      ? { recycle: true, reason: opts.force }
+      : decideRecycle({ rssMb, ageMs: Date.now() - st.bornAt, turns: st.turns, busy, requested }, limits);
     if (!verdict.recycle) { return false; }
     const what = id.leader ? 'leader backend' : 'process';
-    const mem = rssMb !== null ? `, ${Math.round(rssMb)} MB` : '';
-    // Client FIRST, then the leader: a leader client that sees its leader die
-    // can start a replacement default leader before it is killed.
-    dropAcpSession(root);
-    if (id.leader) { try { stopLeader(root, log); } catch { /* ignore */ } }
-    _backendStats.delete(root);
-    _lastRss.delete(root);
+    const mem = rssMb !== null ? `, ${Math.round(rssMb)} MB RSS+swap` : '';
+    const turns = st.turns;
     _recycleRequested.delete(root);
-    const msg = `♻️ Recycled the grok ${what} (${verdict.reason}; ${st.turns} turns${mem}) — the session is restored on the next turn`;
+    await stopBackend(root, id, log);
+    const msg = `♻️ Recycled the grok ${what} (${verdict.reason}; ${turns} turns${mem}) — the session is restored on the next turn`;
     log(msg);
     _emitGrokHook(root, 'Notification', { message: msg, title: 'grok recycled' });
     return true;
@@ -2390,16 +2429,108 @@ function maybeRecycleBackend(root: string, log: (msg: string) => void, opts: { c
   }
 }
 
+// ── MID-TURN interrupt (1.10.9): hard memory cap + restart during a long turn ──
+// A long turn can take a leader from 1.5 GB to 8 GB before any turn boundary.
+// While a turn runs, a monitor measures the backend tree (RSS+swap) every
+// AUTODEV_GROK_HARDCAP_POLL_MS (15 s); above `grokRecycle.hardMaxMb` — or on an
+// explicit restart — it cancels the turn (ACP session/cancel, SIGKILL after the
+// grace), the turn path recycles the backend, restores the session and sends a
+// short "continue where you left off" prompt, all inside the SAME loop turn (the
+// loop sees one turn; the exit file is written once at the very end).
+
+/** Pending mid-turn interrupt per root. */
+const _interrupts = new Map<string, { kind: 'hardcap' | 'restart'; reason: string }>();
+/** At most this many interrupt+continue rounds per loop turn (then the turn fails). */
+const MAX_INTERRUPT_RESUMES = 3;
+
+function hardCapPollMs(): number {
+  const v = Number(process.env['AUTODEV_GROK_HARDCAP_POLL_MS']);
+  return Number.isFinite(v) && v >= 50 ? v : 15_000;
+}
+
+/** The prompt that resumes an interrupted task on the restored session. PURE. */
+export function grokContinuePrompt(kind: 'hardcap' | 'restart', reason: string): string {
+  const why = kind === 'hardcap'
+    ? `the grok process went over its memory limit (${reason})`
+    : 'a restart was requested';
+  return `[AutoDev] Your previous turn was interrupted because ${why}. The grok process was restarted and your session was restored. Continue the task exactly where you left off — do not start over, do not repeat finished steps, and only mark the task done when all of it is really finished.`;
+}
+
+/**
+ * Interrupt the RUNNING ACP turn of `root` (hard cap / restart). Returns false
+ * when there is no busy ACP turn. Never throws.
+ */
+function interruptGrokTurn(root: string, kind: 'hardcap' | 'restart', reason: string, log: (msg: string) => void): boolean {
+  const sess = _acpSessions.get(root);
+  if (!sess || !sess.isBusy() || !_busyRoots.has(root) || _cancelRequested.has(root)) { return false; }
+  if (_interrupts.has(root)) { return true; }
+  _interrupts.set(root, { kind, reason });
+  const msg = kind === 'hardcap'
+    ? `🧯 grok: ${reason} during a turn — interrupting it, restarting grok, then continuing the task`
+    : '♻️ grok: restart requested during a turn — interrupting it, restarting grok, then continuing the task';
+  log(msg);
+  _emitGrokHook(root, 'Notification', { message: msg, title: kind === 'hardcap' ? 'grok memory cap' : 'grok restart' });
+  void sess.cancelTurn({ graceMs: grokKillGraceMs(), restart: false });
+  return true;
+}
+
+/** Per root: the first hard-cap reading of the current backend process. When a
+ *  freshly (re)started backend is ALREADY near the cap (the restored session
+ *  alone is that big), interrupting again cannot help — the cap is paused for
+ *  that process instead of looping (the turn-end recycle still applies). */
+const _hardCapFirst = new Map<string, { key: string; paused: boolean }>();
+/** Roots whose backend was just restarted BY the hard cap (see _hardCapFirst). */
+const _hardCapRestarted = new Set<string>();
+
+/** Start the per-turn hard-cap monitor for `root`; returns its stop function. */
+function startHardCapMonitor(root: string, log: (msg: string) => void): () => void {
+  const timer = setInterval(() => {
+    try {
+      if (_interrupts.has(root) || _cancelRequested.has(root)) { return; }
+      const limits = currentRecycleLimits();
+      if (!limits.enabled || !(limits.hardMaxMb > 0)) { return; }
+      const id = backendIdentity(root);
+      if (!id) { return; }
+      const mb = backendRssMb(root, id, 0);
+      let first = _hardCapFirst.get(root);
+      if (!first || first.key !== id.key) {
+        // Only a process the hard cap itself just restarted can be paused: an
+        // adopted / long-lived backend over the cap is exactly what to recycle.
+        const afterCap = _hardCapRestarted.delete(root);
+        first = { key: id.key, paused: afterCap && mb !== null && mb > 0.9 * limits.hardMaxMb };
+        _hardCapFirst.set(root, first);
+        if (first.paused) {
+          const msg = `⚠️ grok: this process already uses ${Math.round(mb ?? 0)} MB (RSS+swap) right after start — at least 90% of the hard cap ${limits.hardMaxMb} MB, so restarting cannot help; the mid-turn cap is paused for this process (raise grokRecycle.hardMaxMb, or start a fresh session)`;
+          log(msg);
+          _emitGrokHook(root, 'Notification', { message: msg, title: 'grok memory cap' });
+        }
+      }
+      if (first.paused) { return; }
+      const v = decideHardCap(mb, limits);
+      if (v.interrupt) { interruptGrokTurn(root, 'hardcap', v.reason ?? 'memory over the hard cap', log); }
+    } catch { /* best effort */ }
+  }, hardCapPollMs());
+  try { timer.unref?.(); } catch { /* ignore */ }
+  return () => clearInterval(timer);
+}
+
 /**
  * Ask for the grok backend of `root` to be restarted (office restart_agent /
- * `/restart`). Idle → now; mid-turn → at the end of the turn (never mid-turn).
- * The session is restored on the next turn.
+ * `/restart`). Idle → now. During a persistent-ACP turn → the turn is
+ * interrupted, grok restarted and the task continued ('interrupting'). Other
+ * busy paths (tmux / headless, a queued steer) → at the end of the turn.
  */
-export function requestGrokRecycle(root: string, log: (msg: string) => void): 'now' | 'queued' | 'none' {
+export function requestGrokRecycle(root: string, log: (msg: string) => void): 'now' | 'queued' | 'interrupting' | 'none' {
   _recycleRequested.add(root);
   const busy = _busyRoots.has(root) || !!_acpSessions.get(root)?.isBusy() || _ensureInflight.has(root);
-  if (busy) { log('♻️ grok: restart requested — the process is recycled when the current turn ends'); return 'queued'; }
-  return maybeRecycleBackend(root, log) ? 'now' : 'none';
+  if (busy) {
+    if (interruptGrokTurn(root, 'restart', 'restart requested', log)) { return 'interrupting'; }
+    log('♻️ grok: restart requested — the process is recycled when the current turn ends');
+    return 'queued';
+  }
+  if (!backendIdentity(root)) { _recycleRequested.delete(root); return 'none'; }
+  void maybeRecycleBackend(root, log);
+  return 'now';
 }
 
 /** Test seam: the pure parts live in ./recycle; this exposes the per-root state. */
@@ -2487,10 +2618,13 @@ export function sendGrokAcpPrompt(
     // Persist the session id so a restart can session/load it (resume-on-restart).
     if (sess.sessionId) { try { saveSessionId(root, providerId, sess.sessionId); } catch { /* ignore */ } }
     if (_cancelRequested.has(root)) { endCancelled('before the prompt was sent'); return; }
-    const runTurnSafe = async (s: GrokAcpSession): Promise<{ clean: boolean; stopReason: string; error?: string }> => {
-      try { return await s.runTurn(promptText, sink); }
+    const runTurnSafe = async (s: GrokAcpSession, text: string = promptText): Promise<{ clean: boolean; stopReason: string; error?: string }> => {
+      try { return await s.runTurn(text, sink); }
       catch (err) { return { clean: false, stopReason: 'exception', error: (err as Error)?.message ?? String(err) }; }
     };
+    // Mid-turn hard memory cap (+ restart during a turn): see interruptGrokTurn.
+    const stopMonitor = startHardCapMonitor(root, log);
+    try {
     let res = await runTurnSafe(sess);
     // Leader POISON-ESCAPE: the warm session was rejected (keepalive died / stale
     // id). Reap the leader + session/new on a FRESH leader, then retry ONCE.
@@ -2521,6 +2655,42 @@ export function sendGrokAcpPrompt(
         res = await runTurnSafe(sess);
       } catch (err) { res = { clean: false, stopReason: 'resume-recover-failed', error: (err as Error)?.message ?? String(err) }; }
     }
+    // INTERRUPTED (hard memory cap / restart during the turn): recycle the
+    // backend, restore the session on a fresh process and continue the task with
+    // a short prompt — still the same loop turn. Bounded by MAX_INTERRUPT_RESUMES.
+    let resumes = 0;
+    while (_interrupts.has(root) && !_cancelRequested.has(root)) {
+      const it = _interrupts.get(root)!;
+      _interrupts.delete(root);
+      if (resumes >= MAX_INTERRUPT_RESUMES) {
+        log(`Grok ACP: interrupted ${resumes + 1} times in one turn (${it.reason}) — giving up on this turn; the loop retries the task`);
+        res = { clean: false, stopReason: 'interrupted', error: `grok was interrupted ${resumes + 1} times in one turn (${it.reason})` };
+        await maybeRecycleBackend(root, log, { force: it.reason });
+        break;
+      }
+      resumes++;
+      if (it.kind === 'hardcap') { _hardCapRestarted.add(root); } else { _hardCapRestarted.delete(root); }
+      if (!(await maybeRecycleBackend(root, log, { force: it.kind === 'hardcap' ? it.reason : 'restart requested' }))) {
+        // Either the cancel already had to SIGKILL it (it ignored session/cancel),
+        // or a queued message keeps it busy (then it is recycled at a later boundary).
+        const why = it.kind === 'hardcap' ? it.reason : 'restart requested';
+        const msg = backendIdentity(root)
+          ? `♻️ grok is still busy with a queued message (${why}) — continuing on the same process; it is recycled at the next boundary`
+          : `♻️ The grok process was stopped (${why}) — restoring the session`;
+        if (backendIdentity(root)) { _recycleRequested.add(root); }
+        log(msg);
+        _emitGrokHook(root, 'Notification', { message: msg, title: 'grok recycled' });
+      }
+      sink(`\n[AutoDev: ${it.kind === 'hardcap' ? it.reason : 'restart requested'} — grok was restarted; continuing the task]\n`);
+      try {
+        sess = await ensureAcpSession(root, providerId, model, log, undefined);
+        await sess.ensureReady();
+        if (sess.sessionId) { try { saveSessionId(root, providerId, sess.sessionId); } catch { /* ignore */ } }
+        if (_cancelRequested.has(root)) { break; }
+        log(`Grok ACP: session restored after the interrupt — continuing the task (${resumes}/${MAX_INTERRUPT_RESUMES})`);
+        res = await runTurnSafe(sess, grokContinuePrompt(it.kind, it.reason));
+      } catch (err) { res = { clean: false, stopReason: 'interrupt-resume-failed', error: (err as Error)?.message ?? String(err) }; }
+    }
     if (!res.clean && res.error) {
       try { fs.appendFileSync(stdoutFile, `\n[Grok ACP: turn ended ${res.stopReason} — ${res.error}]\n`, 'utf8'); } catch { /* ignore */ }
       // AUTH failure mid-turn (token expired between turns): surface reauth_required
@@ -2536,9 +2706,10 @@ export function sendGrokAcpPrompt(
     // Turn boundary: recycle a bloated / old backend BEFORE the loop sees the exit
     // file, so the next turn (or a steer drained at this boundary) starts fresh.
     // A steer still queued inside grok keeps it busy → checked again next turn.
-    maybeRecycleBackend(root, log, { countTurn: true });
+    await maybeRecycleBackend(root, log, { countTurn: true });
     try { fs.writeFileSync(exitFile, `${code}\n`, 'utf8'); } catch { /* ignore */ }
     _busyRoots.delete(root);
+    } finally { stopMonitor(); _interrupts.delete(root); }
   })();
 }
 

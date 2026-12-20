@@ -16,6 +16,7 @@
 
 import { AcpSession, decodeAcpUpdateStandard } from '../acp/AcpSession';
 import type { AcpLaunchSpec } from '../acp/AcpSession';
+import { applyGrokTracePolicyToProcess } from './tracePolicy';
 
 // Backward-compatible re-exports (tui.ts + test/grokAcpSession.smoke.mjs import
 // these from here). decodeAcpUpdate is the standard decoder — it already handles
@@ -77,6 +78,9 @@ export class GrokAcpSession extends AcpSession {
     mcpServers?: unknown[];
   }) {
     const spec = opts.leaderSocket ? grokLeaderClientSpec(opts.leaderSocket) : GROK_ACP_SPEC;
+    // Trace upload off unless the user opted in (tracePolicy.ts) — set on
+    // process.env so this child (spawned later, on ensureReady) inherits it.
+    try { applyGrokTracePolicyToProcess(); } catch { /* best effort */ }
     super({ ...opts, spec, attachWithoutLoad: opts.attachWithoutLoad });
   }
 }

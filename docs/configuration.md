@@ -153,7 +153,7 @@ no allowed senders, nothing is accepted.
 | `grokRecycle.maxTurns` | `config set --user`, by hand | Recycle after this many turns. Default `150`; `0` = no turn limit |
 | `grokRecycle.hardMaxMb` | `config set --user`, by hand | Hard memory cap checked **during** a turn (MB, RSS + swap). Default `max(2 × maxRssMb, 3500)`; `0` = off |
 | `grokTraceUpload` | `config set --user`, by hand | `true` lets grok upload session traces to xAI. Default `false` (see [Grok session traces](#grok-session-traces)) |
-| `claudeTelemetry` | `config set --user`, by hand | `true` lets Claude Code send usage telemetry and error reports. Default `false` (see [Provider telemetry](#provider-telemetry)) |
+| `claudeTelemetry` | `config set --user`, by hand | `true` lets Claude Code send error reports, feedback and surveys. Default `false` (see [Provider telemetry](#provider-telemetry)) |
 | `opencodeTelemetry` | `config set --user`, by hand | `true` lets opencode share sessions. Default `false` (see [Provider telemetry](#provider-telemetry)) |
 | `claudeTranscriptDays` | `config set --user`, by hand | Days an agent's own Claude transcripts are kept. Default `30`; `0` = AutoDev removes and trims nothing (see [Provider files on disk](#provider-files-on-disk)) |
 
@@ -249,7 +249,6 @@ yourself is unaffected. Terminals opened in the desktop app count as started by 
 
 | Tool | Set by AutoDev | Effect |
 |------|----------------|--------|
-| Claude Code | `DISABLE_TELEMETRY=1` | No usage events. Claude Code also stops fetching feature flags, see below |
 | Claude Code | `DISABLE_ERROR_REPORTING=1` | No error reports |
 | Claude Code | `DISABLE_FEEDBACK_COMMAND=1` | No `/feedback`, `/bug` and `/share`, which send the conversation |
 | Claude Code | `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1` | No session surveys |
@@ -259,12 +258,12 @@ yourself is unaffected. Terminals opened in the desktop app count as started by 
 opencode has no usage analytics, and its OpenTelemetry export stays off unless you configure
 it. AutoDev has no Codex provider. It sets nothing for Copilot.
 
-Without feature flags, Claude Code does not offer some newer features, such as Remote
-Control, claude.ai skill and plugin features, `/restart` and, outside an interactive
-terminal, MCP tasks. Claude Code's
-[environment variable docs](https://code.claude.com/docs/en/env-vars#features-that-need-feature-flag-fetching)
-have the list. If an agent needs one of them, turn telemetry back on. AutoDev does not use
-`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, because that also stops Claude Code's updates.
+Claude Code's basic usage events (`DISABLE_TELEMETRY`) stay on. Turning them off also stops
+feature-flag fetching: [Remote Control](https://code.claude.com/docs/en/remote-control) then
+no longer connects by default, and is unavailable on Claude Code before 2.1.283 or when your
+organization requires Trusted Devices. Those events do not include code, file paths or
+commands. To turn them off anyway, export `DISABLE_TELEMETRY=1` yourself. AutoDev does not use
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, which blocks Remote Control and stops updates.
 
 ```bash
 autodev config set claudeTelemetry true --user     # ~/.autodev/config.json

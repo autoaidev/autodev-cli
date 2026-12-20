@@ -57,7 +57,7 @@ const USER_SET_KEYS: Record<string, unknown> = {
   // Let grok upload session traces (full conversations, code included) to xAI.
   // Default false: AutoDev sets GROK_TELEMETRY_TRACE_UPLOAD=false (tracePolicy.ts).
   grokTraceUpload: false,
-  // Let claude send usage telemetry / error reports, and opencode share sessions
+  // Let claude send error reports / feedback, and opencode share sessions
   // (core/providerTelemetry.ts). Default false.
   claudeTelemetry: false,
   opencodeTelemetry: false,

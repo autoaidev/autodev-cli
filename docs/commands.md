@@ -200,7 +200,7 @@ autodev config set hookEvents.maxSizeMb 100 --user   # ~/.autodev/config.json
 autodev config set hookEvents.autoPrune off --user   # never prune hook logs
 autodev config set grokRecycle.maxRssMb 2500 --user  # recycle grok above 2.5 GB
 autodev config set grokTraceUpload true --user       # let grok upload session traces to xAI
-autodev config set claudeTelemetry true --user       # let claude send usage telemetry
+autodev config set claudeTelemetry true --user       # let claude send error reports and feedback
 ```
 
 - `config set <key> <value> --user`: write a key in `~/.autodev/config.json` instead.

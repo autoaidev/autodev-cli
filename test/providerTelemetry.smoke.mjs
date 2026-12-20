@@ -11,8 +11,9 @@ import { fileURLToPath } from 'node:url';
 
 const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prov-telemetry-')));
 process.env.HOME = process.env.USERPROFILE = home;
-const CLAUDE = ['DISABLE_TELEMETRY', 'DISABLE_ERROR_REPORTING', 'DISABLE_FEEDBACK_COMMAND', 'CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY'];
-for (const k of [...CLAUDE, 'OPENCODE_DISABLE_SHARE', 'CLAUDE_CODE_TRANSCRIPT_LOCAL_GC', 'CLAUDE_CONFIG_DIR', 'XDG_DATA_HOME', 'AUTODEV_CLAUDE_TELEMETRY', 'AUTODEV_OPENCODE_TELEMETRY', 'AUTODEV_CLAUDE_TELEMETRY_INJECTED', 'AUTODEV_OPENCODE_TELEMETRY_INJECTED']) { delete process.env[k]; }
+const CLAUDE = ['DISABLE_ERROR_REPORTING', 'DISABLE_FEEDBACK_COMMAND', 'CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY'];
+const BLOCKS_REMOTE_CONTROL = ['DISABLE_TELEMETRY', 'DO_NOT_TRACK', 'DISABLE_GROWTHBOOK', 'CLAUDE_CODE_DISABLE_FEATURE_FLAGS', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'];
+for (const k of [...CLAUDE, ...BLOCKS_REMOTE_CONTROL, 'OPENCODE_DISABLE_SHARE', 'CLAUDE_CODE_TRANSCRIPT_LOCAL_GC', 'CLAUDE_CONFIG_DIR', 'XDG_DATA_HOME', 'AUTODEV_CLAUDE_TELEMETRY', 'AUTODEV_OPENCODE_TELEMETRY', 'AUTODEV_CLAUDE_TELEMETRY_INJECTED', 'AUTODEV_OPENCODE_TELEMETRY_INJECTED']) { delete process.env[k]; }
 process.env.AUTODEV_CLAUDE_CLI_PERSISTENT = '0';
 process.env.AUTODEV_OPENCODE_CLI_PERSISTENT = '0';
 
@@ -48,6 +49,13 @@ await ok("a variable the user exported (also empty) is never changed, whatever t
   T.applyTelemetryEnv('claude', e, { claudeTelemetry: true });
   assert.deepEqual(e, { DISABLE_TELEMETRY: '', DISABLE_ERROR_REPORTING: 'mine' });
 });
+await ok('a DISABLE_TELEMETRY that 1.10.12 set is cleared; one the user set stays', () => {
+  const e = { DISABLE_TELEMETRY: '1', AUTODEV_CLAUDE_TELEMETRY_INJECTED: 'DISABLE_TELEMETRY,DISABLE_ERROR_REPORTING', DISABLE_ERROR_REPORTING: '1' };
+  T.applyTelemetryEnv('claude', e, {});
+  assert.ok(!('DISABLE_TELEMETRY' in e)); assert.equal(e.DISABLE_ERROR_REPORTING, '1');
+  const u = { DISABLE_TELEMETRY: '1' }; T.applyTelemetryEnv('claude', u, {});
+  assert.equal(u.DISABLE_TELEMETRY, '1');
+});
 
 const root = path.join(home, 'my.agent'); fs.mkdirSync(path.join(root, '.autodev'), { recursive: true });
 const bin = path.join(home, 'bin'); fs.mkdirSync(bin);
@@ -65,6 +73,7 @@ if (process.platform !== 'win32') {
   await ok('the real dispatch command hands the settings to claude / opencode, and logs it', async () => {
     const c = await run(claude.ClaudeCliProvider, 'claude');
     for (const k of [...CLAUDE, 'CLAUDE_CODE_TRANSCRIPT_LOCAL_GC']) { assert.ok(c.env.includes(`${k}=1`), k); }
+    for (const k of BLOCKS_REMOTE_CONTROL) { assert.ok(!c.env.some((l) => l.startsWith(`${k}=`)), `${k} would limit Remote Control`); }
     assert.match(c.logs.join('\n'), /claudeTelemetry true --user/);
     const o = await run(opencode.OpenCodeCliProvider, 'opencode');
     assert.ok(o.env.includes('OPENCODE_DISABLE_SHARE=1'));

@@ -113,8 +113,8 @@ which the loop forwards to the office:
   located under `~/.claude/projects/` (or `$CLAUDE_CONFIG_DIR/projects/`).
 - **Model:** `claudeModel` (e.g. `opus`, `sonnet`, `claude-sonnet-4-5`); a `-1m` suffix is
   stripped.
-- **Telemetry:** off, and the agent's transcripts are bounded. Some Claude Code features
-  need it on; opt in with `autodev config set claudeTelemetry true --user`. See
+- **Telemetry:** error reports, feedback and surveys are off; basic usage events stay on
+  because Remote Control relies on them. The agent's transcripts are bounded. See
   [configuration](configuration.md#provider-telemetry).
 
 ## Grok: `grok-acp`, `grok-cli`, `grok-tui`

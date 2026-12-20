@@ -3,12 +3,14 @@
 // equivalent is providers/grok/tracePolicy.ts. AutoDev turns these OFF for the
 // processes IT starts; it never edits the tools' own config files.
 //
-//   claude   (docs: code.claude.com/docs/en/env-vars; checked on 2.1.351: no
-//             POST to /api/event_logging with them set)
-//     DISABLE_TELEMETRY, DISABLE_ERROR_REPORTING, DISABLE_FEEDBACK_COMMAND,
-//     CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY. NOT CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:
-//     that one also stops updates. DISABLE_TELEMETRY also stops Claude Code from
-//     fetching feature flags (documented side effect).
+//   claude   (docs: code.claude.com/docs/en/env-vars for the
+//             variable names)
+//     DISABLE_ERROR_REPORTING, DISABLE_FEEDBACK_COMMAND,
+//     CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY. Deliberately NOT DISABLE_TELEMETRY (1.10.13):
+//     it stops feature-flag fetching, which Remote Control relies on — no auto-connect,
+//     and not available at all on Claude Code < 2.1.283 or with Trusted Devices. Its
+//     events carry no code, paths or commands. NOR
+//     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: that blocks Remote Control and updates.
 //   opencode (checked on 1.14.22: an auto-share run creates no share)
 //     OPENCODE_DISABLE_SHARE. opencode has no usage analytics; its OpenTelemetry
 //     export is off unless the user configures it.
@@ -27,7 +29,6 @@ export type TelemetryFamily = 'claude' | 'opencode';
 
 export const TELEMETRY_OFF_ENV: Record<TelemetryFamily, Record<string, string>> = {
   claude: {
-    DISABLE_TELEMETRY: '1',
     DISABLE_ERROR_REPORTING: '1',
     DISABLE_FEEDBACK_COMMAND: '1',
     CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: '1',
@@ -71,6 +72,8 @@ export function applyTelemetryEnv(
   const mark = telemetryMark(family);
   const ours = new Set(String(env[mark] ?? '').split(',').filter(Boolean));
   const allowed = telemetryAllowed(family, config, env);
+  // Set by an older version (e.g. inherited DISABLE_TELEMETRY), no longer wanted.
+  for (const k of ours) { if (!(k in TELEMETRY_OFF_ENV[family])) { delete env[k]; ours.delete(k); } }
   for (const [k, v] of Object.entries(TELEMETRY_OFF_ENV[family])) {
     if (allowed) {
       if (ours.has(k)) { delete env[k]; }
@@ -90,7 +93,7 @@ export function announceTelemetry(family: TelemetryFamily, log: (m: string) => v
   const { allowed } = applyTelemetryEnv(family);
   if (_announced.has(family)) { return; }
   _announced.add(family);
-  const what = family === 'claude' ? 'claude: usage telemetry and error reports' : 'opencode: session sharing';
+  const what = family === 'claude' ? 'claude: error reports and feedback uploads' : 'opencode: session sharing';
   log(allowed
     ? `${what} allowed (${family}Telemetry is on)`
     : `${what} off. To allow, run \`autodev config set ${family}Telemetry true --user\``);

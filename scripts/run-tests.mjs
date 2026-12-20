@@ -161,6 +161,7 @@ export const TESTS = [
   "test/attachedOwnSession.smoke.mjs",
   "test/machineIdentity.smoke.mjs",
   "test/opencodeServeReaper.smoke.mjs",
+  "test/opencodeServer.smoke.mjs",
   "test/messagesPrune.smoke.mjs"
 ];
 

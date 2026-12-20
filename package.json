@@ -1,6 +1,6 @@
 {
   "name": "autodev-cli",
-  "version": "1.10.13",
+  "version": "1.10.14",
   "description": "AutoAIDev CLI — autonomous AI task loop with VS Code / Cursor launcher",
   "author": "Peter Ivanov <peter@microweber.com>",
   "license": "MIT",
@@ -64,7 +64,6 @@
     "test": "node scripts/run-tests.mjs"
   },
   "dependencies": {
-    "@opencode-ai/sdk": "^1.14.41",
     "@raylin01/claude-client": "^0.3.3",
     "adm-zip": "^0.6.0",
     "commander": "^12.1.0",
@@ -86,5 +85,11 @@
   },
   "optionalDependencies": {
     "node-pty": "^1.1.0"
+  },
+  "overrides": {
+    "test-exclude": {
+      "glob": "^15.0.9",
+      "minimatch": "^11.0.19"
+    }
   }
 }

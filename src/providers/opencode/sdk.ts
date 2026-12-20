@@ -1,7 +1,8 @@
 // ---------------------------------------------------------------------------
-// opencodeSdkProvider -- long-running OpenCode session via @opencode-ai/sdk.
+// opencodeSdkProvider -- long-running OpenCode session over `opencode serve`
+// (our own launcher + client, see ./server; @opencode-ai/sdk is not used).
 //
-// Uses createOpencode() to start the OpenCode server in-process and keeps it
+// Uses createOpencode() to start the OpenCode server as a child and keeps it
 // alive per workspace root.  Each task calls session.promptAsync() and
 // iterates the global event stream to collect streaming output, completing
 // when session.idle fires for the active session.
@@ -14,8 +15,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as net from 'net';
 import { execSync } from 'child_process';
-import { pathToFileURL } from 'url';
 import { OPENCODE_PORT_MAX, OPENCODE_PORT_MIN, procReaperAvailable, reapOpencodeServePort, sweepOrphanOpencodeServes } from './serveReaper';
+import { createOpencode, type ModelSpec, type OpencodeClient as SdkClient, type OpencodeServer as SdkServer } from './server';
 import { normalizeEvent } from '../../hookEventNormalizer';
 import { recordHookEvent } from '../../core/hookSink';
 import { LiveNarrationStreamer, appendHookEventLine } from '../../core/liveNarration';
@@ -31,37 +32,6 @@ import { CANCELLED_EXIT_CODE, cancelBudget, cancelGraceMs, waitUntil, withTimeou
 // Re-export the durable-steer primitives so the task loop can reach them through
 // the same opencodeSdkProvider barrel it already uses.
 export { opencodeAcpEnabled, hasOpencodeAcpSession, steerOpencodeAcpTracked, ensureOpencodeAcpSteer, withdrawOpencodeAcpSteer } from './acp';
-
-// ---------------------------------------------------------------------------
-// Minimal TypeScript interfaces for the parts of the SDK we use.
-// The module is imported dynamically at runtime so we stay loosely coupled
-// and avoid module-system issues with the ESM-only SDK package.
-// ---------------------------------------------------------------------------
-
-interface TextPart { type: 'text'; text: string; }
-interface ModelSpec { providerID: string; modelID: string; }
-
-interface SdkSession {
-  create(opts: { query?: { directory?: string }; body?: { title?: string } }): Promise<{ data: { id: string } }>;
-  promptAsync(opts: { path: { id: string }; body: { parts: TextPart[]; model?: ModelSpec } }): Promise<unknown>;
-  abort(opts: { path: { id: string } }): Promise<unknown>;
-  postSessionIdPermissionsPermissionId(opts: { path: { id: string; permissionID: string }; body?: { response: 'once' | 'always' | 'reject' } }): Promise<unknown>;
-}
-
-interface SdkGlobal {
-  event(opts?: Record<string, unknown>): Promise<{ stream: AsyncGenerator<unknown> }>;
-}
-
-interface SdkClient {
-  session: SdkSession;
-  global: SdkGlobal;
-}
-
-interface SdkServer { url: string; close(): void; }
-
-interface SdkModule {
-  createOpencode(opts?: Record<string, unknown>): Promise<{ client: SdkClient; server: SdkServer }>;
-}
 
 // ---------------------------------------------------------------------------
 // Per-workspace persistent state.
@@ -124,33 +94,6 @@ export async function steerOpencodeSdk(root: string, text: string, log: (msg: st
 }
 
 // ---------------------------------------------------------------------------
-// Lazy SDK loader — uses dynamic import() so esbuild resolves the ESM-only
-// package using its "import" export condition at bundle time.
-// ---------------------------------------------------------------------------
-
-let _sdkCache: SdkModule | null = null;
-
-// Walk up from __dirname to find @opencode-ai/sdk/dist/index.js.
-// We import by absolute path to bypass the exports map resolution entirely —
-// bare specifier import('@opencode-ai/sdk') uses CJS resolution in a CJS bundle
-// and fails because the package only defines an "import" condition (no "require").
-function _findSdkEntryPath(): string {
-  let dir = __dirname;
-  // eslint-disable-next-line no-constant-condition
-  while (true) {
-    const candidate = path.join(dir, 'node_modules', '@opencode-ai', 'sdk', 'dist', 'index.js');
-    if (fs.existsSync(candidate)) {
-      return candidate;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) {
-      throw new Error('@opencode-ai/sdk not found in any node_modules above ' + __dirname);
-    }
-    dir = parent;
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Persistent-process gate for opencode-CLI (Phase 2).
 //
 // opencode-cli historically spawned a fresh `opencode run -s <id>` process
@@ -162,21 +105,12 @@ function _findSdkEntryPath(): string {
 // agree on persistent-vs-command per turn.
 // ---------------------------------------------------------------------------
 
-/** Cached: is the @opencode-ai/sdk entry resolvable from a node_modules above us? */
-let _opencodeSdkTransportAvailable: boolean | null = null;
-export function opencodeSdkTransportAvailable(): boolean {
-  if (_opencodeSdkTransportAvailable !== null) { return _opencodeSdkTransportAvailable; }
-  try { _findSdkEntryPath(); _opencodeSdkTransportAvailable = true; }
-  catch { _opencodeSdkTransportAvailable = false; }
-  return _opencodeSdkTransportAvailable;
-}
-
 /**
  * Whether opencode-cli should run PERSISTENT (reuse the opencode-sdk server +
  * session across turns) instead of spawning a fresh `opencode run` command each
- * turn. Gated by AUTODEV_OPENCODE_CLI_PERSISTENT (default ON when the SDK is
- * resolvable; set to false/0/off/no to force the legacy per-turn command path)
- * AND the SDK entry being resolvable. When false the CLI ProviderManager returns
+ * turn. Gated by AUTODEV_OPENCODE_CLI_PERSISTENT (default ON; set to
+ * false/0/off/no to force the legacy per-turn command path — the VS Code
+ * extension does, so opencode-cli keeps running in a terminal). When false the CLI ProviderManager returns
  * its `{command}` outcome and nothing regresses.
  */
 let _opencodeCliPersistentTestOverride: boolean | null = null;
@@ -186,22 +120,7 @@ export function opencodeCliPersistentEnabled(env: NodeJS.ProcessEnv = process.en
   if (_opencodeCliPersistentTestOverride !== null) { return _opencodeCliPersistentTestOverride; }
   const raw = String(env['AUTODEV_OPENCODE_CLI_PERSISTENT'] ?? '').toLowerCase();
   if (raw === 'false' || raw === '0' || raw === 'off' || raw === 'no') { return false; }
-  return opencodeSdkTransportAvailable();
-}
-
-// Use new Function() to prevent esbuild from transforming import(path) to require(path).
-// require() cannot load ESM files; a native ESM import() is required.
-const _dynamicImport = new Function('p', 'return import(p)') as (p: string) => Promise<unknown>;
-
-async function _getSdk(): Promise<SdkModule> {
-  if (!_sdkCache) {
-    const sdkPath = _findSdkEntryPath();
-    // pathToFileURL handles Windows drive-letter paths (e.g. H:\...) which
-    // Node's ESM loader rejects as unknown URL schemes unless converted to file://
-    const sdkUrl = pathToFileURL(sdkPath).href;
-    _sdkCache = (await _dynamicImport(sdkUrl)) as unknown as SdkModule;
-  }
-  return _sdkCache;
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -246,10 +165,9 @@ async function getOrCreate(
   // Before binding a new port, reap serves orphaned to init by a dead host
   // (each holds ~400 MB forever). Serves with a live parent are left alone.
   if (procReaperAvailable()) { try { sweepOrphanOpencodeServes({ log }); } catch { /* best-effort */ } }
-  const sdk = await _getSdk();
   const port = await findFreePort();
   log(`OpenCode SDK: using port ${port}`);
-  const { client, server } = await sdk.createOpencode(port ? { port } : {});
+  const { client, server } = await createOpencode({ port });
   log(`OpenCode SDK: server ready at ${server.url}`);
 
   let sessionId: string;
@@ -601,12 +519,17 @@ function _sendOpencodeSdkServerPrompt(
           ...(modelSpec ? { model: modelSpec } : {}),
         },
       });
+      // A rejected prompt never goes idle: remember it and fail the turn at the next
+      // event (heartbeats arrive every few seconds).
+      let promptError: unknown;
+      promptPromise.catch(e => { promptError = e; });
 
       // Drain the event stream until session.idle for this session.
       const deadline = Date.now() + 30 * 60_000; // 30-minute safety cap
       let _lineBuf = '';
 
       for await (const raw of evStream) {
+        if (promptError && !_cancelRequested.has(root)) { throw promptError; }
         if (Date.now() > deadline) {
           log('OpenCode SDK: ⚠ 30-minute deadline exceeded — stopping event stream');
           break;
@@ -762,7 +685,7 @@ function _serverPortFromUrl(url: string | undefined): number | null {
 /**
  * Belt-and-suspenders reaper for the `opencode serve` child the SDK spawns on the
  * createOpencode (fallback) path. The SDK's `server.close()` only sends a single
- * SIGTERM to the direct child (see @opencode-ai/sdk process.stop); a serve
+ * SIGTERM to the direct child (see ./server stop()); a serve
  * process that ignores SIGTERM — or whose grandchildren reparent to init — is
  * left ORPHANED holding the port. We locate whatever is still bound to the
  * server's port and force-kill it (tree-kill on Windows). Best-effort and fully

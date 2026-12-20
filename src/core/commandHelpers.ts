@@ -74,8 +74,8 @@ export function writeCombinedFile(root: string, agentProfileFile: string, messag
 export const TEMP_COMBINED_KEEP = 5;
 /** A `temp_*` file younger than this is never removed (a long turn may still read it). */
 export const TEMP_COMBINED_MIN_AGE_MS = 30 * 60 * 1000;
-/** Newest `MESSAGE_<ts>.md` task messages kept (same bound as session-output files). */
-export const MESSAGE_FILES_KEEP = 100;
+/** Newest `MESSAGE_<ts>.md` task messages kept. */
+export const MESSAGE_FILES_KEEP = 300;
 
 /**
  * Bound `.autodev/messages/`: keep the newest TEMP_COMBINED_KEEP `temp_*.md`

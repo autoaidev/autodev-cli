@@ -1,5 +1,5 @@
 // .autodev/messages bound (CLI 1.10.10): temp_* keep newest 5 (and anything
-// < 30 min old), MESSAGE_* keep newest 100, attachments/ and other files untouched.
+// < 30 min old), MESSAGE_* keep newest MESSAGE_FILES_KEEP (300), attachments/ and other files untouched.
 import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -19,9 +19,8 @@ try {
     fs.writeFileSync(f, 'x'); fs.utimesSync(f, old, old);
   }
   const fresh = path.join(dir, 'temp_1600000000000.md'); fs.writeFileSync(fresh, 'young'); // oldest name, new mtime
-  for (let i = 0; i < 130; i++) {
-    const s = String(i).padStart(2, '0');
-    fs.writeFileSync(path.join(dir, `MESSAGE_20261201_10${s.slice(-2)}${String(Math.floor(i / 100)).padStart(2, '0')}.md`), 'm');
+  for (let i = 0; i < MESSAGE_FILES_KEEP + 30; i++) {
+    fs.writeFileSync(path.join(dir, `MESSAGE_20261201_${String(i).padStart(6, '0')}.md`), 'm');
   }
   pruneMessagesDir(root);
   const names = fs.readdirSync(dir);

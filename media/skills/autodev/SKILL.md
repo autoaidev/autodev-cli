@@ -43,7 +43,7 @@ This skill routes you to the AutoDev protocol files already in this workspace un
 - **Core Rules & File Placement** — keywords: core rules; read before editing; run tests yourself; file placement; subagents scope; never assume → read `.autodev/profile/06-core-rules.md`
 - **Parallel Specialist Panel (§2)** — keywords: specialist panel; architect coder reviewer tester ops; roles; blocker back to coder; parallel panel → read `.autodev/profile/09-parallel-panel.md`
 - **Subagent Context Management** — keywords: subagent context; CONTEXT.md; subagent brief; when to spawn; don't lose the goal; scoped task → read `.autodev/profile/19-subagent-context-management.md`
-- **Clean Up After Work — Close What You Open** — keywords: cleanup; close browser; chrome left open; playwright close; headless chrome; dev server; http.server; Xvfb; background process; orphan process; screenshots → read `.autodev/profile/21-clean-up-after-work.md`
+- **Clean Up After Work — Close What You Open** — keywords: cleanup; close browser; chrome left open; playwright close; headless chrome; dev server; vite; artisan serve; next dev; watcher; http.server; Xvfb; background process; orphan process; screenshots → read `.autodev/profile/21-clean-up-after-work.md`
 
 ### Memory, living docs & continuity
 

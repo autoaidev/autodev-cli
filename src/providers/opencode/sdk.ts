@@ -15,6 +15,7 @@ import * as path from 'path';
 import * as net from 'net';
 import { execSync } from 'child_process';
 import { pathToFileURL } from 'url';
+import { OPENCODE_PORT_MAX, OPENCODE_PORT_MIN, procReaperAvailable, reapOpencodeServePort, sweepOrphanOpencodeServes } from './serveReaper';
 import { normalizeEvent } from '../../hookEventNormalizer';
 import { recordHookEvent } from '../../core/hookSink';
 import { LiveNarrationStreamer, appendHookEventLine } from '../../core/liveNarration';
@@ -209,8 +210,8 @@ async function _getSdk(): Promise<SdkModule> {
 // their own port.
 // ---------------------------------------------------------------------------
 
-const BASE_PORT = 4096;
-const MAX_PORT  = 4200;
+const BASE_PORT = OPENCODE_PORT_MIN;
+const MAX_PORT  = OPENCODE_PORT_MAX;
 
 function isFree(port: number): Promise<boolean> {
   return new Promise(resolve => {
@@ -242,6 +243,9 @@ async function getOrCreate(
   }
 
   log('OpenCode SDK: starting server…');
+  // Before binding a new port, reap serves orphaned to init by a dead host
+  // (each holds ~400 MB forever). Serves with a live parent are left alone.
+  if (procReaperAvailable()) { try { sweepOrphanOpencodeServes({ log }); } catch { /* best-effort */ } }
   const sdk = await _getSdk();
   const port = await findFreePort();
   log(`OpenCode SDK: using port ${port}`);
@@ -493,7 +497,11 @@ async function _startEventLogger(root: string, client: SdkClient): Promise<void>
 function _evictClient(root: string): void {
   const s = _state.get(root);
   if (s) {
+    const port = _serverPortFromUrl(s.server.url);
     try { s.server.close(); } catch { /* ignore */ }
+    // close() is a single SIGTERM — make sure the serve really dies (SIGTERM →
+    // SIGKILL after grace) instead of orphaning to init on these error paths.
+    _reapOpencodeServerPort(port, _loggers.get(root) ?? (() => { /* no channel */ }));
     _state.delete(root);
     _loggers.delete(root);
     _textBuffer.delete(root);
@@ -771,9 +779,13 @@ function _reapOpencodeServerPort(port: number | null, log: (msg: string) => void
       try { out = execSync(`netstat -ano -p tcp | findstr :${port}`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { out = ''; }
       pids = [...new Set(out.split('\n').map(l => Number(l.trim().split(/\s+/).pop())).filter(n => Number.isFinite(n) && n > 0))];
       for (const pid of pids) { try { execSync(`taskkill /pid ${pid} /T /F`, { stdio: 'ignore' }); } catch { /* ignore */ } }
+    } else if (procReaperAvailable()) {
+      // Linux: /proc-based, same-uid, parent-checked, SIGTERM → SIGKILL after grace.
+      reapOpencodeServePort(port, { log });
+      return;
     } else {
       let out = '';
-      try { out = execSync(`lsof -ti tcp:${port} 2>/dev/null || true`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { out = ''; }
+      try { out = execSync(`lsof -ti tcp:${port} -sTCP:LISTEN 2>/dev/null || true`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { out = ''; }
       pids = [...new Set(out.split('\n').map(s => Number(s.trim())).filter(n => Number.isFinite(n) && n > 0 && n !== process.pid))];
       for (const pid of pids) { try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ } }
     }

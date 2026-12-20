@@ -10,6 +10,7 @@ import { ensureSoulSkeleton } from './connect';
 import { attachedPaths, isAttachedRoot, soulFilePath, soulRelPath } from './core/attachedFolder';
 import { removeCozempicHooks } from './cozempicHooks';
 import { fewFiles, teamTrackedAutodevFiles } from './core/projectGitignore';
+import { pruneMessagesDir } from './core/commandHelpers';
 
 // ---------------------------------------------------------------------------
 // File path constants — all files live under <workspace>/.autodev/
@@ -457,6 +458,7 @@ export function writeMessageFile(root: string, content: string): string {
   const dir = messagesDir(root);
   const filePath = path.join(dir, `MESSAGE_${timestamp()}.md`);
   fs.writeFileSync(filePath, content, 'utf8');
+  pruneMessagesDir(root); // keep newest MESSAGE_FILES_KEEP; never touches attachments/
   return filePath;
 }
 

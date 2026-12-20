@@ -60,7 +60,47 @@ export function writeCombinedFile(root: string, agentProfileFile: string, messag
     // Task message FIRST so the agent sees the current task immediately.
     combined = profileContent ? `${msgContent}\n\n---\n\n${profileContent}` : msgContent;
   }
+  // Reclaim the combined files of PREVIOUS turns (each embeds the whole PROGRAM.md
+  // and they were never deleted). Done here — at the start of the next dispatch —
+  // not right after dispatch, because providers READ this file during their turn
+  // (see reminder-dispatch-seam). Only old ones beyond the newest few are removed.
+  pruneMessagesDir(root);
   const combinedFile = path.join(msgsDir, `temp_${Date.now()}.md`);
   fs.writeFileSync(combinedFile, combined, 'utf8');
   return combinedFile;
+}
+
+/** Newest combined `temp_<ms>.md` files kept (current turn + a possible steer/overlap). */
+export const TEMP_COMBINED_KEEP = 5;
+/** A `temp_*` file younger than this is never removed (a long turn may still read it). */
+export const TEMP_COMBINED_MIN_AGE_MS = 30 * 60 * 1000;
+/** Newest `MESSAGE_<ts>.md` task messages kept (same bound as session-output files). */
+export const MESSAGE_FILES_KEEP = 100;
+
+/**
+ * Bound `.autodev/messages/`: keep the newest TEMP_COMBINED_KEEP `temp_*.md`
+ * (and any younger than TEMP_COMBINED_MIN_AGE_MS) and the newest
+ * MESSAGE_FILES_KEEP `MESSAGE_*.md`. Only plain files matching those two exact
+ * patterns directly in the dir are touched — `attachments/` and anything else is
+ * never visited. Best-effort; never throws.
+ */
+export function pruneMessagesDir(root: string, now = Date.now()): void {
+  const dir = path.join(root, '.autodev', 'messages');
+  let names: string[];
+  try { names = fs.readdirSync(dir); } catch { return; }
+  const temps = names.filter(n => /^temp_\d+\.md$/.test(n))
+    .sort((a, b) => Number(a.slice(5, -3)) - Number(b.slice(5, -3)));
+  for (const n of temps.slice(0, Math.max(0, temps.length - TEMP_COMBINED_KEEP))) {
+    const f = path.join(dir, n);
+    try {
+      const st = fs.lstatSync(f);
+      if (!st.isFile() || now - st.mtimeMs < TEMP_COMBINED_MIN_AGE_MS) { continue; }
+      fs.unlinkSync(f);
+    } catch { /* ignore */ }
+  }
+  const msgs = names.filter(n => /^MESSAGE_\d{8}_\d{6}\.md$/.test(n)).sort(); // timestamp-sortable
+  for (const n of msgs.slice(0, Math.max(0, msgs.length - MESSAGE_FILES_KEEP))) {
+    const f = path.join(dir, n);
+    try { if (fs.lstatSync(f).isFile()) { fs.unlinkSync(f); } } catch { /* ignore */ }
+  }
 }

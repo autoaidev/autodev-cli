@@ -1,5 +1,5 @@
-> **Digest:** Close what you open. Before you report a task done, stop every browser, dev server, virtual display and background process you started for it, and delete their temp profiles.
-<!-- autodev-keywords: cleanup; close browser; chrome left open; playwright close; headless chrome; dev server; http.server; Xvfb; background process; orphan process; screenshots -->
+> **Digest:** Close what you open. Before you report a task done, stop (by PID) every browser, dev server, watcher, virtual display and background process you started for it, and delete their temp profiles.
+<!-- autodev-keywords: cleanup; close browser; chrome left open; playwright close; headless chrome; dev server; vite; artisan serve; next dev; watcher; http.server; Xvfb; background process; orphan process; screenshots -->
 
 ## 0.21 Clean Up After Work — Close What You Open
 
@@ -12,13 +12,16 @@ is **not done** while the processes you started for it are still running.
 1. **Browsers:** close every browser you launched. Playwright/Puppeteer: `await browser.close()`
    in a `finally` block, not only on success. Playwright MCP: call `browser_close` when you
    no longer need the page. Never leave a headless Chrome/Chromium behind after a screenshot.
-2. **Servers and helpers:** stop the dev servers (`npm run dev`, `vite`, `php artisan serve`),
-   `python3 -m http.server`, `Xvfb`, tunnels and watchers you started. Prefer starting them
-   in a way you can stop: remember the PID (`$!`) and `kill <pid>` when done.
+2. **Dev servers and watchers:** stop, **by PID**, every dev server and watcher you started:
+   `vite` / `npm run dev`, `php artisan serve`, `python3 -m http.server`, `next dev`,
+   `tsc --watch` / `nodemon` / `npm run watch`, plus `Xvfb` and tunnels. Start them so you
+   can stop them: `cmd > /tmp/x.log 2>&1 & echo $!` and save the PID, then `kill <pid>`
+   (and `kill -9 <pid>` if it is still alive a few seconds later). These tools often spawn
+   children, so check that the port is free again afterwards.
 3. **Temp data:** delete the temp browser profiles (`--user-data-dir`), scratch worktrees
    and big screenshot folders you created, unless the user asked to keep them.
 4. **Check:** list your own leftovers before you finish, e.g.
-   `ps -u "$USER" -o pid,etime,args | grep -Ei 'chrom|http.server|vite|Xvfb'`, and stop the
+   `ps -u "$USER" -o pid,ppid,etime,args | grep -Ei 'chrom|http.server|vite|artisan serve|next dev|watch|Xvfb'`, and stop the
    ones **you** started for this task.
 
 ### Safety

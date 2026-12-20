@@ -94,6 +94,7 @@ export const TESTS = [
   "test/grokLeader.smoke.mjs",
   "test/grokRecycle.smoke.mjs",
   "test/grokTracePolicy.smoke.mjs",
+  "test/providerTelemetry.smoke.mjs",
   "test/deferredNotDone.smoke.mjs",
   "test/persistentCliProviders.smoke.mjs",
   "test/officeRoot.smoke.mjs",

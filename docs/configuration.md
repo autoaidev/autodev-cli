@@ -153,6 +153,9 @@ no allowed senders, nothing is accepted.
 | `grokRecycle.maxTurns` | `config set --user`, by hand | Recycle after this many turns. Default `150`; `0` = no turn limit |
 | `grokRecycle.hardMaxMb` | `config set --user`, by hand | Hard memory cap checked **during** a turn (MB, RSS + swap). Default `max(2 × maxRssMb, 3500)`; `0` = off |
 | `grokTraceUpload` | `config set --user`, by hand | `true` lets grok upload session traces to xAI. Default `false` (see [Grok session traces](#grok-session-traces)) |
+| `claudeTelemetry` | `config set --user`, by hand | `true` lets Claude Code send usage telemetry and error reports. Default `false` (see [Provider telemetry](#provider-telemetry)) |
+| `opencodeTelemetry` | `config set --user`, by hand | `true` lets opencode share sessions. Default `false` (see [Provider telemetry](#provider-telemetry)) |
+| `claudeTranscriptDays` | `config set --user`, by hand | Days an agent's own Claude transcripts are kept. Default `30`; `0` = AutoDev removes and trims nothing (see [Provider files on disk](#provider-files-on-disk)) |
 
 The CLI reads `workspaceRoot` and `workspaceLegacyRoots` but never writes them. `login`
 and `defaults` keep keys they don't own. `autodev config --user` prints this file with
@@ -236,6 +239,60 @@ export AUTODEV_GROK_TRACE_UPLOAD=on              # per process
 A `GROK_TELEMETRY_TRACE_UPLOAD` that you export yourself is passed to grok unchanged and
 wins over both. grok's own `[telemetry] trace_upload` in `~/.grok/config.toml` applies only
 to grok processes AutoDev does not start.
+
+### Provider telemetry
+
+Privacy: what you and an agent write still goes to the model provider, because that is how
+the agent works. AutoDev turns off the extra reporting around it, for the processes it
+starts. It does not edit the tools' own config files, so a `claude` or `opencode` you start
+yourself is unaffected. Terminals opened in the desktop app count as started by AutoDev.
+
+| Tool | Set by AutoDev | Effect |
+|------|----------------|--------|
+| Claude Code | `DISABLE_TELEMETRY=1` | No usage events. Claude Code also stops fetching feature flags, see below |
+| Claude Code | `DISABLE_ERROR_REPORTING=1` | No error reports |
+| Claude Code | `DISABLE_FEEDBACK_COMMAND=1` | No `/feedback`, `/bug` and `/share`, which send the conversation |
+| Claude Code | `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1` | No session surveys |
+| opencode | `OPENCODE_DISABLE_SHARE=1` | Sessions are never uploaded to a share link, even with `share: "auto"` |
+| grok | `GROK_TELEMETRY_TRACE_UPLOAD=false` | See [Grok session traces](#grok-session-traces) |
+
+opencode has no usage analytics, and its OpenTelemetry export stays off unless you configure
+it. AutoDev has no Codex provider. It sets nothing for Copilot.
+
+Without feature flags, Claude Code does not offer some newer features, such as Remote
+Control, claude.ai skill and plugin features, `/restart` and, outside an interactive
+terminal, MCP tasks. Claude Code's
+[environment variable docs](https://code.claude.com/docs/en/env-vars#features-that-need-feature-flag-fetching)
+have the list. If an agent needs one of them, turn telemetry back on. AutoDev does not use
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, because that also stops Claude Code's updates.
+
+```bash
+autodev config set claudeTelemetry true --user     # ~/.autodev/config.json
+autodev config set opencodeTelemetry true --user
+export AUTODEV_CLAUDE_TELEMETRY=on                 # per process; also AUTODEV_OPENCODE_TELEMETRY
+```
+
+Restart the agent afterwards. AutoDev never changes one of these variables if you export it
+yourself. To keep one Claude Code report on, export its variable empty
+(`export DISABLE_ERROR_REPORTING=`): Claude Code treats any other value, even `0`, as off.
+
+### Provider files on disk
+
+- **Old Claude transcripts.** Once a day per agent, AutoDev deletes that agent's transcripts
+  in `~/.claude/projects/<folder>/` that nothing has written to for `claudeTranscriptDays`
+  (30), with their subagent files. If you set a longer `cleanupPeriodDays` in Claude Code,
+  that applies. Only conversations of a headless Claude started in the agent's folder count.
+  Conversations from a terminal or VS Code, the agent's current session and `memory/` are
+  kept, and nothing is deleted in an attached folder or when a Claude settings file can't be
+  read. Claude Code's own cleanup covers the rest.
+- **Long Claude sessions.** AutoDev sets `CLAUDE_CODE_TRANSCRIPT_LOCAL_GC=1`. After a
+  compaction, Claude Code then removes the older history from a transcript over 5 MB.
+  Resuming restores the same conversation, but the removed part can no longer be read.
+- **opencode.** Tool outputs older than 7 days are deleted, opencode's own limit. AutoDev
+  does not prune `opencode.db`, which also holds your own sessions; use
+  `opencode session delete <id>`.
+
+`autodev config set claudeTranscriptDays 0 --user` turns off both Claude rules.
 
 ### Hook event log size
 

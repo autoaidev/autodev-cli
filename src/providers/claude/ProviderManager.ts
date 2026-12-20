@@ -3,6 +3,8 @@ import { ProviderKind, Logger, DispatchRequest, DispatchOutcome } from '../base/
 import { ProviderManager } from '../base/ProviderManager';
 import { teeCommand, withExitFile } from '../../core/commandHelpers';
 import { applyMcpStartupEnv } from '../../core/mcpStartupTimeout';
+import { announceTelemetry } from '../../core/providerTelemetry';
+import { boundProviderDisk } from '../../core/providerDiskPrune';
 import { ClaudeProviderEvents } from './ProviderEvents';
 import { ClaudeProviderModels } from './ProviderModels';
 import { ClaudeProviderSessions } from './ProviderSessions';
@@ -40,6 +42,11 @@ export class ClaudeCliProvider extends ProviderManager {
     // spawns the CLI inheriting process.env, so setting it here propagates. The
     // persistent StructuredClient path passes MCP_TIMEOUT through explicitly too.
     applyMcpStartupEnv('claude', req.settings);
+    // Telemetry off unless opted in + transcript bounds; set on process.env, which
+    // both the persistent client and the per-turn shell command inherit.
+    const note = ctx?.log ?? (() => {});
+    announceTelemetry('claude', note);
+    boundProviderDisk('claude', req.root, note, req.resolvedSessionId);
 
     // PERSISTENT path (Phase 2): reuse the claude-tui StructuredClient across
     // turns — one long-lived `claude` per workspace, resumed only at (re)start.
@@ -86,6 +93,11 @@ export class ClaudeTuiProvider extends ProviderManager {
     // too short for slow servers e.g. the Blender Lab client). Set on process.env
     // (only if unset) so the SDK client's spawned claude inherits it.
     applyMcpStartupEnv('claude', req.settings);
+    // Telemetry off unless opted in + transcript bounds; set on process.env, which
+    // both the persistent client and the per-turn shell command inherit.
+    const note = ctx?.log ?? (() => {});
+    announceTelemetry('claude', note);
+    boundProviderDisk('claude', req.root, note, req.resolvedSessionId);
     sendClaudeTuiPrompt(req.root, req.combinedFile, req.resolvedSessionId,
       req.stdoutFile, req.exitFile, ctx.log, req.settings.claudeModel || undefined, ctx.showOutput);
     return {};

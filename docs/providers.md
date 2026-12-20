@@ -113,6 +113,9 @@ which the loop forwards to the office:
   located under `~/.claude/projects/` (or `$CLAUDE_CONFIG_DIR/projects/`).
 - **Model:** `claudeModel` (e.g. `opus`, `sonnet`, `claude-sonnet-4-5`); a `-1m` suffix is
   stripped.
+- **Telemetry:** off, and the agent's transcripts are bounded. Some Claude Code features
+  need it on; opt in with `autodev config set claudeTelemetry true --user`. See
+  [configuration](configuration.md#provider-telemetry).
 
 ## Grok: `grok-acp`, `grok-cli`, `grok-tui`
 
@@ -183,6 +186,9 @@ Gotchas:
 - **Sessions:** the id comes from hook events, else `opencode session list` filtered by
   workspace path.
 - **Model:** `opencodeModel` in `provider/model` form, e.g. `anthropic/claude-sonnet-4-5`.
+- **Sharing:** off (`OPENCODE_DISABLE_SHARE=1`). Opt in with
+  `autodev config set opencodeTelemetry true --user`. See
+  [configuration](configuration.md#provider-telemetry).
 
 Gotchas:
 

@@ -10,6 +10,7 @@ import { coerceSettingValue } from '../core/settingsCoerce';
 import { PROVIDERS } from '../providers';
 import { loadUserConfig, updateUserConfig, userConfigPath } from '../core/userConfig';
 import { HOOK_EVENTS_DEFAULT_MAX_MB } from '../core/hookEventsPrune';
+import { CLAUDE_TRANSCRIPT_DAYS } from '../core/providerDiskPrune';
 import { RECYCLE_DEFAULTS } from '../providers/grok/recycle';
 
 function configPath(cwd: string): string {
@@ -56,6 +57,12 @@ const USER_SET_KEYS: Record<string, unknown> = {
   // Let grok upload session traces (full conversations, code included) to xAI.
   // Default false: AutoDev sets GROK_TELEMETRY_TRACE_UPLOAD=false (tracePolicy.ts).
   grokTraceUpload: false,
+  // Let claude send usage telemetry / error reports, and opencode share sessions
+  // (core/providerTelemetry.ts). Default false.
+  claudeTelemetry: false,
+  opencodeTelemetry: false,
+  // Days an agent's own claude transcripts are kept (core/providerDiskPrune.ts); 0 = never removed.
+  claudeTranscriptDays: CLAUDE_TRANSCRIPT_DAYS,
 };
 
 function setUserKey(key: string, value: string): void {
@@ -68,6 +75,7 @@ function setUserKey(key: string, value: string): void {
   if (!res.ok) { log.error(`Invalid value for "${key}": ${res.error}`); process.exit(1); return; }
   if (key === 'hookEvents.maxSizeMb' && (res.value as number) < 0) { log.error('hookEvents.maxSizeMb must be >= 0 (0 disables pruning)'); process.exit(1); return; }
   if ((key.startsWith('grokRecycle.max') || key === 'grokRecycle.hardMaxMb') && (res.value as number) < 0) { log.error(`${key} must be >= 0 (0 disables that limit)`); process.exit(1); return; }
+  if (key === 'claudeTranscriptDays' && (res.value as number) < 0) { log.error('claudeTranscriptDays must be >= 0 (0 keeps them all)'); process.exit(1); return; }
   const [top, sub] = key.split('.');
   if (sub === undefined) {
     if (!updateUserConfig({ [top]: res.value })) { log.error(`Could not update ${userConfigPath()} (unparseable?) — edit it by hand.`); process.exit(1); return; }

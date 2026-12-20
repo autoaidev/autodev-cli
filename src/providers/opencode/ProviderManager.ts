@@ -4,6 +4,8 @@ import { ProviderKind, Logger, DispatchRequest, DispatchOutcome } from '../base/
 import { ProviderManager } from '../base/ProviderManager';
 import { teeCommand, withExitFile, wrapWithSyntheticHooks } from '../../core/commandHelpers';
 import { getSessionClearedAt } from '../../sessionState';
+import { announceTelemetry } from '../../core/providerTelemetry';
+import { boundProviderDisk } from '../../core/providerDiskPrune';
 import { OpencodeProviderEvents } from './ProviderEvents';
 import { OpencodeProviderModels } from './ProviderModels';
 import { OpencodeProviderSessions } from './ProviderSessions';
@@ -38,6 +40,10 @@ export class OpenCodeCliProvider extends ProviderManager {
   }
 
   async dispatch(req: DispatchRequest, ctx?: { log: Logger; showOutput?: () => void }): Promise<DispatchOutcome> {
+    // Session sharing off unless opted in; every opencode below inherits process.env.
+    const note = ctx?.log ?? (() => {});
+    announceTelemetry('opencode', note);
+    boundProviderDisk('opencode', req.root, note);
     // PERSISTENT path (Phase 2): reuse the opencode-sdk in-process server +
     // session across turns — one long-lived server per workspace, RESUMING the
     // same session id (resolvedSessionId) so opencode never mints a new session
@@ -80,6 +86,10 @@ export class OpenCodeSdkProvider extends ProviderManager {
   readonly usage = new OpencodeProviderUsage();
 
   async dispatch(req: DispatchRequest, ctx: { log: Logger; showOutput?: () => void }): Promise<DispatchOutcome> {
+    // Session sharing off unless opted in; every opencode below inherits process.env.
+    const note = ctx?.log ?? (() => {});
+    announceTelemetry('opencode', note);
+    boundProviderDisk('opencode', req.root, note);
     sendOpencodeSdkPrompt(req.root, req.combinedFile, req.resolvedSessionId,
       req.stdoutFile, req.exitFile, ctx.log, req.settings.opencodeModel || undefined, ctx.showOutput);
     return {};

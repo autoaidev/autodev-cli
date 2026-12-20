@@ -294,6 +294,7 @@ import {
   readOutageRequeueState, writeOutageRequeueState, workspaceSawOutageSince, shouldRequeueOutageFailure,
 } from './core/providerOutage';
 import type { AgentRemovedInfo } from './core/agentRemoved';
+import { ProviderLoginClient, isLoginFamily, loginOnDisk, type LoginFamily } from './core/providerLogin';
 import { markUserStopped } from './core/stopMarker';
 import { rebasePrunedOffset } from './core/hookEventsPrune';
 
@@ -516,6 +517,13 @@ export class TaskLoopRunner implements LoopControl {
    *  operator's 'needs reauth' / 'rate limited' badge, stranding the agent.
    *  Cleared on retry()/resume. */
   private _pauseReason: { event: WebhookEvent; payload: Record<string, unknown> } | null = null;
+  /** A run that must end (`--once`, `--exit-when-done`): nobody will sign in, so fail the task instead of waiting. */
+  failWhenSignedOut = false;
+  /** Sign-ins the office owner starts from the browser. */
+  private _providerLogin: ProviderLoginClient | null = null;
+  /** When the loop last went on after a sign-in: a login that still fails must not spin. */
+  private _loginRetryAt = 0;
+  private _loginRetryWaitMs = 0;
   /** When fallback is active: the saved main provider and when to switch back. */
   private _mainProviderBeforeFallback: ProviderId | null = null;
   private _mainProviderResumeAt: Date | undefined;
@@ -1128,7 +1136,7 @@ export class TaskLoopRunner implements LoopControl {
       this._webhookPoller.setVncEnabled(settings.vncEnabled ?? false);
       this._webhookPoller.setRdpEnabled(settings.rdpEnabled ?? false);
       // Wake the idle no-task sleep instantly when a WS-pushed task arrives.
-      this._webhookPoller.setOnTaskAppend(() => this._wakeIdleSleep());
+      this._webhookPoller.setOnTaskAppend(() => { this._wakeIdleSleep(); this._retryLoginOnMessage(); });
       // Office user_message tasks go through the SAME enqueue body as the harness
       // (LoopControl.enqueue → TodoTaskVerifier); its deferred task_ack is routed
       // back through the poller at the same moment as before.
@@ -1139,6 +1147,14 @@ export class TaskLoopRunner implements LoopControl {
       this._webhookPoller.setOnMcpUpdate((entries) => this._handleMcpUpdate(entries));
       this._webhookPoller.setOnSkillUpdate((skills) => this._handleSkillUpdate(skills));
       this._webhookPoller.setOnSettingsUpdate((s) => this._handleSettingsUpdate(s));
+      const loginPoller = this._webhookPoller;
+      this._providerLogin?.stop();
+      this._providerLogin = new ProviderLoginClient({
+        send: (f) => { loginPoller.sendFrame(f); },
+        log: (m) => this._cb?.log(m),
+        onSignedIn: (family) => this._loginRestored(family, 'signed in from the office'),
+      });
+      this._webhookPoller.setOnProviderLogin((msg) => this._providerLogin?.handle(msg));
       this._webhookPoller.setOnExportRequest((agentId) => void this._handleExportRequest(agentId));
       this._webhookPoller.setOnRestoreRequest((agentId, downloadUrl) => void this._handleRestoreRequest(agentId, downloadUrl));
       this._webhookPoller.setOnExportConfig((exportEnabled, exportDailyBackup, agentId) => this._handleExportConfig(exportEnabled, exportDailyBackup, agentId));
@@ -1428,6 +1444,7 @@ export class TaskLoopRunner implements LoopControl {
   private _beginStop(): boolean {
     if (this._state !== 'running' && this._state !== 'paused') { return false; }
     this._setState('stopping');
+    this._providerLogin?.stop();
     this._retryScheduler.clear();
     this._resumeAt = undefined;
     this._pauseReason = null;
@@ -4664,6 +4681,9 @@ export class TaskLoopRunner implements LoopControl {
               else if (usesOpencodeSdkServer(currentProvider)) { closeOpencodeSdkClient(evictRoot, evictLog); }
               else if (usesCopilotSdkSession(currentProvider)) { closeCopilotSdkSession(evictRoot, evictLog); }
               else if (currentProvider === 'grok-tui') { closeGrokTuiSession(evictRoot, evictLog); }
+              // Persistent grok (process, or leader + keepalive) keeps the dead login in
+              // memory: stop it now, the next turn starts one that reads the new login.
+              if (currentProvider.startsWith('grok')) { requestGrokRecycle(evictRoot, evictLog); }
             } catch (evictErr) {
               this._cb?.log(`⚠️ Failed to evict ${currentProvider} client before reauth pause: ${evictErr instanceof Error ? evictErr.message : String(evictErr)}`);
             }
@@ -4682,8 +4702,9 @@ export class TaskLoopRunner implements LoopControl {
               gitBranch: this._gitBranch,
             },
           };
-          // Pause indefinitely (no auto-resume) — operator must re-auth + Retry.
-          await this._pauseLoop();
+          // Wait for a sign-in: from the office, or by hand (the login on disk changes).
+          const stopWatching = this._watchLogin(currentProvider);
+          try { await this._pauseLoop(); } finally { stopWatching(); }
           if (this._state !== 'running') { break; }
           continue;
         }
@@ -4953,6 +4974,57 @@ export class TaskLoopRunner implements LoopControl {
 
       this._clearCurrentTask();
     }
+  }
+
+  /** Paused because the provider is signed out? */
+  private _waitsForLogin(): boolean { return this._state === 'paused' && this._pauseReason?.event === 'reauth_required'; }
+
+  /** The provider is signed in again: the paused loop goes on with the task it kept. */
+  private _loginRestored(family: LoginFamily, why: string): void {
+    const root = this._workspaceRoot;
+    const provider = this._cb?.getActiveProvider() ?? '';
+    if (!root || providerFamily(provider).family !== family) { return; }
+    if (!this._waitsForLogin()) {
+      // Idle: drop a grok process that may still hold the old login. Never during a turn.
+      if (family === 'grok' && !this._currentTask) { try { requestGrokRecycle(root, m => this._cb?.log(m)); } catch { /* best effort */ } }
+      return;
+    }
+    const now = Date.now();
+    this._loginRetryWaitMs = now - this._loginRetryAt > 15 * 60_000 ? 0 : Math.min(Math.max(15_000, this._loginRetryWaitMs * 2), 10 * 60_000);
+    this._loginRetryAt = now;
+    // "resuming loop automatically" is what the desktop app reads to drop its needs-auth state.
+    this._cb?.log(`✓ ${providerFamily(provider).label}: ${why} — resuming loop automatically`);
+    this._notifyDiscord(`✓ **${providerFamily(provider).label} is signed in again** — continuing.`);
+    appendHookEventLine(root, {
+      hook_event_name: 'login_restored', event_type: 'login_restored', provider, cwd: root,
+      message: `${providerFamily(provider).label} is signed in again`, title: 'Signed in', tool_name: '', timestamp: new Date(now).toISOString(),
+    });
+    this.retry();
+  }
+
+  /** While paused: notice a sign-in done by hand, or by another agent of this OS user. Returns how to stop. */
+  private _watchLogin(provider: string): () => void {
+    const family = providerFamily(provider).family;
+    const before = isLoginFamily(family) ? loginOnDisk(family) : null;
+    if (!isLoginFamily(family) || !before) { return () => { /* can't be seen from here */ }; }
+    const timer = setInterval(() => {
+      if (!this._waitsForLogin() || Date.now() - this._loginRetryAt < this._loginRetryWaitMs) { return; }
+      const now = loginOnDisk(family);
+      // Written a moment ago: the login command may not be finished yet.
+      if (now?.present && now.writtenAt !== before.writtenAt && Date.now() - now.writtenAt > 1500) { this._loginRestored(family, 'signed in on this computer'); }
+    }, 2000);
+    timer.unref?.();
+    return () => clearInterval(timer);
+  }
+
+  /** A login this process can't see (macOS Keychain): a new message is the user saying "try again". */
+  private _retryLoginOnMessage(): void {
+    if (!this._waitsForLogin() || Date.now() - this._loginRetryAt < 60_000) { return; }
+    const family = providerFamily(this._cb?.getActiveProvider() ?? '').family;
+    if (isLoginFamily(family) && loginOnDisk(family)) { return; }
+    this._loginRetryAt = Date.now();
+    this._cb?.log('▶️ New message while signed out — resuming loop automatically to try again');
+    this.retry();
   }
 
   /**
@@ -5553,6 +5625,15 @@ export class TaskLoopRunner implements LoopControl {
           // / crash / model unavailable) and produced no real work. Do NOT mark
           // the task [x] done — that would report an outage as SUCCESS.
           let reason = decision.reason;
+          // Signed out: not a failure of the task. Every provider takes the same way out —
+          // the task goes back to [ ] and the loop waits for a sign-in. (grok-acp has no
+          // stdout to read, so it used to end here as a failed task.)
+          if (reason === 'reauth_required' && !this.failWhenSignedOut) {
+            const said = exitStdout.split(/\r?\n/).reverse().find((l) => AuthDetector.matches(l));
+            cleanup();
+            reject(new AuthError((said ?? `${providerFamily(activeProvider).label} is signed out (reauth_required)`).trim()));
+            return;
+          }
           const taskKey = task.id ?? task.text;
           // turn.ended outcome for this turn (whichever way the branch goes).
           this._turnOutcome = /watchdog/i.test(reason) ? 'watchdog' : /crash|signal|exit/i.test(reason) ? 'crash' : 'error';

@@ -17,6 +17,7 @@
 import { AcpSession, decodeAcpUpdateStandard } from '../acp/AcpSession';
 import type { AcpLaunchSpec } from '../acp/AcpSession';
 import { applyGrokTracePolicyToProcess } from './tracePolicy';
+import { isGrokAuthFailure } from './authClassify';
 
 // Backward-compatible re-exports (tui.ts + test/grokAcpSession.smoke.mjs import
 // these from here). decodeAcpUpdate is the standard decoder — it already handles
@@ -38,6 +39,7 @@ export const GROK_ACP_SPEC: AcpLaunchSpec = {
   narrationTitle: 'grok',
   narrateReasoning: false,
   authRequired: true,
+  isAuthFailure: isGrokAuthFailure,
 };
 
 /**
@@ -60,6 +62,7 @@ export function grokLeaderClientSpec(socket: string): AcpLaunchSpec {
     narrationTitle: 'grok',
     narrateReasoning: false,
     authRequired: true,
+    isAuthFailure: isGrokAuthFailure,
   };
 }
 

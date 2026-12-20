@@ -365,6 +365,7 @@ required.
 | `--session-name <name>` | `sessionName` |
 | `--file-browser` | `enableFileBrowser=true` |
 | `--mcp-only` | MCP-only agent: `mcpOnly=true`, and the operator bridge is written into provider configs (no loop needed) |
+| `--session-wake` / `--no-session-wake` | Office messages may / may not start turns in your own session here. With `--mcp-only` in a terminal it is on unless you turned it off before; see [office.md](office.md#hearing-from-the-office-in-an-idle-session) |
 
 Writes `wsUrl`, `serverBaseUrl`, `serverApiKey`, `webhookSlug`, `hooksEnabled=true` and
 `autoStartLoop=true`, installs hooks, syncs MCP configs, and applies Claude permissions.

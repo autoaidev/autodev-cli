@@ -19,8 +19,19 @@ import { writeFileSecure } from './secureFile';
 //
 //   { "folders": { "/home/ana/shop": { "sessionWake": "2026-12-17T10:00:00.000Z" } } }
 //
-// The value is when it was turned on. `mcp-operate` reads the switches when it starts, so
-// nothing said in a running session turns them on by itself; off counts at once.
+// The value is when it was turned on; `false` = turned off by the person, which nothing
+// turns on again by itself; no value = never decided.
+//
+// sessionWake is ON BY DEFAULT for a session the person connects: connecting it (the desktop
+// app's dialog, `autodev connect --mcp-only` in a terminal) is their own act on this computer
+// and turns it on unless they said no. A folder nobody connected here stays off, whatever
+// its .mcp.json or the office says.
+//
+// `mcp-operate` reads the switches when it starts, so nothing said in a running session turns
+// them on by itself; off counts at once. "On" can't count sooner: the file doesn't prove who
+// wrote it, and a session that may run commands or write files can do both as this user. The
+// reconnect is the part only the person can do. (An idle session would only start listening
+// with its next turn anyway.)
 //
 // This keeps the office from using its ordinary means (settings_update, mcp_update, file
 // browser). It can't protect against programs the office may run here: an accepted pushed
@@ -80,7 +91,32 @@ export function consentSince(root: string, key: ConsentKey): string | null {
   return typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? v : null;
 }
 
-/** Turn a switch on (anew, which also lifts an earlier stop) or off. */
+/** What the person decided here: 'on', 'off', or null when they never did. */
+export function consentDecided(root: string, key: ConsentKey): 'on' | 'off' | null {
+  if (consentSince(root, key)) { return 'on'; }
+  const folders = readFolders();
+  const k = folderKey(root);
+  return Object.prototype.hasOwnProperty.call(folders, k) && folders[k]?.[key] === false ? 'off' : null;
+}
+
+/**
+ * The wake switch when `autodev connect` binds a folder for the person's own session.
+ * Without a flag it is turned on only for someone at a terminal who never said no: not for
+ * a script, not for an agent running the command in its session.
+ *
+ * @returns what to write, or null to leave it as it is
+ */
+export function wakeOnConnect(o: { flag?: boolean; ownSession: boolean; atTerminal: boolean; decided: 'on' | 'off' | null }): boolean | null {
+  if (o.flag !== undefined) { return o.flag; }
+  return o.ownSession && o.atTerminal && o.decided === null ? true : null;
+}
+
+/** A person at a terminal, as far as that can be told: not a pipe, not inside an AI session. */
+export function personAtTerminal(env: NodeJS.ProcessEnv = process.env, tty = !!process.stdin.isTTY && !!process.stdout.isTTY): boolean {
+  return tty && !['CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'AI_AGENT', 'AUTODEV_LOOP_ROOT'].some((k) => !!env[k]);
+}
+
+/** Turn a switch on (anew, which also lifts an earlier stop) or off, for good until it is turned on again. */
 export function setConsent(root: string, key: ConsentKey, on: boolean): void {
   const file = consentFile();
   const r = consentIgnored() ? { ok: true as const, value: {} } : readJsonConfig(file);
@@ -88,7 +124,7 @@ export function setConsent(root: string, key: ConsentKey, on: boolean): void {
   const folders = readFolders();
   const k = folderKey(root);
   const entry: Record<string, unknown> = { ...(Object.prototype.hasOwnProperty.call(folders, k) ? folders[k] : {}) };
-  if (on) { entry[key] = new Date().toISOString(); } else { delete entry[key]; }
+  entry[key] = on ? new Date().toISOString() : false;
   const next: Folders = Object.fromEntries(Object.entries(folders).filter(([p]) => p !== k));
   if (Object.keys(entry).length) { next[k] = entry; }
   const dir = path.dirname(file);

@@ -1,4 +1,4 @@
-import { CONSENT_KEYS, consentFile, consentIgnored, consentSince, setConsent, type ConsentKey } from '../core/localConsent';
+import { CONSENT_KEYS, consentDecided, consentFile, consentIgnored, consentSince, setConsent, type ConsentKey } from '../core/localConsent';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Command } from 'commander';
@@ -142,7 +142,7 @@ export function configCommand(program: Command): void {
       log.info(`File: ${consentFile()} (your own decisions about this folder)`);
       const ignored = consentIgnored();
       if (ignored) { log.warn(ignored); }
-      for (const k of CONSENT_KEYS) { log.plain(`  ${k.padEnd(28)} ${consentSince(cwd, k) ? `true (since ${consentSince(cwd, k)})` : 'false'}`); }
+      for (const k of CONSENT_KEYS) { log.plain(`  ${k.padEnd(28)} ${consentSince(cwd, k) ? `true (since ${consentSince(cwd, k)})` : `false${consentDecided(cwd, k) === 'off' ? ' (you turned it off)' : ''}`}`); }
     });
 
   // autodev config set <key> <value> [path]

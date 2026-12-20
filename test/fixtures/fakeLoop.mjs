@@ -46,6 +46,8 @@ export async function startFakeLoop({
   cancelResult = true,
   /** Extra / overriding LoopCallbacks (e.g. launcher). */
   callbacks: extraCallbacks = {},
+  /** Provider id the loop believes it runs. */
+  provider = 'dummy',
   /** Raw TODO.md content (overrides `todo`). */
   todoRaw,
 }) {
@@ -57,7 +59,7 @@ export async function startFakeLoop({
   const root = tempDir('autodev-fakeloop-');
   fs.mkdirSync(path.join(root, '.autodev'), { recursive: true });
   fs.writeFileSync(path.join(root, '.autodev', 'settings.json'), JSON.stringify({
-    provider: 'dummy', loopInterval: 1, resumeSession: true, ...settings,
+    provider, loopInterval: 1, resumeSession: true, ...settings,
   }, null, 2));
   for (const [rel, content] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
@@ -100,10 +102,10 @@ export async function startFakeLoop({
     fileWatcher: new NodeFileWatcher(),
     log: (m) => logs.push(String(m)),
     onStatusChange: () => {},
-    getActiveProvider: () => 'dummy',
+    getActiveProvider: () => provider,
     sendToAi: async (prompt, label) => {
       if (sendDelayMs) { await sleep(sendDelayMs); }
-      const { exitFile, stdoutFile } = newMessageOutput(root, 'dummy');
+      const { exitFile, stdoutFile } = newMessageOutput(root, provider);
       fs.writeFileSync(exitFile, '');
       fs.writeFileSync(stdoutFile, '');
       const turn = mkTurn(label, prompt, exitFile, stdoutFile);

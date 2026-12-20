@@ -118,7 +118,7 @@ by folder, because no file in a folder may decide them; here they have no effect
 
 | Key | Default | Meaning |
 |---|---|---|
-| `sessionWake` | `false` | Office messages may start turns in your own session using `mcp-operate`; see [office.md](office.md#hearing-from-the-office-in-an-idle-session) |
+| `sessionWake` | on once you connect your own session, else `false` | Office messages may start turns in your own session using `mcp-operate`; see [office.md](office.md#hearing-from-the-office-in-an-idle-session) |
 | `officeWorker` | `false` | `mcp-operate` runs a separate headless `claude`, permissions bypassed, for office tasks; see [office.md](office.md#the-office-worker) |
 
 ### Notifications and MCP

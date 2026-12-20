@@ -222,6 +222,12 @@ export class WebhookPoller {
     }
   }
 
+  setOnProviderLogin(cb: (msg: Record<string, unknown>) => void): void {
+    if (this._impl instanceof WebSocketPoller) {
+      this._impl.setOnProviderLogin(cb);
+    }
+  }
+
   setOnExportRequest(cb: (agentId: string) => void): void {
     if (this._impl instanceof WebSocketPoller) {
       this._impl.setOnExportRequest(cb);

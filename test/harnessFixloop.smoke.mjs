@@ -1,6 +1,6 @@
 // Harness critique round 1, stream F1 — regression locks (offline; real
 // TaskLoopRunner + scripted fake provider from test/fixtures/fakeLoop.mjs).
-//   A1  reauth_required hard-fail keeps the pre-1.5 handling ([~] blocked, never ## Failed)
+//   A1  signed out: the loop waits with the task kept and runs it after a sign-in
 //   A2  stable ids are salted per workspace (.autodev/harness/id-salt)
 //   B1  no startup id write-back; the id the registry adopted in memory is the one written at dispatch
 //   A3  duplicate cancelled ids; an un-rewritable tombstoned line never spins / is never forced done
@@ -44,29 +44,58 @@ const hookLine = (root, obj) => fs.appendFileSync(path.join(root, '.autodev', 'h
 const ID = (n) => `task-2026-12-11-${String(n).padStart(6, '0').replace(/[^a-f0-9]/g, 'a')}`;
 
 // ── A1 ────────────────────────────────────────────────────────────────────────
-await ok('A1: reauth_required hard-fail → line stays [~] (blocked), never ## Failed, never all_tasks_done', async () => {
+// A missing login is nobody's failure: the loop waits for a sign-in with the task kept
+// (it used to flag it blocked + task_fail), then runs it by itself.
+await ok('A1: signed out → the loop waits, the task stays open, and it runs after a sign-in', async () => {
   const A = ID(1101); const B = ID(1102);
+  let signedIn = false;
   let L;
   L = await startFakeLoop({
     todo: [`- [ ] [${A}] needs auth`, `- [ ] [${B}] other work`],
     settings: { maxProviderRetries: 3 },
+    provider: 'grok-cli',
     behavior: (t) => {
-      if (t.label === 'needs auth') {
+      if (t.label === 'needs auth' && !signedIn) {
         hookLine(L.root, { hook_event_name: 'reauth_required', event_type: 'reauth_required' });
-        fs.writeFileSync(t.exitFile, '1\n');
+        t.exit(1);
       } else { t.done(); }
+    },
+  });
+  try {
+    await L.waitFor(() => L.events('reauth_required').length === 1, 20000, 'signed out');
+    await L.waitFor(() => L.runner.state === 'paused', 5000, 'paused');
+    assert.equal(L.events('task_fail').length, 0);
+    assert.equal(L.line(A).status, 'todo', 'back to [ ]');
+    assert.ok(!L.todoText().includes('## Failed'));
+    assert.ok(!fs.readFileSync(path.join(L.root, '.autodev', 'hooks-events.jsonl'), 'utf8').includes('StopFailure'));
+    await sleep(2500);
+    assert.equal(L.dispatches('other work'), 0, 'the next task would fail the same way');
+    signedIn = true;
+    const dir = path.join(process.env.HOME, '.grok');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({ x: { key: 'k' } })); // signed in by hand
+    await L.waitFor(() => L.events('task_done', A).length === 1 && L.events('task_done', B).length === 1, 20000, 'both done');
+    assert.equal(L.dispatches('needs auth'), 2);
+    assert.match(fs.readFileSync(path.join(L.root, '.autodev', 'hooks-events.jsonl'), 'utf8'), /login_restored/);
+  } finally { await L.stop(); }
+});
+
+await ok('A1b: a run that must end fails the task instead of waiting', async () => {
+  const A = ID(1103);
+  let L;
+  L = await startFakeLoop({
+    todo: [`- [ ] [${A}] needs auth`], settings: { maxProviderRetries: 3 },
+    behavior: (t) => {
+      L.runner.failWhenSignedOut = true;
+      hookLine(L.root, { hook_event_name: 'reauth_required', event_type: 'reauth_required' });
+      t.exit(1);
     },
   });
   try {
     await L.waitFor(() => L.events('task_fail', A).length === 1, 20000, 'A failed');
     assert.equal(L.events('task_fail', A)[0].p.reason, 'reauth_required');
-    assert.equal(L.events('task_progress').filter((e) => e.p.retrying).length, 0, 'reauth is never retried');
-    assert.equal(L.line(A).status, 'in-progress', 'pre-1.5: the line stays [~]');
-    assert.ok(!L.todoText().includes('## Failed'), 'never moved to ## Failed');
-    await L.waitFor(() => L.events('task_done', B).length === 1, 15000, 'B done');
-    await sleep(2500);
-    assert.equal(L.events('all_tasks_done').length, 0, 'the blocked task keeps all_tasks_done from firing');
-    assert.equal(L.events('task_done', A).length, 0);
+    assert.equal(L.events('task_progress').filter((e) => e.p.retrying).length, 0, 'never retried');
+    assert.equal(L.line(A).status, 'in-progress', 'stays [~], never ## Failed');
   } finally { await L.stop(); }
 });
 

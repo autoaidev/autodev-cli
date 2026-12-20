@@ -122,6 +122,8 @@ export interface AcpLaunchSpec {
    *  false; the authenticate call is still made when a non-interactive method is
    *  advertised, and skipped entirely when none is. */
   authRequired?: boolean;
+  /** Does this turn error mean the agent is signed out? (StopFailure then says so.) */
+  isAuthFailure?: (text: string) => boolean;
 }
 
 /**
@@ -1012,7 +1014,9 @@ export class AcpSession {
       this.hooks.emitHook('Stop', {});
       this.hooks.emitHook('SessionEnd', { reason: 'completed' });
     } else {
-      this.hooks.emitHook('StopFailure', { exit_code: 1 });
+      // Say so when it only failed for want of a login: nobody should read it as a crash.
+      const signedOut = !!res.error && !!this.spec.isAuthFailure?.(res.error);
+      this.hooks.emitHook('StopFailure', { exit_code: 1, ...(signedOut ? { error: 'reauth_required' } : {}) });
       this.hooks.emitHook('SessionEnd', { reason: 'error' });
     }
     return res;

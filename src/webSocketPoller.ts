@@ -55,6 +55,7 @@ export class WebSocketPoller {
   private _onMcpUpdate: ((entries: Record<string, unknown>) => void) | null = null;
   private _onSkillUpdate: ((skills: unknown[]) => void) | null = null;
   private _onSettingsUpdate: ((settings: Record<string, unknown>) => void) | null = null;
+  private _onProviderLogin: ((msg: Record<string, unknown>) => void) | null = null;
   private _onExportRequest: ((agentId: string) => void) | null = null;
   private _onRestoreRequest: ((agentId: string, downloadUrl: string) => void) | null = null;
   private _onExportConfig: ((exportEnabled: boolean, exportDailyBackup: boolean, agentId: string) => void) | null = null;
@@ -155,6 +156,9 @@ export class WebSocketPoller {
 
   /** Called when a settings_update frame arrives — receives the raw `settings` object (whitelisted downstream). */
   setOnSettingsUpdate(cb: (settings: Record<string, unknown>) => void): void { this._onSettingsUpdate = cb; }
+
+  /** Called when the office starts / feeds / cancels a provider sign-in (core/providerLogin.ts). */
+  setOnProviderLogin(cb: (msg: Record<string, unknown>) => void): void { this._onProviderLogin = cb; }
 
   /** Called when an export_request frame arrives — agent should create + upload a backup. */
   setOnExportRequest(cb: (agentId: string) => void): void { this._onExportRequest = cb; }
@@ -660,6 +664,11 @@ export class WebSocketPoller {
       if (settings && typeof settings === 'object') {
         this._onSettingsUpdate?.(settings as Record<string, unknown>);
       }
+      return;
+    }
+
+    if (msgType === 'provider_login') {
+      this._onProviderLogin?.(msg); // never logged: it can carry a sign-in code
       return;
     }
 

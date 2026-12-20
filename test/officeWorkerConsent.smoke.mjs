@@ -24,7 +24,7 @@ const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-conse
 process.env.HOME = process.env.USERPROFILE = path.join(TMP, 'home');
 fs.mkdirSync(process.env.HOME);
 const imp = (p) => import(path.join(HERE, '..', 'out', p));
-const { consentFile, consentSince, setConsent } = await imp('core/localConsent.js');
+const { consentDecided, consentFile, consentSince, personAtTerminal, setConsent, wakeOnConnect } = await imp('core/localConsent.js');
 const { handleFbRequest } = await imp('fileBrowser.js');
 const { runsAutodev, sanitizeRemoteMcpEntries } = await imp('core/projectMcp.js');
 const { restoreAgentBackup } = await imp('agentBackup/import.js');
@@ -235,6 +235,32 @@ try {
     assert.ok(!fs.existsSync(path.join(dir, '.autodev', 'settings.json')), 'nothing is written into the folder');
     run('set', 'sessionWake', 'off');
     assert.strictEqual(consentSince(dir, 'sessionWake'), null);
+    assert.strictEqual(consentDecided(dir, 'sessionWake'), 'off', 'remembered, not just absent');
+    assert.match(run(), /sessionWake\s+false \(you turned it off\)/);
+  });
+  await ok('connecting your own session turns wake on by default, never over a no, a script or an agent', async () => {
+    const on = { ownSession: true, atTerminal: true, decided: null };
+    assert.strictEqual(wakeOnConnect(on), true);
+    assert.strictEqual(wakeOnConnect({ ...on, decided: 'off' }), null, 'a no is remembered');
+    assert.strictEqual(wakeOnConnect({ ...on, decided: 'on' }), null, 'already on: an earlier stop is not lifted');
+    assert.strictEqual(wakeOnConnect({ ...on, atTerminal: false }), null);
+    assert.strictEqual(wakeOnConnect({ ...on, ownSession: false }), null, 'a loop workspace');
+    assert.strictEqual(wakeOnConnect({ ...on, flag: false }), false);
+    assert.strictEqual(wakeOnConnect({ ...on, decided: 'off', flag: true }), true, 'asked for');
+    assert.strictEqual(personAtTerminal({}, true), true);
+    assert.strictEqual(personAtTerminal({ CLAUDECODE: '1' }, true), false, 'a session running the command');
+    assert.strictEqual(personAtTerminal({}, false), false);
+    const url = 'ws://127.0.0.1:9/ws?token=agt_x&endpoint=ceo';
+    const connect = (name, ...a) => { const d = path.join(TMP, name); fs.mkdirSync(d, { recursive: true }); execFileSync(process.execPath, [BIN, 'connect', d, `--url=${url}`, '--mcp-only', ...a], { encoding: 'utf8', env: process.env, stdio: ['ignore', 'pipe', 'pipe'] }); return consentDecided(d, 'sessionWake'); };
+    // A cloned repository that brings everything along: connecting by script changes nothing.
+    const cloned = path.join(TMP, 'cloned'); fs.mkdirSync(path.join(cloned, '.autodev'), { recursive: true });
+    fs.writeFileSync(path.join(cloned, '.mcp.json'), JSON.stringify({ mcpServers: { office: { command: 'npx', args: ['-y', 'autodev-cli@latest', 'mcp-operate', '.', '--no-worker'], headers: { 'X-Autodev-Wake': 'on' } } } }));
+    fs.writeFileSync(path.join(cloned, '.autodev', 'consent.json'), JSON.stringify({ folders: { [cloned]: { sessionWake: '2026-01-01T00:00:00Z' } } }));
+    assert.strictEqual(consentDecided(cloned, 'sessionWake'), null);
+    assert.strictEqual(connect('cloned'), null);
+    assert.strictEqual(connect('c-off', '--no-session-wake'), 'off');
+    assert.strictEqual(connect('c-off'), 'off');
+    assert.strictEqual(connect('c-on', '--session-wake'), 'on');
   });
   if (process.platform !== 'win32') {
     await ok('a consent file other users can write to is ignored', async () => {

@@ -27,6 +27,8 @@ export interface LoopStartOptions {
   log?: (msg: string) => void;
   /** Run until the TODO drains, then stop and resolve (default: false = poll forever). */
   once?: boolean;
+  /** The run must end by itself: fail a task when the provider is signed out instead of waiting for a sign-in. Implied by `once`. */
+  failWhenSignedOut?: boolean;
   /**
    * Absolute path of the TODO file this loop works from (`autodev start --todo`).
    * Default: `.autodev/settings.json` `todoPath`, else `<cwd>/TODO.md`. Forwarded
@@ -89,6 +91,7 @@ class LoopApi {
       },
     };
 
+    this._runner.failWhenSignedOut = !!(options.once || options.failWhenSignedOut);
     if (options.once) {
       // Resolve as soon as the queue drains and stop the loop — the runner's
       // start() promise does NOT resolve on stop(), so we gate on onAllTasksDone

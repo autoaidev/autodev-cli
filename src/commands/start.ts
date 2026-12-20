@@ -401,6 +401,7 @@ export async function runLoopProcess(cwd: string, opts: LoopProcessOptions, hook
       cwd,
       provider: resolvedProvider.provider as LoopStartOptions['provider'],
       ...(once ? { once: true } : {}),
+      ...(exitWhenDone ? { failWhenSignedOut: true } : {}),
       ...(opts.todo || attached ? { todoPath: todoFile } : {}),
       ...(hooks.onHarness ? { onHarness: hooks.onHarness } : {}),
       ...(hooks.noOffice ? { noOffice: true } : {}),

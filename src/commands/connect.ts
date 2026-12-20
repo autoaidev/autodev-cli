@@ -6,6 +6,7 @@ import { applyWsUrl, applySetupUrl } from '../connect';
 import { ConfigManager } from '../configManager';
 import { writeFileSecure } from '../core/secureFile';
 import { assertSettingsWritable } from '../core/settingsLoader';
+import { consentDecided, personAtTerminal, setConsent, wakeOnConnect } from '../core/localConsent';
 
 interface ConnectOpts {
   url?: string;
@@ -13,6 +14,7 @@ interface ConnectOpts {
   sessionName?: string;
   fileBrowser?: boolean;
   mcpOnly?: boolean;
+  sessionWake?: boolean;
 }
 
 export function connectCommand(program: Command): void {
@@ -24,6 +26,8 @@ export function connectCommand(program: Command): void {
     .option('--session-name <name>', 'Session display name (opencode --title, copilot --name, shown in pixel-office)')
     .option('--file-browser', 'Enable the file browser for this agent (sets enableFileBrowser=true)')
     .option('--mcp-only', 'MCP-only agent (no autodev loop): wire the office OPERATOR MCP (autodev mcp-operate) into the provider config so a pure-MCP client — e.g. opencode/Kimi — is a first-class online office agent with tasks + A2A')
+    .option('--session-wake', 'Office messages may start turns in your own session in this folder. With --mcp-only in a terminal this is on unless you turned it off before')
+    .option('--no-session-wake', 'Office messages wait until your session checks the office; remembered for this folder')
     .action(async (workspacePath: string | undefined, opts: ConnectOpts) => {
       const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
       try {
@@ -55,6 +59,14 @@ export function connectCommand(program: Command): void {
         // ready office agent the moment `connect` returns.
         if (opts.mcpOnly) {
           ConfigManager.syncProjectMcpServers(cwd, (m) => log.gray(`  ${m}`));
+        }
+        const wake = wakeOnConnect({ flag: opts.sessionWake, ownSession: opts.mcpOnly === true, atTerminal: personAtTerminal(), decided: consentDecided(cwd, 'sessionWake') });
+        if (wake !== null) {
+          setConsent(cwd, 'sessionWake', wake);
+          if (wake) {
+            log.warn('Office messages may start work in your session in this folder, with that session\'s permissions and without asking you first. If it bypasses permissions, whatever a message asks for can run here with nobody approving it.');
+            log.gray('  It counts once the session (re)connects. To turn it off: autodev config set sessionWake false');
+          } else { log.gray('  Office messages wait until your session checks the office.'); }
         }
       } catch (err) {
         log.error((err as Error).message);

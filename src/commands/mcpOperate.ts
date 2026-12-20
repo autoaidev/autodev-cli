@@ -26,6 +26,7 @@ import { CONSENT_KEYS, consentIgnored, consentSince, WAKE_HEADER } from '../core
 import { CLI_VERSION } from '../version';
 import { machineIdentity } from '../machineIdentity';
 import { buildNotificationEvent } from '../core/liveNarration';
+import { ProviderLoginClient } from '../core/providerLogin';
 import { extractClaudeUsage, type ClaudeUsagePayload } from '../core/claudeUsage';
 import { redactSecrets, redactDeep, redactUrl } from '../core/redactSecrets';
 import { GraphStore, GraphInvariantError, NODE_TYPES, EDGE_TYPES } from '../graphStore';
@@ -652,6 +653,7 @@ export function mcpOperateCommand(program: Command): void {
       };
       const vncManager = new VncSessionManager((f) => socket?.sendFrame(f), logErr);
       const rdpManager = new RdpSessionManager((f) => socket?.sendFrame(f), logErr);
+      const providerLogin = new ProviderLoginClient({ send: (f) => { socket?.sendFrame(f); }, log: logErr });
       const applyRemoteDesktopSettings = (): void => {
         vncManager.setEnabled(vncEnabled);
         vncManager.setPassword(settings.vncPassword || undefined);
@@ -900,6 +902,9 @@ export function mcpOperateCommand(program: Command): void {
             // when it consumed the frame; consumed frames are not office events.
             if (msgType && vncManager.handleFrame(msgType, msg)) { return; }
             if (msgType && rdpManager.handleFrame(msgType, msg)) { return; }
+
+            // The office owner signs this computer in to its AI provider (core/providerLogin.ts).
+            if (msgType === 'provider_login') { providerLogin.handle(msg); return; }
 
             // Live MCP-config reload frame from the office.
             if (msgType === 'mcp_update') {

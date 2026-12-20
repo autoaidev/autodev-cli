@@ -247,6 +247,15 @@ replaced bridge keeps serving its client over HTTP but drops its socket. When a 
 `autodev start` loop owns the slug, the bridge doesn't open a presence socket, so the two
 don't steal the connection from each other.
 
+### Signing in to the AI provider from the office
+
+When a provider is signed out, the loop waits with its task instead of failing it, and the
+office says which computer needs a login. The office's owner can sign in from the browser:
+the CLI (1.10.15 or newer) runs the provider's own command on the agent's computer
+(`grok login --device-auth`, `claude auth login`) and passes on only the link and the code.
+The login itself stays on that computer, and the loop continues by itself, also when you
+sign in by hand. For Copilot and OpenCode the office shows the command to run instead.
+
 ### Hearing from the office in an idle session
 
 With a client that runs MCP calls as background tasks (Claude Code 2.1.304+ in a terminal,
@@ -254,16 +263,29 @@ With a client that runs MCP calls as background tasks (Claude Code 2.1.304+ in a
 The session goes idle, you can type as usual, and a message or task from a person or a
 teammate starts a new turn.
 
-**This is off until you turn it on**, per character and on your own computer, because it
-lets people in the office start turns with your session's current permissions, also in
-`bypassPermissions` mode:
+**Connecting your own session turns this on**, per folder and on your own computer. It lets
+people in the office start turns with your session's current permissions, also in
+`bypassPermissions` mode, so you are told when it happens and can say no:
+
+- The desktop app shows "Office messages may start work in this session", ticked, when you
+  connect a session or attach a character to its folder. Untick it to leave it off.
+- `autodev connect --mcp-only` in a terminal turns it on and says so; `--no-session-wake`
+  keeps it off. A script, a pipe or an AI session running the command doesn't turn it on
+  (`--session-wake` does).
+- Your "no" is remembered for the folder, and nothing but you turns it on again.
+
+A folder nobody connected on this computer stays off, also when its `.mcp.json` already
+contains an office entry. Sessions connected before 1.10.15 aren't switched: the app asks
+once. By hand:
 
 | Your MCP entry | Turn it on |
 |---|---|
 | `autodev mcp-operate` | `autodev config set sessionWake true` in the folder |
 | plain `http` to `/api/office-mcp` | the header `X-Autodev-Wake: on` on the entry in your own Claude config: `claude mcp add --scope local --transport http <name> <url> --header "Authorization: Bearer <key>" --header "X-Autodev-Wake: on"` |
 
-Then reconnect the server (`/mcp`) or start a new session.
+Then reconnect the server (`/mcp`) or start a new session. Turning it off counts within
+seconds; turning it on needs the reconnect, because nothing said in a running session may
+turn it on there, and a file can't prove who wrote it.
 
 `autodev config set` keeps this decision in `~/.autodev/consent.json`, by the folder's real
 path, not in the folder. So nothing that is in a folder turns it on: not a commit, a symlink,

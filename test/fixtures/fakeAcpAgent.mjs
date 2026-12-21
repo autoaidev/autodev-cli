@@ -13,6 +13,8 @@
 //         tool_call_update
 //       * resolves the prompt with stopReason 'end_turn' after ~80ms
 //       * a prompt received while one is running is QUEUED and run after (Bug A)
+//       * if text contains 'ERRPROMPT' -> answered with a JSON-RPC error at once
+//   - FAKE_ACP_PROMPT_LOG=<file>: every prompt text is appended as a JSON line
 import process from 'node:process';
 import { appendFileSync as fsAppend } from 'node:fs';
 
@@ -80,6 +82,10 @@ function handle(msg) {
   }
   if (msg.method === 'session/prompt') {
     const text = (msg.params?.prompt?.[0]?.text) ?? '';
+    // Optional: record every prompt text (one JSON string per line).
+    if (process.env.FAKE_ACP_PROMPT_LOG) { try { fsAppend(process.env.FAKE_ACP_PROMPT_LOG, JSON.stringify(text) + '\n'); } catch { /* ignore */ } }
+    // ERRPROMPT: the agent rejects the prompt with a JSON-RPC error (no turn runs).
+    if (text.includes('ERRPROMPT')) { send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: 'fake: prompt rejected' } }); return; }
     queue.push({ id: msg.id, text });
     pump();
     return;

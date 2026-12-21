@@ -15,6 +15,10 @@ export const KNOWN_SLASH_COMMANDS: ReadonlySet<string> = new Set([
   // Cancel the CURRENT task (provider turn stopped, line rewritten
   // `[x] … (cancelled)`, task_fail{reason:'cancelled'}); the loop keeps running.
   '/cancel',
+  // Start a FRESH conversation (1.10.16): stop a running turn, forget the provider
+  // session, close the persistent provider process, drop queued steers. Same as the
+  // office's `agent_reset_conversation` frame.
+  '/new',
 ]);
 
 /** True only when `text` is exactly one of the known control commands. */

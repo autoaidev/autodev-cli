@@ -144,6 +144,8 @@ export interface TaskEnqueuerOptions {
   getTodoPath: () => string;
   /** Wake the loop's idle sleep (new / re-appended work). */
   onWake?: () => void;
+  /** After a successful enqueue (`appended` false = the id was already in TODO.md). */
+  onEnqueued?: (id: string, appended: boolean, source: string) => void;
   /** Verifier poll interval (default 10s) and confirmation ticks (default 2). */
   intervalMs?: number;
   confirmTicks?: number;
@@ -249,6 +251,7 @@ export class TaskEnqueuer {
       this._meta.delete(oldest);
     }
     this._verifier.track(id, clean, opts.dbTaskId);
+    try { this._opts.onEnqueued?.(id, !existed, opts.source ?? 'harness'); } catch { /* listener */ }
     this._opts.onWake?.();
     return { id, appended: !existed };
   }

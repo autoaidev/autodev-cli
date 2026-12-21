@@ -122,8 +122,17 @@ Tasks from the office arrive over the agent's WebSocket and become lines in `TOD
   redelivering, and shows the task faded.
 - The loop reports `task_start`, `task_progress`, `task_done` (with the output) and
   `task_fail` back to the office.
-- The exact messages `/restart`, `/clear`, `/retry` and `/resume` are commands to the loop,
-  not tasks.
+- The exact messages `/restart`, `/clear`, `/retry`, `/resume`, `/cancel` and `/new` are
+  commands to the loop, not tasks. `/new` (and the office's `agent_reset_conversation`
+  frame, CLI ≥ 1.10.16) starts a fresh conversation: a running turn is cancelled, the
+  provider session is forgotten and its process closed, queued messages are dropped and
+  finished tasks are archived; the next turn starts a new session. `/clear` does the same
+  for every provider except Claude, which keeps its own `/clear`.
+- After 6 turns in a row with no progress (no task closed, no new task or message, no
+  commit, no change outside the loop's own files) the loop pauses and reports
+  `loop_paused` (`reason: "no_progress"`), again on every reconnect while paused; `/resume`,
+  `/retry`, a new task or message, or `/new` resume it (`loop_resumed`). See
+  `noProgressPauseTurns`.
 
 You can also add tasks by hand: append `- [ ] something` under `## Todo`.
 
@@ -133,8 +142,13 @@ A steer is a message for an agent that is already working ("also update the READ
 
 - **Persistent sessions** (grok ACP, opencode ACP): the steer is written to
   `.autodev/pending-steers.jsonl` *before* it is acknowledged, and sent into the running
-  session. It is removed only when the steered turn ends cleanly. After a crash or restart,
-  the loop replays what is still in the file.
+  session. It is removed once the agent answered the prompt that carried it. Steers that
+  could not go out are sent at the next turn boundary as ONE prompt ("Messages that arrived
+  while you were busy, oldest first: …"), and so are several steers held behind a running
+  turn. A steer is dropped after 3 attempts without an answer, after 2 hours
+  (`AUTODEV_STEER_TTL_MIN`), or beyond the newest 50; a dropped steer is marked seen, and
+  acked as delivered only if the model got it at least once. After a crash or restart the
+  loop sends what is still in the file.
 - **Mid-turn injection** for claude-tui (stdin), copilot-sdk, opencode-sdk, grok-tui (tmux
   pane) and grok ACP: the message goes straight into the turn in progress.
 - **Everything else:** the steer is held in memory and appended to `TODO.md` at the next

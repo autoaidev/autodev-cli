@@ -42,6 +42,7 @@ default (below) reads it. Don't delete `_explicit`.
 | `maxProviderRetries` | `10` | Retries (with backoff) after a provider hard failure (not an outage) |
 | `providerOutageMaxMinutes` | `360` | How long to keep waiting for a provider that is down (5xx / unavailable / overloaded / connection errors) before the task fails with `provider_unavailable`; outages don't use the retry budget |
 | `maxStrandRetries` | `3` | Resets of a stranded `[~]` task before it is marked blocked |
+| `noProgressPauseTurns` | `6` | Pause the loop after this many turns in a row with no progress: no task closed, no new task or message, no commit, no change outside the loop's own files (`.autodev/`, `TODO.md`, `DONE.md`, `SOUL.md`, …). Reported as `loop_paused`; `/resume`, `/retry`, a new task or message, or `/new` resume it. `0` = off |
 | `resumeSession` | `false` (one-shot), `true` (loop) | Continue the previous provider session each turn. Loop agents (`start`, `office`) use `true` unless you set it. See [providers.md](providers.md#sessions) |
 | `resetSessionEveryNTurns` | `0` | With resume on: write `SUMMARY.md` and start a fresh session every N tasks |
 | `sessionName` | `""` | Display name: opencode `--title`, copilot `--name`, shown in the office |
@@ -348,7 +349,9 @@ without the marker is refused.
 |---|---|---|
 | `AUTODEV_EXIT_WITH_PARENT` | unset | Exit when the parent process dies (set by `office` and the desktop app) |
 | `AUTODEV_SHUTDOWN_TIMEOUT_MS` | `3000` | Budget for the graceful shutdown on Ctrl+C / SIGTERM / office removal (offline notice, provider sessions closed) before the process exits anyway |
-| `AUTODEV_MAX_NOPROGRESS_TURNS` | `3` | Consecutive turns with no TODO/workspace change before the task is flagged blocked (never marked done) |
+| `AUTODEV_MAX_NOPROGRESS_TURNS` | `3` | Consecutive turns with no checkbox change and no project file change (the loop's own files don't count) before the task is flagged blocked (never marked done) |
+| `AUTODEV_NO_PROGRESS_PAUSE_TURNS` | `6` | Overrides `noProgressPauseTurns` (turns without progress before the whole loop pauses); `0` = off |
+| `AUTODEV_STEER_TTL_MIN` | `120` | Queued instant messages (`.autodev/pending-steers.jsonl`) older than this many minutes are dropped; `0` = no age limit |
 | `AUTODEV_DEBUG` | unset | Print the IDE launch command |
 | `AUTODEV_HOOK_EVENTS_MAX_MB` | `50` | Cap per `hooks-events*.jsonl` file in MB; overrides `hookEvents` in config.json. `0` or `off` disables pruning |
 
@@ -414,7 +417,9 @@ handles it as before.
 
 When `TODO.md` holds more than 60 completed `[x]` lines, the loop moves all but the newest
 50 to `DONE.md` between turns, while no provider turn is running (`AUTODEV_TODO_KEEP_DONE`
-sets the number kept; `0` turns it off). `(failed: …)` lines stay.
+sets the number kept; `0` turns it off). `(failed: …)` lines stay. An archived line keeps at
+most about 4 KB. A task line written from an office task or message keeps at most about
+2,000 characters, followed by `… (full text in the office)`.
 
 Under `.autodev/`:
 

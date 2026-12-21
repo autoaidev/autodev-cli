@@ -2815,13 +2815,15 @@ export function withdrawGrokAcpSteer(root: string, key: string): boolean {
  */
 export async function ensureGrokAcpSteer(
   root: string, providerId: GrokPersistentProviderId, model: string | undefined, text: string, log: (msg: string) => void, key?: string,
+  /** The separate messages `text` carries (a combined drain) — see AcpSession.steerTracked. */
+  items?: string[],
 ): Promise<import('./GrokAcpSession').AcpTurnResult | null> {
   if (!grokAcpEnabled()) { return null; }
   const sess = await ensureAcpSession(root, providerId, model, log, undefined);
   try { await sess.ensureReady(); }
   catch (err) { log(`Grok ACP: durable-steer ensureReady failed (${(err as Error)?.message ?? err})`); return null; }
   if (sess.sessionId) { try { saveSessionId(root, providerId, sess.sessionId); } catch { /* ignore */ } }
-  const p = sess.steerTracked(text, key);
+  const p = sess.steerTracked(text, key, items);
   if (!p) { return null; }
   log(`Grok ACP: durable steer (re)delivered on restart-drain (${text.length} chars) — awaiting completion`);
   return p;
@@ -3091,6 +3093,27 @@ export async function steerGrokTui(root: string, text: string, log: (msg: string
     log(`Grok TUI: steer failed: ${(err as Error)?.message ?? String(err)}`);
     return false;
   }
+}
+
+/**
+ * FRESH CONVERSATION (office `agent_reset_conversation` / `/new`, 1.10.16): end the
+ * grok conversation of `root` for good — the persistent ACP client (its whole
+ * tree; in-flight prompts resolve as closed), the leader backend + keepalive when
+ * there is one, a tmux / headless grok — and forget every grok session id, so the
+ * next turn starts a brand-new session (session/new, no session/load). The cleared
+ * stamp also keeps the newest-on-disk fallback (getGrokLatestSessionId) from
+ * picking the old conversation back up. Never throws.
+ */
+export function resetGrokConversation(root: string, log: (msg: string) => void): void {
+  try { dropAcpSession(root); } catch { /* ignore */ }
+  try { if (readLeaderInfo(root)) { stopLeader(root, log); } } catch { /* ignore */ }
+  try { closeGrokTuiSession(root, log); } catch { /* ignore */ }
+  _recycleRequested.delete(root);
+  _leaderUnavailable.delete(root);
+  for (const id of ['grok-cli', 'grok-tui', 'grok-acp'] as const) {
+    try { clearSessionId(root, id); } catch { /* ignore */ }
+  }
+  log('🆕 grok: conversation closed — the next turn starts a new session');
 }
 
 // ---------------------------------------------------------------------------

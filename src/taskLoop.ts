@@ -30,9 +30,14 @@ import { getOpenCodeSessionIdFromHooks, isOpenCodeCliActive, openCodeExitedClean
 import { runClaudeCompact, runClaudeClear } from './providers/claudeCliProvider';
 import { runClaudeTuiCompact, runClaudeTuiClear, getClaudeTuiLatestSessionId, isClaudeTuiBusy, getClaudeTuiLastActivity, forceIdleClaudeTui, steerClaudeTui, closeClaudeTuiClient, claudeCliPersistentEnabled } from './providers/claudeTuiProvider';
 import { sendCopilotSdkPrompt, isCopilotSdkBusy, getLatestCopilotSdkSessionId, readCopilotSdkOutputSince, closeCopilotSdkSession, closeAllCopilotSdkSessions, steerCopilotSdk, copilotCliPersistentEnabled } from './providers/copilotSdkProvider';
-import { runOpencodeSdkCompact, getOpencodeSdkLatestSessionId, isOpencodeSdkBusy, getOpencodeSdkActivity, closeOpencodeSdkClient, forceIdleOpencodeSdk, steerOpencodeSdk, opencodeCliPersistentEnabled, opencodeAcpEnabled, hasOpencodeAcpSession, steerOpencodeAcpTracked, ensureOpencodeAcpSteer, withdrawOpencodeAcpSteer } from './providers/opencodeSdkProvider';
-import { isGrokTuiBusy, getGrokTuiLastActivity, steerGrokTui, closeGrokTuiSession, forceIdleGrokTui, steerGrokAcp, isGrokAcpBusy, grokAcpEnabled, hasGrokAcpSession, steerGrokAcpTracked, ensureGrokAcpSteer, withdrawGrokAcpSteer, requestGrokRecycle } from './providers/grokTuiProvider';
-import { enqueuePendingSteer, readPendingSteers, removePendingSteer } from './pendingSteers';
+import { runOpencodeSdkCompact, getOpencodeSdkLatestSessionId, isOpencodeSdkBusy, getOpencodeSdkActivity, closeOpencodeSdkClient, forceIdleOpencodeSdk, steerOpencodeSdk, opencodeCliPersistentEnabled, opencodeAcpEnabled, hasOpencodeAcpSession, steerOpencodeAcpTracked, ensureOpencodeAcpSteer, withdrawOpencodeAcpSteer, resetOpencodeAcpConversation } from './providers/opencodeSdkProvider';
+import { isGrokTuiBusy, getGrokTuiLastActivity, steerGrokTui, closeGrokTuiSession, forceIdleGrokTui, steerGrokAcp, isGrokAcpBusy, grokAcpEnabled, hasGrokAcpSession, steerGrokAcpTracked, ensureGrokAcpSteer, withdrawGrokAcpSteer, requestGrokRecycle, resetGrokConversation } from './providers/grokTuiProvider';
+import {
+  enqueuePendingSteer, readPendingSteers, removePendingSteer, removePendingSteers, updatePendingSteers, prunePendingSteers,
+  steerOutcome, steerTtlMs, formatSteerBatch, capOfficeText, STEER_MAX_ATTEMPTS, STEER_QUEUE_MAX,
+  type PendingSteer, type SteerDropReason,
+} from './pendingSteers';
+import type { AcpTurnResult } from './providers/acp/AcpSession';
 import { getLatestUsage } from './providers/base/usageRegistry';
 import { sumTranscriptUsage } from './core/claudeUsage';
 import type { UsagePayload } from './providers/base/types';
@@ -50,7 +55,7 @@ import { loadProjectUserMcp } from './core/projectMcp';
 import { applyPushedMcp } from './core/pushedMcp';
 import { sanitizeRemoteSkills, saveProjectSkills, foldSkillsIntoProfile, providerConsumesSkills } from './core/projectSkills';
 import { applySkillsToSoul } from './connect';
-import { isAttachedRoot, resolveTodoPath } from './core/attachedFolder';
+import { isAttachedRoot, resolveTodoPath, autodevNotesDir } from './core/attachedFolder';
 import { updateJsonConfig } from './core/jsoncFile';
 import { attachedFolderReminder } from './messageBuilder';
 import { areAttachedHooksInstalled, installAttachedHooks } from './hooksManager';
@@ -235,6 +240,80 @@ export function todoCheckboxSignature(tasks: Task[]): string {
     .sort()
     .join('\n');
 }
+
+// ---------------------------------------------------------------------------
+// LOOP-level no-progress guard (1.10.16) — extends the per-task guard below.
+//
+// The per-task guard escalates ONE task that keeps being re-sent. It cannot see a
+// loop that runs turn after turn on nothing it can close: a grok team leader re-
+// answered day-old teammate messages 18 times an hour (TODO.md edits counted as
+// "progress", and its steered turns were not tasks at all). This guard counts the
+// loop's turns since the last REAL progress — a task closed (done or failed), a
+// new task or message from outside, a git commit, or a working-tree change outside
+// the loop's own files — and after N such turns pauses the loop (`loop_paused`
+// {reason:'no_progress'}) until `/resume`, `/retry`, new input or a fresh conversation.
+// ---------------------------------------------------------------------------
+
+/** Default number of consecutive no-progress turns before the loop pauses. */
+export const NO_PROGRESS_PAUSE_TURNS = 6;
+
+/** The pause threshold: env AUTODEV_NO_PROGRESS_PAUSE_TURNS, else settings, else 6. 0 = off. */
+export function noProgressPauseTurns(setting?: number, env: NodeJS.ProcessEnv = process.env): number {
+  const pick = (v: unknown): number | null => {
+    if (v === undefined || v === null || String(v).trim() === '') { return null; }
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+  };
+  return pick(env['AUTODEV_NO_PROGRESS_PAUSE_TURNS']) ?? pick(setting) ?? NO_PROGRESS_PAUSE_TURNS;
+}
+
+/** What the loop counts as progress, snapshotted at a turn boundary. */
+export interface LoopProgressMark {
+  /** Tasks closed so far (task_done + task_fail). */
+  closed: number;
+  /** New tasks / messages from outside so far. */
+  input: number;
+  /** git HEAD ('' outside a repo). */
+  head: string;
+  /** Working-tree signature, loop-owned files excluded. */
+  tree: string;
+}
+
+/** Which progress signals differ between two marks. PURE. */
+export function loopProgressSignals(a: LoopProgressMark, b: LoopProgressMark): string[] {
+  const out: string[] = [];
+  if (a.closed !== b.closed) { out.push('task_closed'); }
+  if (a.input !== b.input) { out.push('new_input'); }
+  if (a.head !== b.head) { out.push('commit'); }
+  if (a.tree !== b.tree) { out.push('files'); }
+  return out;
+}
+
+/**
+ * One turn ended: compare against the mark of the last progress. PURE.
+ * Progress → the mark moves, the count resets. None → count+1; `pause` once the
+ * count reaches `max` (never when `max` is 0).
+ */
+export function reconcileLoopProgress(
+  base: LoopProgressMark | null, cur: LoopProgressMark, count: number, max: number,
+): { base: LoopProgressMark; count: number; pause: boolean; signals: string[] } {
+  if (!base) { return { base: cur, count: 0, pause: false, signals: [] }; }
+  const signals = loopProgressSignals(base, cur);
+  if (signals.length) { return { base: cur, count: 0, pause: false, signals }; }
+  const next = count + 1;
+  return { base, count: next, pause: max > 0 && next >= max, signals };
+}
+
+/**
+ * Files and folders the LOOP and its agent write every turn — never "progress".
+ * Root-level names (case-insensitive) and folder names skipped at any depth.
+ */
+export const LOOP_OWNED_ROOT_FILES: ReadonlySet<string> = new Set([
+  'todo.md', 'done.md', 'tasks.md', 'notes.md', 'scratchpad.md', 'journal.md', 'contracts.md',
+  'soul.md', 'lessons.md', 'summary.md', 'program.md', 'memory.md', 'agents.md', 'claude.md', 'grok.md',
+  '.mcp.json', 'opencode.json', '.opencode.json',
+]);
+export const LOOP_OWNED_DIRS: ReadonlySet<string> = new Set(['.autodev', '.autodev-journal', '.claude', '.grok', '.opencode']);
 
 /** Action decided for one task's no-progress state by {@link reconcileNoProgress}. */
 export type NoProgressAction = 'progress' | 'noprogress' | 'block';
@@ -633,6 +712,8 @@ export class TaskLoopRunner implements LoopControl {
   private readonly _enqueuer = new TaskEnqueuer({
     getTodoPath: () => this._todoFile(),
     onWake: () => this._wakeIdleSleep(),
+    // A NEW task from outside (office / harness) is progress and lifts a no-progress pause.
+    onEnqueued: (_id, appended) => { if (appended) { this._noteExternalInput('new_task'); } },
     log: (m) => this._cb?.log(m),
     getWorkspaceRoot: () => this._workspaceRoot ?? this._cb?.workspaceRoot,
   });
@@ -1070,9 +1151,7 @@ export class TaskLoopRunner implements LoopControl {
         // stranded agent looks like it is busy working. Re-assert the pause
         // reason instead and never send task_start while paused.
         if (this._state === 'paused') {
-          if (this._pauseReason) {
-            this._notifyWebhook(this._pauseReason.event, this._pauseReason.payload);
-          }
+          this._reassertPause();
           return;
         }
         this._notifyWebhook('agent_online', {
@@ -1756,6 +1835,114 @@ export class TaskLoopRunner implements LoopControl {
   }
   private _archiveSig = '';
 
+  /**
+   * FRESH CONVERSATION (office `agent_reset_conversation`, `/new`; `/clear` for a
+   * provider that is not Claude). In order:
+   *   1. a running turn is cancelled (cancel invariant — its line reads cancelled);
+   *   2. the durable steer queue of the old conversation is dropped (each marked
+   *      seen; acked only when the model already got it);
+   *   3. the provider conversation ends: the persistent process is closed (grok:
+   *      ACP client, leader + keepalive, tmux; opencode ACP / SDK; claude-tui;
+   *      copilot-sdk) and every saved provider session id is cleared — so the next
+   *      turn starts a brand-new conversation (no resume, no session/load);
+   *   4. the no-progress streak is reset and a no-progress pause lifted;
+   *   5. finished `[x]` lines are archived to DONE.md;
+   *   6. `conversation_reset` goes to the office (webhook) and the hooks file.
+   * Claude's `/clear` keeps its own in-session clear (the `/clear` branch below).
+   */
+  async resetConversation(source = '/new'): Promise<void> {
+    if (this._resetting) { this._cb?.log('🆕 Fresh conversation already in progress — ignoring the repeat'); return; }
+    this._resetting = true;
+    const log = (m: string): void => { this._cb?.log(m); };
+    try {
+      const root = this._workspaceRoot;
+      const provider = this._cb?.getActiveProvider() ?? this._settings?.provider ?? '';
+      log(`🆕 ${source}: starting a fresh conversation (provider: ${provider || 'unknown'})…`);
+      // 1. Stop a running turn first.
+      let cancelledTask: { text: string; id: string } | null = null;
+      const running = this._currentTaskId;
+      if (running && this._state === 'running' && (this._currentTurnId !== null || this._cancel?.taskId === running)) {
+        cancelledTask = { text: this._currentTask ?? '', id: running };
+        try {
+          const r = await this.cancel(running, { reason: 'conversation_reset' });
+          await Promise.race([r.done, new Promise<void>((res) => { const t = setTimeout(res, this.cancelTimeoutMs + 5000); t.unref?.(); })]);
+        } catch (err) { log(`⚠️ ${source}: cancelling the running turn failed: ${err instanceof Error ? err.message : String(err)}`); }
+      }
+      // 2. The old conversation's queued steers go with it.
+      let steersDropped = 0;
+      this._steerGen++;
+      this._steerDrainBusy = false;
+      if (root) {
+        const queued = readPendingSteers(root);
+        if (queued.length) {
+          removePendingSteers(root, queued.map((q) => q.id));
+          this._dropDurableSteers(queued, `fresh conversation (${source})`);
+          steersDropped = queued.length;
+        }
+      }
+      this._acpSteerInflight.clear();
+      this._acpSteerAcks.clear();
+      // 3. End the provider conversation: close the process, forget the session ids.
+      if (root) {
+        try {
+          if (provider.startsWith('grok')) { resetGrokConversation(root, log); }
+          if (provider.startsWith('opencode')) { resetOpencodeAcpConversation(root, log); closeOpencodeSdkClient(root, log); }
+          if (usesClaudeTuiClient(provider)) { closeClaudeTuiClient(root, log); }
+          if (usesCopilotSdkSession(provider)) { closeCopilotSdkSession(root, log); }
+        } catch (err) { log(`⚠️ ${source}: closing the provider process failed: ${err instanceof Error ? err.message : String(err)}`); }
+        const ids = new Set<string>(Object.keys(PROVIDERS));
+        if (provider) { ids.add(provider); }
+        for (const id of ids) {
+          if (id === provider || getSessionId(root, id as ProviderId)) {
+            try { clearSessionId(root, id as ProviderId); } catch { /* ignore */ }
+          }
+        }
+      }
+      // The new conversation has no context: re-inject the profile on the next turn.
+      this._forceProfileNextTurn = true;
+      this._contextRefreshedNextTurn = true;
+      if (root) { try { resetProfileTurns(root); } catch { /* ignore */ } }
+      // 5. Archive finished [x] lines (no turn runs now: it was cancelled + closed).
+      let archived = 0;
+      const todoPath = this._todoFile();
+      if (root && todoPath) {
+        try { archived = pruneTodoToArchive(todoPath, root); this._pruneTombstones(todoPath); }
+        catch (err) { log(`⚠️ ${source}: TODO archive failed: ${err instanceof Error ? err.message : String(err)}`); }
+      }
+      const message = `Fresh conversation (${source}): the next turn starts a new ${provider || 'provider'} session`
+        + `${cancelledTask ? '; the running task was cancelled' : ''}`
+        + `${steersDropped ? `; ${steersDropped} queued message(s) dropped` : ''}`
+        + `${archived ? `; ${archived} finished task(s) archived to DONE.md` : ''}.`;
+      const payload = {
+        source,
+        provider,
+        cancelledTask,
+        steersDropped,
+        archived,
+        message,
+        workDir:   root,
+        gitRepo:   this._gitRepo,
+        gitBranch: this._gitBranch,
+      };
+      log(`🆕 ${message}`);
+      this._notifyWebhook('conversation_reset', payload);
+      if (root) {
+        appendHookEventLine(root, {
+          hook_event_name: 'conversation_reset', event_type: 'conversation_reset', source, provider,
+          steersDropped, archived, cwd: root, message, title: 'Fresh conversation', tool_name: '',
+          timestamp: new Date().toISOString(),
+        });
+      }
+      this._notifyDiscord(`🆕 ${message}`);
+      // 4. A fresh start: no streak, and a no-progress pause is lifted.
+      this._npReset();
+      if (this._pausedForNoProgress()) { this._npResumedBy = 'conversation_reset'; this.retry(); }
+      this._wakeIdleSleep();
+    } finally {
+      this._resetting = false;
+    }
+  }
+
   /** Dispatch a slash command received from any inbound channel. */
   private _handleCommand(cmd: string): void {
     const c = cmd.trim().toLowerCase();
@@ -1784,7 +1971,13 @@ export class TaskLoopRunner implements LoopControl {
       void this.restart();
       return;
     }
+    if (c === '/new') {
+      void this.resetConversation('/new');
+      return;
+    }
     if (c === '/retry' || c === '/resume') {
+      // A no-progress pause is reported as resumed by this command.
+      if (this._state === 'paused' && this._pausedForNoProgress()) { this._npResumedBy = c.slice(1); }
       if (this._state === 'paused') {
         this._cb?.log(`▶️ ${c} received — resuming paused loop…`);
         this._notifyDiscord(`▶️ Resuming loop (\`${c}\` received)`);
@@ -1795,6 +1988,13 @@ export class TaskLoopRunner implements LoopControl {
       return;
     }
     if (c === '/clear') {
+      // Claude keeps its own /clear below. Every other provider gets the fresh
+      // conversation reset (1.10.16): /clear used to try a CLAUDE clear for them.
+      const clearProvider = this._cb?.getActiveProvider() ?? '';
+      if (!clearProvider.startsWith('claude')) {
+        void this.resetConversation('/clear');
+        return;
+      }
       this._cb?.log('🗑 /clear received — clearing Claude session…');
       this._notifyDiscord('🗑 `/clear` received — clearing Claude session');
       const root = this._workspaceRoot;
@@ -2025,7 +2225,8 @@ export class TaskLoopRunner implements LoopControl {
     const batch = this._pendingSteers.splice(0, this._pendingSteers.length);
     for (const s of batch) {
       try {
-        await todoWriter.append(todoPath, s.text, shortId());
+        // One capped line (1.10.16): the office keeps the whole message.
+        await todoWriter.append(todoPath, capOfficeText(s.text), shortId());
         s.onDelivered?.(); // durably in TODO now — at-least-once satisfied
       } catch (err) {
         this._pendingSteers.push(s); // retry next boundary; do NOT ack
@@ -2044,6 +2245,30 @@ export class TaskLoopRunner implements LoopControl {
   // A2A delivery id → office feed row id (metadata.messageId), persisted with the
   // durable steer so a restart-drain can still ack it (Sent → Delivered).
   private readonly _steerMessageIds = new Map<string, string>();
+  /** Bumped by a conversation reset: an outcome from the old conversation's queue is ignored. */
+  private _steerGen = 0;
+  /** A combined drain prompt is in flight (at most one at a time). */
+  private _steerDrainBusy = false;
+
+  // ── loop-level no-progress guard (1.10.16) ────────────────────────────────
+  /** Tasks closed (task_done / task_fail) since start — a progress signal. */
+  private _closedSeq = 0;
+  /** New tasks / messages from outside since start — a progress signal. */
+  private _inputSeq = 0;
+  /** Progress mark at the last progress (null until the first turn's baseline). */
+  private _npBase: LoopProgressMark | null = null;
+  /** Consecutive turns without progress. */
+  private _npCount = 0;
+  /** When the current no-progress streak started (ms; 0 = none). */
+  private _npSince = 0;
+  /** The last task the streak ran on (for the loop_paused payload). */
+  private _npTask: { text: string; id?: string } | null = null;
+  /** The streak reached the threshold: pause at the next turn boundary. */
+  private _npPauseWanted = false;
+  /** What resumed a no-progress pause (loop_resumed.resumedBy). */
+  private _npResumedBy = '';
+  /** A conversation reset is running. */
+  private _resetting = false;
 
   /**
    * Synthesize a stable local steer id for an INSTANT steer that arrived with no
@@ -2090,9 +2315,9 @@ export class TaskLoopRunner implements LoopControl {
   }
 
   /**
-   * Persist a steer to the durable queue, deliver it to the LIVE ACP session, and
-   * ack (+ de-queue) it only when the steered turn COMPLETES. If no live session
-   * exists right now, it stays queued and the next-boundary drain re-delivers it.
+   * Persist a steer to the durable queue and deliver it to the LIVE ACP session; it
+   * is acked (+ de-queued) once the agent ANSWERED the prompt carrying it. If no live
+   * session exists right now, it stays queued and the next-boundary drain delivers it.
    */
   private _deliverAcpSteerDurable(root: string, provider: string, id: string, text: string, onDelivered?: () => void): void {
     // Dedup: already in-flight (a reconnect-replay of a steer we're still running)
@@ -2105,95 +2330,180 @@ export class TaskLoopRunner implements LoopControl {
     const messageId = this._steerMessageIds.get(id);
     enqueuePendingSteer(root, { id, text, ts: Date.now(), ...(messageId ? { messageId } : {}) });
     if (onDelivered) { this._acpSteerAcks.set(id, onDelivered); }
+    // Keep the queue bounded (newest STEER_QUEUE_MAX, age, attempts) before sending.
+    this._pruneDurableSteers(root, 'new message');
+    if (!readPendingSteers(root).some((s) => s.id === id)) { return; } // dropped by the prune
     const kind = this._acpSteerKind(provider);
+    const gen = this._steerGen;
     const p = kind === 'opencode'
       ? steerOpencodeAcpTracked(root, text, m => this._cb?.log(m), id)
       : steerGrokAcpTracked(root, text, m => this._cb?.log(m), id);
     if (!p) {
       // No live session this instant — leave it queued; the boundary drain (which
-      // can spawn + session/load the process) will (re)deliver it. Not acked.
+      // can spawn + session/load the process) will deliver it. Not acked.
       this._cb?.log(`⚡ Durable steer queued (no live ${kind} session yet): "${text.slice(0, 80)}"`);
       return;
     }
     this._acpSteerInflight.add(id);
+    // An attempt counts from the hand-off (persisted, so a crash mid-attempt counts
+    // too); one that never left the client ('not-sent') is given back.
+    updatePendingSteers(root, [id], (s) => ({ ...s, attempts: (s.attempts ?? 0) + 1 }));
     this._cb?.log(`⚡ Steered live (durable, ${kind}): "${text.slice(0, 80)}"`);
-    // Settle (de-queue + markDeliverySeen) ONLY when the steered turn completes
-    // CLEANLY. steerGrokAcpTracked/steerOpencodeAcpTracked RESOLVE (never reject)
-    // with {clean:false} when the turn is torn down (watchdog cancel+close, grok
-    // child death, restart) — settling on that would de-queue a steer that never
-    // ran (the 1.4.192 loss). Instead we LEAVE it on the durable queue (do NOT
-    // markDeliverySeen) so _drainDurableAcpSteers re-delivers it after respawn +
-    // session/load — genuine at-least-once.
     void p.then(
-      (res) => {
-        if (res && res.clean) { this._settleAcpSteer(root, id); return; }
-        this._acpSteerInflight.delete(id); // kept queued for redelivery
-        if (res?.stopReason === 'withdrawn') { return; } // _withdrawSteer already de-queued it
-        this._cb?.log(`⚡ Durable steer did not complete cleanly (id=${id}, ${res?.stopReason ?? 'unknown'}) — kept queued for redelivery`);
-      },
-      () => { this._acpSteerInflight.delete(id); }, // errored → kept queued
+      (res) => this._onSteerOutcome(root, [id], res, gen, 'live'),
+      (err) => this._onSteerOutcome(root, [id], { clean: false, stopReason: 'error', error: String((err as Error)?.message ?? err) }, gen, 'live'),
     );
   }
 
   /**
-   * Drain the durable steer queue into the live ACP session — called at each turn
-   * boundary and so covers restart: a steer interrupted by a restart is still on
-   * disk and gets (re)delivered here (spawning + session/load-ing the process when
-   * needed), completing at-least-once. In-flight ids are skipped.
+   * Drain the durable steer queue into the ACP session — called at each turn
+   * boundary, so it also covers restart: whatever is still on disk goes out
+   * (spawning + session/load-ing the process when needed). Everything queued goes
+   * out as ONE prompt ("Messages that arrived while you were busy, oldest first"),
+   * at most one drain in flight — it used to be one concurrent session/prompt per
+   * steer, every boundary, with no limit. In-flight ids are skipped.
    */
   private _drainDurableAcpSteers(root: string, provider: string): void {
     const kind = this._acpSteerKind(provider);
-    if (!kind) { return; }
-    const pending = readPendingSteers(root);
-    if (!pending.length) { return; }
+    if (!kind || this._steerDrainBusy) { return; }
+    this._pruneDurableSteers(root, 'turn boundary');
+    const batch = readPendingSteers(root).filter((s) => !this._acpSteerInflight.has(s.id));
+    if (!batch.length) { return; }
+    const ids = batch.map((s) => s.id);
+    const items = batch.map((s) => capOfficeText(s.text));
+    const text = formatSteerBatch(batch.map((s) => s.text));
     const model = this._effectiveModel();
-    for (const s of pending) {
-      if (this._acpSteerInflight.has(s.id)) { continue; }
-      this._acpSteerInflight.add(s.id);
-      void (async () => {
-        try {
-          const res = kind === 'opencode'
-            ? await ensureOpencodeAcpSteer(root, model, s.text, m => this._cb?.log(m), s.id)
-            : await ensureGrokAcpSteer(root, provider as 'grok-cli' | 'grok-tui' | 'grok-acp', model, s.text, m => this._cb?.log(m), s.id);
-          if (res === null) {
-            // Couldn't bring up a session — keep it queued, retry next boundary.
-            this._acpSteerInflight.delete(s.id);
-            return;
-          }
-          // Settle ONLY on a clean completion — a redelivered steer torn down again
-          // stays queued (do NOT markDeliverySeen) so the next boundary retries it.
-          if (res.clean) { this._settleAcpSteer(root, s.id); }
-          else if (res.stopReason === 'withdrawn') { this._acpSteerInflight.delete(s.id); }
-          else {
-            this._acpSteerInflight.delete(s.id);
-            this._cb?.log(`⚡ Durable steer redelivery not clean (id=${s.id}, ${res.stopReason}) — kept queued`);
-          }
-        } catch {
-          this._acpSteerInflight.delete(s.id);
-        }
-      })();
+    const gen = this._steerGen;
+    for (const id of ids) { this._acpSteerInflight.add(id); }
+    updatePendingSteers(root, ids, (s) => ({ ...s, attempts: (s.attempts ?? 0) + 1 }));
+    this._steerDrainBusy = true;
+    this._cb?.log(`⚡ Delivering ${ids.length} queued message(s) as one prompt`);
+    const key = `drain-${ids[0]}`;
+    const log = (m: string): void => { this._cb?.log(m); };
+    void (async () => {
+      let res: AcpTurnResult | null = null;
+      try {
+        res = kind === 'opencode'
+          ? await ensureOpencodeAcpSteer(root, model, text, log, key, items)
+          : await ensureGrokAcpSteer(root, provider as 'grok-cli' | 'grok-tui' | 'grok-acp', model, text, log, key, items);
+      } catch (err) {
+        // The session could not be brought up: nothing was sent.
+        this._cb?.log(`⚡ Queued messages not delivered — the session did not start (${err instanceof Error ? err.message : String(err)})`);
+        res = null;
+      } finally {
+        if (gen === this._steerGen) { this._steerDrainBusy = false; }
+      }
+      this._onSteerOutcome(root, ids, res, gen, 'drain');
+    })();
+  }
+
+  /**
+   * The prompt carrying these steers ended (or never left). See steerOutcome():
+   * answered → settle (de-queue, seen, ack); never sent → keep, the attempt is given
+   * back; no answer → keep for another attempt, dropped after STEER_MAX_ATTEMPTS;
+   * withdrawn → already de-queued by _withdrawSteer. An outcome from before a
+   * conversation reset (`gen`) is ignored — that queue is gone.
+   */
+  private _onSteerOutcome(root: string, ids: string[], res: AcpTurnResult | null, gen: number, how: 'live' | 'drain'): void {
+    if (gen !== this._steerGen) { return; }
+    const outcome = steerOutcome(res);
+    if (outcome === 'delivered') { this._settleAcpSteers(root, ids); return; }
+    for (const id of ids) { this._acpSteerInflight.delete(id); }
+    if (outcome === 'withdrawn') { return; }
+    if (outcome === 'unsent') {
+      updatePendingSteers(root, ids, (s) => ({ ...s, attempts: Math.max(0, (s.attempts ?? 0) - 1) }));
+      this._cb?.log(`⚡ ${ids.length === 1 ? `Durable steer (id=${ids[0]})` : `${ids.length} queued messages`} not sent (${res?.stopReason ?? 'no live session'}) — kept queued`);
+      return;
+    }
+    // failed: the prompt went out but got no answer (an error, the process went away).
+    const reached = !/stdin write failed/i.test(res?.error ?? '');
+    if (reached) { updatePendingSteers(root, ids, (s) => (s.sent ? s : { ...s, sent: true })); }
+    const want = new Set(ids);
+    const recs = readPendingSteers(root).filter((s) => want.has(s.id));
+    const spent = recs.filter((s) => (s.attempts ?? 0) >= STEER_MAX_ATTEMPTS);
+    if (spent.length) {
+      removePendingSteers(root, spent.map((s) => s.id));
+      this._dropDurableSteers(spent, `no answer after ${STEER_MAX_ATTEMPTS} attempts`);
+    }
+    const left = recs.length - spent.length;
+    if (left) {
+      const why = `${res?.stopReason ?? 'error'}${res?.error ? `: ${res.error.slice(0, 160)}` : ''}`;
+      this._cb?.log(`⚡ ${how === 'drain' ? 'Queued messages' : 'Durable steer'} got no answer (${why}) — ${left} kept for another attempt (max ${STEER_MAX_ATTEMPTS})`);
     }
   }
 
-  /** A steered turn completed: de-queue, stop the server replay, fire the ack. */
-  private _settleAcpSteer(root: string, id: string): void {
-    const messageId = readPendingSteers(root).find((s) => s.id === id)?.messageId ?? this._steerMessageIds.get(id);
-    removePendingSteer(root, id);
-    this._steerMessageIds.delete(id);
-    // Mark the delivery seen so the server stops re-delivering it even if the ack
-    // callback for this instance is gone (a restart-drain has no server callback).
-    try { this._webhookPoller?.markDeliverySeen(id); } catch { /* ignore */ }
-    this._acpSteerInflight.delete(id);
-    const cb = this._acpSteerAcks.get(id);
-    this._acpSteerAcks.delete(id);
-    try { cb?.(); } catch { /* ignore */ }
-    // The live ack callback (poller) acks the office feed row itself. A steer finished
-    // by the restart-drain has none, so ack the row persisted with it: the steered
-    // turn completed, so the model has it.
-    if (!cb && messageId) {
-      try { this._webhookPoller?.sendSteerAck(messageId); } catch { /* ignore */ }
+  /** A steered prompt was answered: de-queue, stop the server replay, fire the ack. */
+  private _settleAcpSteer(root: string, id: string): void { this._settleAcpSteers(root, [id]); }
+
+  private _settleAcpSteers(root: string, ids: string[]): void {
+    const want = new Set(ids);
+    const recs = new Map(readPendingSteers(root).filter((s) => want.has(s.id)).map((s) => [s.id, s] as const));
+    removePendingSteers(root, ids);
+    for (const id of ids) {
+      const messageId = recs.get(id)?.messageId ?? this._steerMessageIds.get(id);
+      this._steerMessageIds.delete(id);
+      // Mark the delivery seen so the server stops re-delivering it even if the ack
+      // callback for this instance is gone (a restart-drain has no server callback).
+      try { this._webhookPoller?.markDeliverySeen(id); } catch { /* ignore */ }
+      this._acpSteerInflight.delete(id);
+      const cb = this._acpSteerAcks.get(id);
+      this._acpSteerAcks.delete(id);
+      try { cb?.(); } catch { /* ignore */ }
+      // The live ack callback (poller) acks the office feed row itself. A steer finished
+      // by the restart-drain has none, so ack the row persisted with it: the model has it.
+      if (!cb && messageId) {
+        try { this._webhookPoller?.sendSteerAck(messageId); } catch { /* ignore */ }
+      }
     }
-    this._cb?.log(`⚡ Durable steer completed + de-queued (id=${id})`);
+    this._cb?.log(ids.length === 1
+      ? `⚡ Durable steer completed + de-queued (id=${ids[0]})`
+      : `⚡ ${ids.length} queued messages delivered + de-queued`);
+  }
+
+  /**
+   * Forget steers that will not be delivered (already removed from the file by the
+   * caller): mark each seen so the office does not replay it, and send the
+   * Delivered ack only for one that reached the model at least once.
+   */
+  private _dropDurableSteers(recs: readonly PendingSteer[], why: string): void {
+    if (!recs.length) { return; }
+    for (const s of recs) {
+      try { this._webhookPoller?.markDeliverySeen(s.id); } catch { /* ignore */ }
+      this._acpSteerInflight.delete(s.id);
+      const cb = this._acpSteerAcks.get(s.id);
+      this._acpSteerAcks.delete(s.id);
+      const messageId = s.messageId ?? this._steerMessageIds.get(s.id);
+      this._steerMessageIds.delete(s.id);
+      if (s.sent) {
+        if (cb) { try { cb(); } catch { /* ignore */ } }
+        else if (messageId) { try { this._webhookPoller?.sendSteerAck(messageId); } catch { /* ignore */ } }
+      }
+    }
+    this._cb?.log(`⚡ Dropped ${recs.length} queued steer(s): ${why}`);
+  }
+
+  /**
+   * Bound the durable queue: drop steers past the age limit (AUTODEV_STEER_TTL_MIN,
+   * default 2 h), with STEER_MAX_ATTEMPTS spent, or beyond the newest
+   * STEER_QUEUE_MAX. In-flight ids are left to their outcome. Runs at loop start
+   * (so an old queue is cleaned on upgrade), on each new steer and at each drain.
+   * Returns how many were dropped.
+   */
+  private _pruneDurableSteers(root: string, why: string): number {
+    let dropped: Array<{ steer: PendingSteer; reason: SteerDropReason }> = [];
+    try {
+      dropped = prunePendingSteers(root, { ttlMs: steerTtlMs(), maxEntries: STEER_QUEUE_MAX, maxAttempts: STEER_MAX_ATTEMPTS, keep: this._acpSteerInflight }).dropped;
+    } catch { return 0; }
+    if (!dropped.length) { return 0; }
+    const n = (r: SteerDropReason): number => dropped.filter((d) => d.reason === r).length;
+    const ttlMin = Math.round(steerTtlMs() / 60_000);
+    const parts = [
+      n('expired') ? `${n('expired')} older than ${ttlMin} min` : '',
+      n('overflow') ? `${n('overflow')} beyond the newest ${STEER_QUEUE_MAX}` : '',
+      n('attempts') ? `${n('attempts')} after ${STEER_MAX_ATTEMPTS} attempts` : '',
+    ].filter(Boolean).join(', ');
+    this._dropDurableSteers(dropped.map((d) => d.steer), `${parts} (${why})`);
+    return dropped.length;
   }
 
   // =========================================================================
@@ -2227,6 +2537,7 @@ export class TaskLoopRunner implements LoopControl {
   async steer(text: string, opts: SteerOptions = {}): Promise<SteerReceipt> {
     const clean = String(text ?? '').trim();
     if (!clean) { throw new Error('steer text is empty'); }
+    this._noteExternalInput('new_message');
     const id = opts.id || `steer-${crypto.randomBytes(6).toString('hex')}`;
     const running = this._currentTaskId;
     const mode: 'queue' | 'interrupt' = opts.mode === 'interrupt' ? 'interrupt' : 'queue';
@@ -2381,6 +2692,7 @@ export class TaskLoopRunner implements LoopControl {
    */
   private _onOfficeSteer(text: string, onDelivered: () => void, id?: string, messageId?: string): Promise<SteerReceipt['delivery'] | 'dropped'> {
     if (id && messageId) { this._steerMessageIds.set(id, messageId); }
+    if (String(text ?? '').trim()) { this._noteExternalInput('new_message'); }
     return this._steerWithEvents(text, id, 'queue', onDelivered)
       .finally(() => { if (id) { this._steerMessageIds.delete(id); } });
   }
@@ -3310,6 +3622,10 @@ export class TaskLoopRunner implements LoopControl {
     }
     // Tasks an earlier provider OUTAGE failed come back once (≤24 h old).
     await this._requeueOutageFailures(todoPath, 'loop start');
+    // The durable steer queue is bounded (age, attempts, newest 50) — clean what an
+    // earlier version left behind before anything is redelivered (1.10.16).
+    if (this._workspaceRoot) { this._pruneDurableSteers(this._workspaceRoot, 'loop start'); }
+    this._npReset();
 
     while (this._state === 'running') {
       // Cancel invariant safety net: a cancel whose task already left the
@@ -3325,6 +3641,14 @@ export class TaskLoopRunner implements LoopControl {
       if (this._userPause !== null) {
         this._cb?.log(`⏸ Loop paused (${this._userPause}) — waiting for resume`);
         await this._pauseLoop();
+        if (this._state !== 'running') { break; }
+        continue;
+      }
+      // Loop-level no-progress guard (1.10.16): N turns in a row moved nothing —
+      // park here (turn boundary) until /resume, /retry, new input or /new.
+      if (this._npPauseWanted) {
+        this._npPauseWanted = false;
+        await this._pauseForNoProgress();
         if (this._state !== 'running') { break; }
         continue;
       }
@@ -3940,6 +4264,8 @@ export class TaskLoopRunner implements LoopControl {
       const trackNoProgress = !!progressProvider
         && (progressProvider.startsWith('grok') || progressProvider.startsWith('opencode'));
       const progressSigBefore = trackNoProgress ? this._computeProgressSignature(todoPath) : '';
+      // Loop-level guard: the first turn after start / resume / progress takes the baseline.
+      this._npBeforeTurn(todoPath);
 
       // …and before its turn is sent (a late cancel started after the pick).
       if (this._lateCancel) { await this._lateCancel; }
@@ -4163,6 +4489,8 @@ export class TaskLoopRunner implements LoopControl {
         // cancel that arrived during them goes to the finalizer, never further.
         if (this.isCancelled(task.id)) { await this._finalizeCancelled(todoPath); this._clearCurrentTask(); continue; } // cancel-ok: finalizer
         this._endTurn();
+        // Loop-level no-progress guard: did this turn move anything at all?
+        this._npAfterTurn(todoPath, task);
 
         // ── No-progress escalation (grok/opencode ACK-without-doing) ──────────
         // The turn has fully settled (busy flag cleared, files flushed). If it
@@ -5209,6 +5537,19 @@ export class TaskLoopRunner implements LoopControl {
   private _computeProgressSignature(todoPath: string): string {
     let checkboxSig = '';
     try { checkboxSig = todoCheckboxSignature(parseTodo(todoPath)); } catch { /* ignore */ }
+    return `${checkboxSig}||${this._computeWorkTreeSignature(todoPath)}`;
+  }
+
+  /**
+   * Cheap signature of the working tree (file count, total size, newest mtime) —
+   * WITHOUT the loop's own files: `.autodev/` and the agent CLIs' folders, TODO.md,
+   * DONE.md, SOUL.md, JOURNAL.md … (LOOP_OWNED_*), the TODO file and the DONE
+   * archive wherever they live. The agent rewrites those every turn; counting them
+   * (1.10.15 and before) made every TODO.md edit look like progress, so neither
+   * no-progress guard ever fired for a grok agent that only re-edited its TODO.md.
+   * Checkbox transitions are still progress via the TODO checkbox signature.
+   */
+  private _computeWorkTreeSignature(todoPath: string): string {
     let count = 0;
     let totalSize = 0;
     let maxMtime = 0;
@@ -5217,10 +5558,14 @@ export class TaskLoopRunner implements LoopControl {
       // Non-deliverable / churny dirs: never count as "progress" and are costly
       // to walk. .autodev is excluded per the design (it churns every turn).
       const SKIP = new Set<string>([
-        '.autodev', '.git', 'node_modules', 'dist', 'build', 'out', '.cache',
+        '.git', 'node_modules', 'dist', 'build', 'out', '.cache',
         '.next', '.nuxt', '.turbo', 'coverage', '.venv', 'venv', '__pycache__',
         '.pytest_cache', 'target', '.gradle', '.idea', 'vendor', '.svelte-kit',
+        ...LOOP_OWNED_DIRS,
       ]);
+      const mediaDir = path.join(root, 'media');
+      const own = new Set<string>([path.resolve(todoPath)]);
+      try { own.add(path.resolve(autodevNotesDir(root), 'DONE.md')); } catch { /* ignore */ }
       const MAX_FILES = 4000;
       const MAX_DEPTH = 6;
       const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
@@ -5233,10 +5578,15 @@ export class TaskLoopRunner implements LoopControl {
           if (SKIP.has(ent.name)) { continue; }
           const full = path.join(dir, ent.name);
           if (ent.isDirectory()) {
+            // media/profile|skills|templates are AutoDev's copies; the rest of media/ is the project's.
+            if (dir === mediaDir && (ent.name === 'profile' || ent.name === 'skills' || ent.name === 'templates')) { continue; }
             if (depth < MAX_DEPTH) { stack.push({ dir: full, depth: depth + 1 }); }
             continue;
           }
           if (!ent.isFile()) { continue; }
+          if (depth === 0 && LOOP_OWNED_ROOT_FILES.has(ent.name.toLowerCase())) { continue; }
+          if (dir === mediaDir && /^(?:autodev.*|subagent_quick_ref)\.md$/i.test(ent.name)) { continue; }
+          if (own.has(path.resolve(full))) { continue; }
           try {
             const st = fs.statSync(full);
             count++;
@@ -5246,7 +5596,153 @@ export class TaskLoopRunner implements LoopControl {
         }
       }
     }
-    return `${checkboxSig}||files:${count}:${totalSize}:${Math.round(maxMtime)}`;
+    return `files:${count}:${totalSize}:${Math.round(maxMtime)}`;
+  }
+
+  // ── loop-level no-progress guard (1.10.16) ─────────────────────────────────
+
+  /** The progress mark now: closed tasks, outside input, git HEAD, working tree. */
+  private _loopProgressMark(todoPath: string): LoopProgressMark {
+    const root = this._workspaceRoot;
+    return { closed: this._closedSeq, input: this._inputSeq, head: root ? this._gitHead(root) : '', tree: this._computeWorkTreeSignature(todoPath) };
+  }
+
+  /** Forget the streak (resume, fresh conversation, start); the next turn takes a new baseline. */
+  private _npReset(): void {
+    this._npBase = null;
+    this._npCount = 0;
+    this._npSince = 0;
+    this._npTask = null;
+    this._npPauseWanted = false;
+  }
+
+  /** The pause threshold for this run (0 = guard off). */
+  private _npMax(): number { return noProgressPauseTurns(this._settings?.noProgressPauseTurns); }
+
+  /** Before a turn is sent: the first turn after start / resume takes the baseline. */
+  private _npBeforeTurn(todoPath: string): void {
+    if (this._npMax() <= 0 || this._npBase) { return; }
+    this._npBase = this._loopProgressMark(todoPath);
+  }
+
+  /** A turn ended: count it when nothing moved; ask for a pause at the threshold. */
+  private _npAfterTurn(todoPath: string, task: { text: string; id?: string }): void {
+    const max = this._npMax();
+    if (max <= 0) { return; }
+    const cur = this._loopProgressMark(todoPath);
+    const r = reconcileLoopProgress(this._npBase, cur, this._npCount, max);
+    this._npBase = r.base;
+    if (r.count === 0) { this._npCount = 0; this._npSince = 0; this._npTask = null; return; }
+    if (this._npCount === 0) { this._npSince = Date.now(); }
+    this._npCount = r.count;
+    this._npTask = { text: task.text, ...(task.id ? { id: task.id } : {}) };
+    this._cb?.log(`… loop turn ${r.count}/${max} without progress (no task closed, no new task or message, no commit or file change)`);
+    if (r.pause) { this._npPauseWanted = true; }
+  }
+
+  /** True while the loop is parked by the no-progress guard. */
+  private _pausedForNoProgress(): boolean {
+    return this._state === 'paused' && this._pauseReason?.event === 'loop_paused';
+  }
+
+  /**
+   * A new task or message from outside: progress for the guard, and it lifts a
+   * no-progress pause (never a rate-limit / sign-in pause).
+   */
+  private _noteExternalInput(kind: 'new_task' | 'new_message'): void {
+    this._inputSeq++;
+    if (this._pausedForNoProgress()) {
+      this._npResumedBy = kind;
+      this._cb?.log(`▶️ ${kind === 'new_task' ? 'A new task' : 'A new message'} arrived — resuming the loop paused for no progress`);
+      this.retry();
+    }
+  }
+
+  /**
+   * Send the stored `loop_paused` frame + hooks line (at the pause, and again on
+   * every WS reconnect while paused — the office clears an agent's paused state on
+   * reconnect, exactly as for provider_unavailable / `_reportOutage(true)`).
+   */
+  private _reportLoopPaused(): void {
+    const pr = this._pauseReason;
+    if (!pr || pr.event !== 'loop_paused') { return; }
+    const p = pr.payload as { reason?: string; turns?: number; since?: string; message?: string };
+    this._notifyWebhook('loop_paused', pr.payload);
+    const root = this._workspaceRoot;
+    if (root) {
+      appendHookEventLine(root, {
+        hook_event_name: 'loop_paused', event_type: 'loop_paused', reason: p.reason ?? 'no_progress',
+        turns: p.turns, since: p.since, provider: this._cb?.getActiveProvider() ?? '', cwd: root, message: p.message ?? '',
+        title: `Paused: no progress in ${p.turns ?? 0} turns`, tool_name: '', timestamp: new Date().toISOString(),
+      });
+    }
+  }
+
+  /** WS reconnect while paused: re-assert WHY (reauth / rate limit / no progress), never agent_online. */
+  private _reassertPause(): void {
+    const pr = this._pauseReason;
+    if (!pr) { return; }
+    if (pr.event === 'loop_paused') { this._reportLoopPaused(); return; }
+    this._notifyWebhook(pr.event, pr.payload);
+  }
+
+  /**
+   * Park the loop after the no-progress streak: report `loop_paused` to the office
+   * and the hooks file exactly like a provider outage (`_reportOutage`), wait for
+   * `/resume` / `/retry` / new input / a fresh conversation, then report `loop_resumed`.
+   * MUST be called only from _runLoop.
+   */
+  private async _pauseForNoProgress(): Promise<void> {
+    const root = this._workspaceRoot;
+    const turns = this._npCount;
+    const sinceMs = this._npSince || Date.now();
+    const since = new Date(sinceMs).toISOString();
+    const task = this._npTask;
+    const message = `No progress in ${turns} turns (since ${since}): no task closed, no new task or message, no git commit and no file changed outside the loop's own files. The loop is paused — send /resume, a new task or a message to continue.`;
+    const payload = {
+      reason:    'no_progress',
+      turns,
+      since,
+      message,
+      task,
+      workDir:   root,
+      gitRepo:   this._gitRepo,
+      gitBranch: this._gitBranch,
+    };
+    this._pauseReason = { event: 'loop_paused', payload };
+    this._cb?.log(`⏸ ${message}`);
+    this._reportLoopPaused();
+    this._notifyDiscord(`⏸ **Loop paused — no progress in ${turns} turns.** Send \`/resume\`, a new task or a message to continue.`);
+    this._npResumedBy = '';
+    await this._pauseLoop();
+    const resumedBy = this._npResumedBy || 'resume';
+    this._npResumedBy = '';
+    this._npReset();
+    if (this._state !== 'running') { return; }
+    const resumedAt = new Date().toISOString();
+    const pausedForSec = Math.max(0, Math.round((Date.now() - sinceMs) / 1000));
+    const rMessage = `Resumed (${resumedBy.replace('_', ' ')}) after a no-progress pause`;
+    const rPayload = {
+      reason:    'no_progress',
+      resumedBy,
+      turns,
+      since,
+      resumedAt,
+      pausedForSec,
+      message:   rMessage,
+      workDir:   root,
+      gitRepo:   this._gitRepo,
+      gitBranch: this._gitBranch,
+    };
+    this._cb?.log(`▶️ ${rMessage}`);
+    this._notifyWebhook('loop_resumed', rPayload);
+    if (root) {
+      appendHookEventLine(root, {
+        hook_event_name: 'loop_resumed', event_type: 'loop_resumed', reason: 'no_progress', resumedBy,
+        turns, since, resumedAt, pausedForSec, provider: this._cb?.getActiveProvider() ?? '', cwd: root, message: rMessage,
+        title: 'Resumed', tool_name: '', timestamp: resumedAt,
+      });
+    }
   }
 
   /** Return when the task text appears with [x] status in the TODO.md file. */
@@ -6207,6 +6703,8 @@ export class TaskLoopRunner implements LoopControl {
 
   /** Local-only lifecycle frame (never sent to the office): e.g. `task_stranded`. */
   private _notifyLocal(event: string, payload?: Record<string, unknown>): void {
+    // A closed task (done or failed) is progress for the loop-level no-progress guard.
+    if (event === 'task_done' || event === 'task_fail') { this._closedSeq++; }
     if ((event === 'task_done' || event === 'task_fail' || event === 'task_cancelled') && payload) {
       const t = payload['task'] as { id?: unknown } | undefined;
       const tid = typeof t?.id === 'string' ? t.id : typeof payload['task_id'] === 'string' ? payload['task_id'] as string : '';

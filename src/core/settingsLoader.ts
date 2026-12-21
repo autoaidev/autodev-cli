@@ -243,6 +243,15 @@ export interface AutodevSettings {
    */
   maxStrandRetries: number;
   /**
+   * Pause the loop after this many CONSECUTIVE turns with no progress — no task
+   * closed (done or failed), no new task or message from outside, no git commit
+   * and no change to the working tree outside the loop's own files (.autodev/,
+   * TODO.md, DONE.md, SOUL.md, …). Reported to the office as `loop_paused`
+   * {reason:'no_progress'}; `/resume`, `/retry`, a new task / message or a fresh
+   * conversation resume it. Default: 6. 0 = off. Env AUTODEV_NO_PROGRESS_PAUSE_TURNS wins.
+   */
+  noProgressPauseTurns: number;
+  /**
    * How hook events reach the office (pixel-office `hook_event` frames):
    * 'poll' (default) — tail `.autodev/hooks-events.jsonl` every 10 s;
    * 'bus' — forward each line as the harness HookBus sees it (no 10 s latency).
@@ -392,6 +401,7 @@ export const SETTINGS_DEFAULTS: AutodevSettings = {
   maxProviderRetries: 10,
   providerOutageMaxMinutes: 360,
   maxStrandRetries: 3,
+  noProgressPauseTurns: 6,
   hookForwarder: 'poll',
   pruneTodoEveryNTasks: 0,
   journalLearnEveryNTasks: 0,

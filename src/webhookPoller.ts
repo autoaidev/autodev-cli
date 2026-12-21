@@ -7,6 +7,7 @@ import { todoWriter } from './todoWriteManager';
 import { WebSocketPoller } from './webSocketPoller';
 import type { AgentRemovedInfo } from './core/agentRemoved';
 import { isKnownSlashCommand } from './core/commands';
+import { capOfficeText } from './pendingSteers';
 
 // ---------------------------------------------------------------------------
 // WebhookPoller — mirrors PHP AutodevWebhookTaskProvider
@@ -377,9 +378,11 @@ class HttpWebhookPoller {
         return false;
       }
 
+      // Capped TODO.md line (1.10.16) — the office keeps the whole message.
+      const lineText = capOfficeText(taskText);
       const fullText = attRefs.length > 0
-        ? taskText + ' ' + attRefs.map(p => `[attachment: ${p}]`).join(' ')
-        : taskText;
+        ? lineText + ' ' + attRefs.map(p => `[attachment: ${p}]`).join(' ')
+        : lineText;
 
       await todoWriter.append(todoPath, fullText, httpTaskId);
       // Ack only after the durable append succeeds. If append throws, the outer

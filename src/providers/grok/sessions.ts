@@ -14,6 +14,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { isAttachedRoot } from '../../core/attachedFolder';
+import { getSessionClearedAt } from '../../sessionState';
 
 function grokSessionsDbPath(): string {
   const base = process.env['GROK_HOME'] || path.join(os.homedir(), '.grok');
@@ -125,8 +126,22 @@ export function getGrokLatestSessionId(root: string): string | undefined {
   try {
     if (isAttachedRoot(root)) { return undefined; } // the newest one there is the user's own
     const d = newestGrokSessionDir(path.resolve(root));
-    return d ? path.basename(d) : undefined;
+    if (!d) { return undefined; }
+    // A session last active BEFORE the grok session id was cleared (a fresh
+    // conversation, a poisoned resume, a session reset) is the conversation that
+    // was ended on purpose — never pick it back up from disk.
+    const clearedAt = Math.max(...(['grok-cli', 'grok-tui', 'grok-acp'] as const).map((p) => getSessionClearedAt(root, p)));
+    if (clearedAt > 0 && sessionDirActiveMs(d) < clearedAt) { return undefined; }
+    return path.basename(d);
   } catch { return undefined; }
+}
+
+/** Last activity of a grok session dir: events.jsonl, else chat_history.jsonl, else the dir. */
+function sessionDirActiveMs(dir: string): number {
+  for (const c of [path.join(dir, 'events.jsonl'), path.join(dir, 'chat_history.jsonl'), dir]) {
+    try { return fs.statSync(c).mtimeMs; } catch { /* try next */ }
+  }
+  return 0;
 }
 
 export interface TranscriptMsg { role: 'user' | 'assistant' | 'system' | 'tool'; text: string; ts?: number }

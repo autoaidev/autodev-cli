@@ -41,7 +41,11 @@ export type WebhookEvent =
   | 'rate_limit' | 'reauth_required' | 'claude_output'
   // 1.10.3: the provider is DOWN (5xx / unavailable / overloaded) — the task is
   // kept and retried automatically; and the matching recovery report.
-  | 'provider_unavailable' | 'provider_recovered';
+  | 'provider_unavailable' | 'provider_recovered'
+  // 1.10.16: the loop paused itself after N turns without progress (reason
+  // 'no_progress') and the matching resume; a fresh provider conversation (/new,
+  // office agent_reset_conversation).
+  | 'loop_paused' | 'loop_resumed' | 'conversation_reset';
 
 export class WebhookClient {
   private readonly contextId: string;
@@ -206,6 +210,7 @@ export class WebhookClient {
 
       case 'rate_limit':
       case 'provider_unavailable':
+      case 'loop_paused':
         return { statusUpdate: { taskId: this.currentTaskId ?? uuid(),
           contextId: this.contextId,
           status: { state: 'TASK_STATE_STOPPED', timestamp: now },

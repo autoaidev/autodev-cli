@@ -308,13 +308,15 @@ export function withdrawOpencodeAcpSteer(root: string, key: string): boolean {
  */
 export async function ensureOpencodeAcpSteer(
   root: string, model: string | undefined, text: string, log: (msg: string) => void, key?: string,
+  /** The separate messages `text` carries (a combined drain) — see AcpSession.steerTracked. */
+  items?: string[],
 ): Promise<AcpTurnResult | null> {
   if (!opencodeAcpEnabled()) { return null; }
   const sess = _getOrCreate(root, model, log, undefined);
   try { await sess.ensureReady(); }
   catch (err) { log(`OpenCode ACP: durable-steer ensureReady failed (${(err as Error)?.message ?? err})`); return null; }
   if (sess.sessionId) { _latestSessionIds.set(root, sess.sessionId); }
-  const p = sess.steerTracked(text, key);
+  const p = sess.steerTracked(text, key, items);
   if (!p) { return null; }
   log(`OpenCode ACP: durable steer (re)delivered on restart-drain (${text.length} chars) — awaiting completion`);
   return p;
@@ -348,6 +350,13 @@ export function closeOpencodeAcp(root: string, log: (msg: string) => void): void
     _acpSessions.delete(root);
   }
   _acpBusyRoots.delete(root);
+}
+
+/** Fresh conversation (1.10.16): close the ACP process AND forget its session id, so
+ *  the next turn opens a new session instead of session/load-ing the old one. */
+export function resetOpencodeAcpConversation(root: string, log: (msg: string) => void): void {
+  closeOpencodeAcp(root, log);
+  _latestSessionIds.delete(root);
 }
 
 /** Close all opencode ACP sessions — extension deactivate. */

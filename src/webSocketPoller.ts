@@ -10,6 +10,7 @@ import { saveAttachment } from './messageBuilder';
 import { shortId, isValidTaskId } from './todo';
 import { TaskEnqueuer } from './core/loopControl';
 import { isKnownSlashCommand } from './core/commands';
+import { capOfficeText } from './pendingSteers';
 import { handleFbRequest } from './fileBrowser';
 import { handleGitRequest } from './git/gitRequest';
 import { buildWsUpgradeRequest } from './wsHandshake';
@@ -634,6 +635,16 @@ export class WebSocketPoller {
       return;
     }
 
+    // ── Fresh conversation from pixel-office (1.10.16) ───────────────────────
+    // Same as `/new`: a running turn is cancelled, the provider session is
+    // forgotten and its process closed, queued steers are dropped; the next turn
+    // starts a brand-new conversation. The office sends it only to CLI ≥ 1.10.16.
+    if (msgType === 'agent_reset_conversation') {
+      this._log('WS agent_reset_conversation — starting a fresh conversation');
+      this._onCommand?.('/new');
+      return;
+    }
+
     // ── MCP update from pixel-office ─────────────────────────────────────────
 
     if (msgType === 'mcp_update') {
@@ -899,11 +910,14 @@ export class WebSocketPoller {
       if (!taskText) { return; }
       // Collapse newlines so the entire message becomes a single TODO.md line
       taskText = taskText.replace(/\r\n|\r|\n/g, ' ').trim();
+      // One TODO.md line per office task, capped (1.10.16): a 25 KB line is read by
+      // the agent every turn; the office keeps the whole message.
+      const lineText = capOfficeText(taskText);
       const fullText = attRefs.length > 0
-        ? taskText + ' ' + attRefs.map(p => `[attachment: ${p}]`).join(' ')
-        : taskText;
+        ? lineText + ' ' + attRefs.map(p => `[attachment: ${p}]`).join(' ')
+        : lineText;
 
-      this._log(`WS task received: "${taskText}"${attRefs.length > 0 ? ` (+${attRefs.length} attachment(s))` : ''}`);
+      this._log(`WS task received: "${taskText.slice(0, 300)}${taskText.length > 300 ? '…' : ''}"${attRefs.length > 0 ? ` (+${attRefs.length} attachment(s))` : ''}`);
 
       // Divert ONLY exact known control commands (/restart, /clear, /retry, …).
       // Any other slash-prefixed text ("/login is broken", "/etc/nginx ...") is

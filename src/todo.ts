@@ -327,6 +327,15 @@ function escapeRegex(s: string): string {
  * - Returns the number of top-level COMPLETED `[x]` lines moved: `(cancelled)`
  *   lines are archived but not counted; `(failed: …)` lines are left in place.
  */
+/** An archived DONE.md line keeps at most this many chars (1.10.16) — a finished
+ *  item's full message plus a long "Verified …" note reached 25 KB per line. */
+export const ARCHIVE_LINE_MAX = 4096;
+
+/** Cap one archived line at {@link ARCHIVE_LINE_MAX} chars. PURE. */
+export function capArchivedLine(line: string, max: number = ARCHIVE_LINE_MAX): string {
+  return line.length <= max ? line : line.slice(0, max).trimEnd() + ' … (truncated in the archive)';
+}
+
 export function pruneTodoToArchive(todoPath: string, workspaceRoot: string, opts: { keepNewest?: number } = {}): number {
   if (!fs.existsSync(todoPath)) { return 0; }
 
@@ -374,7 +383,7 @@ export function pruneTodoToArchive(todoPath: string, workspaceRoot: string, opts
     } else if (isDone) {
       archived++;
       if (!(parsedDone && isCancelledLine(parsedDone))) { doneCount++; }
-      doneLines.push(line);
+      doneLines.push(capArchivedLine(line));
       i++;
       // Collect indented continuation lines that belong to this done task
       while (i < lines.length) {
@@ -383,7 +392,7 @@ export function pruneTodoToArchive(todoPath: string, workspaceRoot: string, opts
         // (indented subtask) and is not itself a new top-level task marker
         if (next.trim() === '') { break; }
         if (/^\s+/.test(next) && !/^\s*(?:-\s*)?\[/.test(next)) {
-          doneLines.push(next);
+          doneLines.push(capArchivedLine(next));
           i++;
         } else {
           break;

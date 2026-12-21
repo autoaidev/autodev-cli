@@ -126,6 +126,8 @@ export const TESTS = [
   "test/failedSection.smoke.mjs",
   "test/grokAcpDurableSteer.smoke.mjs",
   "test/steerDeliveryAck.smoke.mjs",
+  "test/steerQueueBounds.smoke.mjs",
+  "test/loopGuardReset.smoke.mjs",
   "test/taskIdBackfill.smoke.mjs",
   "test/rootLock.smoke.mjs",
   "test/startTodoAndSigterm.smoke.mjs",

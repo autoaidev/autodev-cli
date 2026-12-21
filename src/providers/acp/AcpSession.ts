@@ -63,6 +63,7 @@ import { cancelBudget } from '../base/cancel';
 import type { UsagePayload } from '../base/types';
 import type { ProviderUsage } from '../base/ProviderUsage';
 import { setLatestUsage } from '../base/usageRegistry';
+import { formatSteerBatch } from '../../pendingSteers';
 
 /** Callbacks the host injects so hook emission + redaction stay in one place. */
 export interface AcpHostHooks {
@@ -267,7 +268,9 @@ export class AcpSession {
    *  sent when its prompt ends — Stop has to really stop. They stay in the durable
    *  queue (resolved 'not-sent') and go out at the next real turn. */
   private _turnCancelRequested = false;
-  private _held: Array<{ text: string; key?: string; resolve: (r: AcpTurnResult) => void }> = [];
+  /** Held steers. `items` = the separate messages the entry carries (a drained batch
+   *  carries several); `_flushHeld` sends them all as ONE prompt. */
+  private _held: Array<{ text: string; key?: string; items: string[]; resolve: (r: AcpTurnResult) => void }> = [];
   private _startCount = 0;
   private earlyStderr = '';
   /** True WHILE session/load is replaying prior history — every session/update
@@ -1045,12 +1048,13 @@ export class AcpSession {
    * it (Bug A). Used by the durable-steer queue to ack / de-queue a steer only on
    * completion, so a restart mid-steer re-delivers it (at-least-once).
    */
-  steerTracked(text: string, key?: string): Promise<AcpTurnResult> | null {
+  steerTracked(text: string, key?: string, items?: string[]): Promise<AcpTurnResult> | null {
     if (!this.isAlive() || !this._sessionId) { return null; }
     const t = text.trim();
     if (!t) { return null; }
     if (this._primaryPending) {
-      return new Promise<AcpTurnResult>((resolve) => { this._held.push({ text: t, key, resolve }); });
+      const parts = items && items.length ? [...items] : [t];
+      return new Promise<AcpTurnResult>((resolve) => { this._held.push({ text: t, key, items: parts, resolve }); });
     }
     return this._promptRequest(t).then((r) => classifyAcpResult(r));
   }
@@ -1068,13 +1072,22 @@ export class AcpSession {
     return true;
   }
 
+  /**
+   * Send the steers held behind the primary prompt as ONE prompt (1.10.16): it used
+   * to be one session/prompt per steer, all at once — a burst of teammate messages
+   * during a turn became dozens of queued agent turns. A lone steer goes out as is;
+   * several go out as one numbered "messages that arrived while you were busy"
+   * prompt. Every held caller gets that prompt's result.
+   */
   private _flushHeld(): void {
-    for (const h of this._held.splice(0)) {
-      this._promptRequest(h.text).then(
-        (r) => h.resolve(classifyAcpResult(r)),
-        (e) => h.resolve({ clean: false, stopReason: 'error', error: String((e as Error)?.message ?? e) }),
-      );
-    }
+    const held = this._held.splice(0);
+    if (!held.length) { return; }
+    const items = held.flatMap((h) => h.items);
+    const text = held.length === 1 ? held[0].text : formatSteerBatch(items);
+    this._promptRequest(text).then(
+      (r) => { const c = classifyAcpResult(r); for (const h of held) { h.resolve({ ...c }); } },
+      (e) => { for (const h of held) { h.resolve({ clean: false, stopReason: 'error', error: String((e as Error)?.message ?? e) }); } },
+    );
   }
 
   private _failHeld(stopReason: string): void {

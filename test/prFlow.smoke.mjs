@@ -301,6 +301,182 @@ try {
     assert.ok(tree.includes('theirs.txt') && tree.includes('mine.txt'), 'rebased on top of theirs, no force');
   });
 
+  await ok('edit mode: agent rebased the PR head onto a newer main (with a conflict) → lease push wins; others\' commits are never dropped', async () => {
+    const R = mkRepo();
+    const AGENT = ['-c', 'user.name=Agent', '-c', 'user.email=agent@autodev.example'];
+    git(R.seed, 'checkout', '-q', '-b', 'feature/docs');
+    fs.writeFileSync(path.join(R.seed, 'docs.md'), 'v1\n');
+    git(R.seed, 'add', '-A'); git(R.seed, ...AGENT, 'commit', '-q', '-m', 'docs');
+    git(R.seed, 'push', '-q', R.bare, 'feature/docs:feature/docs');
+    // main moves on, touching the same file → the agent's rebase needs a resolution, pull --rebase would conflict
+    git(R.seed, 'checkout', '-q', 'main');
+    fs.writeFileSync(path.join(R.seed, 'docs.md'), 'main v0\n');
+    fs.writeFileSync(path.join(R.seed, 'other.md'), 'main moved\n');
+    git(R.seed, 'add', '-A'); git(R.seed, ...ID, 'commit', '-q', '-m', 'main moved');
+    git(R.seed, 'push', '-q', R.bare, 'main:main');
+    setGh({ prs: [{ number: 11, url: `https://github.com/${R.repo}/pull/11`, state: 'OPEN', head: 'feature/docs', base: 'main' }], comments: [], bare: R.bare });
+    git(R.work, 'config', 'user.name', 'Agent'); git(R.work, 'config', 'user.email', 'agent@autodev.example');
+    await preparePrBranch(R.work, spec(R, { prNumber: 11 }), { taskId: 'r1' });
+    git(R.work, 'fetch', '-q', 'origin', 'main');
+    try { git(R.work, 'rebase', 'origin/main'); assert.fail('expected a rebase conflict'); } catch { /* conflict */ }
+    fs.writeFileSync(path.join(R.work, 'docs.md'), 'v2 on main\n');
+    git(R.work, 'add', 'docs.md');
+    execFileSync('git', ['-c', 'core.editor=true', 'rebase', '--continue'], { cwd: R.work, stdio: 'pipe' });
+    fs.writeFileSync(path.join(R.work, 'extra.md'), 'follow-up\n');
+    const res = await publishPr(R.work, spec(R, { prNumber: 11 }), { taskId: 'r1', taskTitle: 'docs' });
+    assert.equal(res.prError, undefined, res.prError);
+    assert.equal(git(R.bare, 'rev-parse', 'refs/heads/feature/docs'), git(R.work, 'rev-parse', 'refs/heads/feature/docs'), 'pushed head == local branch head (forced with lease)');
+    assert.equal(git(R.bare, 'show', 'refs/heads/feature/docs:docs.md'), 'v2 on main');
+    // second run: a REVIEWER commits on the PR head before prepare; the agent rewrites history → must not drop it
+    git(R.seed, 'fetch', '-q', R.bare, 'feature/docs'); git(R.seed, 'checkout', '-q', '-B', 'feature/docs', 'FETCH_HEAD');
+    fs.writeFileSync(path.join(R.seed, 'review.md'), 'reviewer note\n');
+    // authored under the agent's OWN email (remote VMs share the owner's identity): identity must not decide
+    git(R.seed, 'add', '-A'); git(R.seed, ...AGENT, 'commit', '-q', '-m', 'review');
+    git(R.seed, 'push', '-q', R.bare, 'feature/docs:feature/docs');
+    await preparePrBranch(R.work, spec(R, { prNumber: 11 }), { taskId: 'r2' });
+    git(R.work, 'reset', '-q', '--hard', 'HEAD~1');            // the agent drops the reviewer's commit
+    fs.writeFileSync(path.join(R.work, 'mine.md'), 'mine\n');
+    await publishPr(R.work, spec(R, { prNumber: 11 }), { taskId: 'r2', taskTitle: 'docs' });
+    const tree2 = git(R.bare, 'ls-tree', '--name-only', 'refs/heads/feature/docs').split('\n');
+    assert.ok(tree2.includes('review.md'), 'the reviewer commit was never dropped');
+    // third run: someone pushes AFTER prepare; the agent rewrites history → the lease refuses, their commit survives
+    await preparePrBranch(R.work, spec(R, { prNumber: 11 }), { taskId: 'r3' });
+    const late = path.join(R.dir, 'late');
+    wireClone(late, R.repo);
+    git(late, 'fetch', '-q', 'origin'); git(late, 'checkout', '-q', '-b', 'feature/docs', 'origin/feature/docs');
+    fs.writeFileSync(path.join(late, 'late.md'), 'late\n');
+    git(late, 'add', '-A'); git(late, ...AGENT, 'commit', '-q', '-m', 'late'); git(late, 'push', '-q', 'origin', 'feature/docs');
+    fs.writeFileSync(path.join(R.work, 'mine.md'), 'mine again\n');
+    // --no-edit keeps subject + author date → the signature guard passes; ONLY the lease protects late.md
+    git(R.work, 'add', '-A'); git(R.work, ...AGENT, 'commit', '-q', '--amend', '--no-edit');
+    const logs3 = [];
+    await publishPr(R.work, spec(R, { prNumber: 11 }), { taskId: 'r3', taskTitle: 'docs' }, { log: (m) => logs3.push(m) });
+    assert.ok(logs3.some((m) => /lease push refused/.test(m)), 'the lease (not the guard) refused the force');
+    const tree3 = git(R.bare, 'ls-tree', '--name-only', 'refs/heads/feature/docs').split('\n');
+    assert.ok(tree3.includes('late.md'), 'a commit pushed after prepare is never overwritten');
+  });
+
+  await ok('edit mode: a commit pulled in by pull --rebase is never dropped by a later rewrite; the agent may drop its own', async () => {
+    const R = mkRepo();
+    git(R.seed, 'checkout', '-q', '-b', 'feature/p');
+    fs.writeFileSync(path.join(R.seed, 'p.md'), 'p\n');
+    git(R.seed, 'add', '-A'); git(R.seed, ...ID, 'commit', '-q', '-m', 'p');
+    git(R.seed, 'push', '-q', R.bare, 'feature/p:feature/p');
+    setGh({ prs: [{ number: 21, url: `https://github.com/${R.repo}/pull/21`, state: 'OPEN', head: 'feature/p', base: 'main' }], comments: [], bare: R.bare });
+    await preparePrBranch(R.work, spec(R, { prNumber: 21 }), { taskId: 'p1' });
+    const o = path.join(R.dir, 'o'); wireClone(o, R.repo);
+    git(o, 'fetch', '-q', 'origin'); git(o, 'checkout', '-q', '-b', 'feature/p', 'origin/feature/p');
+    fs.writeFileSync(path.join(o, 'foreign.md'), 'x\n'); git(o, 'add', '-A'); git(o, ...ID, 'commit', '-q', '-m', 'foreign'); git(o, 'push', '-q', 'origin', 'feature/p');
+    fs.writeFileSync(path.join(R.work, 'a.md'), 'a\n');
+    const r1 = await publishPr(R.work, spec(R, { prNumber: 21 }), { taskId: 'p1', taskTitle: 'a' });
+    assert.equal(r1.prError, undefined, r1.prError);
+    // same task: the agent drops the last two commits (its own + the pulled-in foreign one) and recommits
+    git(R.work, 'checkout', '-q', 'feature/p'); git(R.work, 'reset', '-q', '--hard', 'HEAD~2');
+    fs.writeFileSync(path.join(R.work, 'b.md'), 'b\n');
+    await publishPr(R.work, spec(R, { prNumber: 21 }), { taskId: 'p1', taskTitle: 'b' });
+    const t2 = git(R.bare, 'ls-tree', '--name-only', 'refs/heads/feature/p').split('\n');
+    assert.ok(t2.includes('foreign.md'), 'the pulled-in foreign commit survives');
+    // exemption: the agent squashes away ONLY its own earlier-pushed commit → allowed (forced with lease)
+    const S = mkRepo();
+    git(S.seed, 'checkout', '-q', '-b', 'feature/s');
+    fs.writeFileSync(path.join(S.seed, 's.md'), 's\n');
+    git(S.seed, 'add', '-A'); git(S.seed, ...ID, 'commit', '-q', '-m', 's');
+    git(S.seed, 'push', '-q', S.bare, 'feature/s:feature/s');
+    setGh({ prs: [{ number: 22, url: `https://github.com/${S.repo}/pull/22`, state: 'OPEN', head: 'feature/s', base: 'main' }], comments: [], bare: S.bare });
+    await preparePrBranch(S.work, spec(S, { prNumber: 22 }), { taskId: 's1' });
+    fs.writeFileSync(path.join(S.work, 'wip.md'), 'wip\n');
+    assert.equal((await publishPr(S.work, spec(S, { prNumber: 22 }), { taskId: 's1', taskTitle: 'wip' })).prError, undefined);
+    git(S.work, 'checkout', '-q', 'feature/s'); git(S.work, 'reset', '-q', '--hard', 'HEAD~1');
+    fs.writeFileSync(path.join(S.work, 'final.md'), 'final\n');
+    const r3 = await publishPr(S.work, spec(S, { prNumber: 22 }), { taskId: 's1', taskTitle: 'final' });
+    assert.equal(r3.prError, undefined, r3.prError);
+    const t3 = git(S.bare, 'ls-tree', '--name-only', 'refs/heads/feature/s').split('\n');
+    assert.ok(t3.includes('final.md') && !t3.includes('wip.md') && t3.includes('s.md'), 'own wip dropped, pre-existing commit kept');
+  });
+
+  await ok('edit mode: a rebased copy of a reviewer commit is never recorded as own (dropping it later is refused)', async () => {
+    const R = mkRepo();
+    const AGENT = ['-c', 'user.name=Agent', '-c', 'user.email=agent@autodev.example'];
+    git(R.seed, 'checkout', '-q', '-b', 'feature/r');
+    fs.writeFileSync(path.join(R.seed, 'rev.md'), 'reviewer\n');
+    git(R.seed, 'add', '-A'); git(R.seed, '-c', 'user.name=Rev', '-c', 'user.email=rev@example.com', 'commit', '-q', '-m', 'reviewer');
+    git(R.seed, 'push', '-q', R.bare, 'feature/r:feature/r');
+    git(R.seed, 'checkout', '-q', 'main');
+    fs.writeFileSync(path.join(R.seed, 'm.md'), 'main moved\n');
+    git(R.seed, 'add', '-A'); git(R.seed, ...ID, 'commit', '-q', '-m', 'main moved');
+    git(R.seed, 'push', '-q', R.bare, 'main:main');
+    setGh({ prs: [{ number: 31, url: `https://github.com/${R.repo}/pull/31`, state: 'OPEN', head: 'feature/r', base: 'main' }], comments: [], bare: R.bare });
+    await preparePrBranch(R.work, spec(R, { prNumber: 31 }), { taskId: 'q1' });
+    git(R.work, 'fetch', '-q', 'origin', 'main'); git(R.work, ...AGENT, 'rebase', '-q', 'origin/main');   // R → R'
+    fs.writeFileSync(path.join(R.work, 'a.md'), 'a\n');
+    assert.equal((await publishPr(R.work, spec(R, { prNumber: 31 }), { taskId: 'q1', taskTitle: 'a' })).prError, undefined);
+    const st = loadPrState(R.work, 'q1');
+    const revPrime = git(R.work, 'log', '--format=%H', '--author=rev@example.com', '-n', '1', 'refs/heads/feature/r');
+    assert.ok(!(st.ownShas ?? []).includes(revPrime), "R' is not recorded as this run's own");
+    // same task: the agent drops R' → must be refused, reviewer change kept
+    git(R.work, 'checkout', '-q', 'feature/r');
+    git(R.work, ...AGENT, 'rebase', '-q', '--onto', `${revPrime}~1`, revPrime);
+    fs.writeFileSync(path.join(R.work, 'b.md'), 'b\n');
+    await publishPr(R.work, spec(R, { prNumber: 31 }), { taskId: 'q1', taskTitle: 'b' });
+    const tree = git(R.bare, 'ls-tree', '--name-only', 'refs/heads/feature/r').split('\n');
+    assert.ok(tree.includes('rev.md'), 'the reviewer change survives');
+  });
+
+  await ok('scaffold park: target without .gitignore → CLI lines go to info/exclude, never committed; TODO.md keeps the CLI copy', async () => {
+    const H = mkRepo({ trackTodo: true });
+    fs.writeFileSync(path.join(H.seed, '.gitignore'), 'node_modules/\n');
+    git(H.seed, 'add', '-A'); git(H.seed, ...ID, 'commit', '-q', '-m', 'ignore');
+    git(H.seed, 'push', '-q', H.bare, 'main:main');
+    git(H.seed, 'checkout', '-q', '-b', 'feature/noignore');
+    git(H.seed, 'rm', '-q', '.gitignore');
+    fs.writeFileSync(path.join(H.seed, 'TODO.md'), '# TODO\n\n## Done\n- [x] a\n');
+    git(H.seed, 'add', '-A'); git(H.seed, ...ID, 'commit', '-q', '-m', 'drop ignore');
+    git(H.seed, 'push', '-q', H.bare, 'feature/noignore:feature/noignore');
+    git(H.work, 'fetch', '-q', 'origin'); git(H.work, 'reset', '-q', '--hard', 'origin/main');
+    fs.mkdirSync(path.join(H.work, '.autodev'), { recursive: true });
+    fs.writeFileSync(path.join(H.work, '.autodev', 'fresh-clone'), '');
+    fs.appendFileSync(path.join(H.work, '.gitignore'), '.mcp.json\n');
+    fs.writeFileSync(path.join(H.work, 'TODO.md'), '# TODO\n\n## Doing\n- [ ] my task\n');
+    setGh({ prs: [{ number: 6, url: `https://github.com/${H.repo}/pull/6`, state: 'OPEN', head: 'feature/noignore', base: 'main' }], comments: [], bare: H.bare });
+    await preparePrBranch(H.work, spec(H, { prNumber: 6 }), { taskId: 'h6' });
+    assert.ok(!fs.existsSync(path.join(H.work, '.gitignore')), '.gitignore not recreated on a branch that deleted it');
+    assert.match(fs.readFileSync(path.join(H.work, '.git', 'info', 'exclude'), 'utf8'), /^\.mcp\.json$/m);
+    assert.equal(fs.readFileSync(path.join(H.work, 'TODO.md'), 'utf8'), '# TODO\n\n## Doing\n- [ ] my task\n', 'TODO.md keeps the CLI copy');
+    fs.writeFileSync(path.join(H.work, 'x.txt'), 'x\n');
+    const res = await publishPr(H.work, spec(H, { prNumber: 6 }), { taskId: 'h6', taskTitle: 'x' });
+    assert.equal(res.prError, undefined, res.prError);
+    const tree = git(H.bare, 'ls-tree', '--name-only', 'refs/heads/feature/noignore').split('\n');
+    assert.ok(!tree.includes('.gitignore'), 'CLI lines never committed as a new .gitignore');
+    assert.equal(git(H.bare, 'show', 'refs/heads/feature/noignore:TODO.md'), '# TODO\n\n## Done\n- [x] a');
+  });
+
+  await ok('fresh clone: a CLI-edited tracked .gitignore does not block checking out a PR whose .gitignore differs', async () => {
+    const G = mkRepo();
+    fs.writeFileSync(path.join(G.seed, '.gitignore'), 'node_modules/\n');
+    git(G.seed, 'add', '-A'); git(G.seed, ...ID, 'commit', '-q', '-m', 'ignore');
+    git(G.seed, 'push', '-q', G.bare, 'main:main');
+    git(G.seed, 'checkout', '-q', '-b', 'feature/spec');
+    fs.writeFileSync(path.join(G.seed, '.gitignore'), 'node_modules/\nstorage/api-docs/api-docs.json\n');
+    fs.writeFileSync(path.join(G.seed, 'spec.yaml'), 'openapi: 3.1.0\n');
+    git(G.seed, 'add', '-A'); git(G.seed, ...ID, 'commit', '-q', '-m', 'spec');
+    git(G.seed, 'push', '-q', G.bare, 'feature/spec:feature/spec');
+    git(G.work, 'fetch', '-q', 'origin'); git(G.work, 'reset', '-q', '--hard', 'origin/main');
+    // the CLI scaffold on a fresh clone appends its credential entries
+    fs.mkdirSync(path.join(G.work, '.autodev'), { recursive: true });
+    fs.writeFileSync(path.join(G.work, '.autodev', 'fresh-clone'), '');
+    fs.appendFileSync(path.join(G.work, '.gitignore'), '.mcp.json\n.grok/\n');
+    setGh({ prs: [{ number: 5, url: `https://github.com/${G.repo}/pull/5`, state: 'OPEN', head: 'feature/spec', base: 'main' }], comments: [], bare: G.bare });
+    const st = await preparePrBranch(G.work, spec(G, { prNumber: 5 }), { taskId: 'g5' });
+    assert.equal(st.branch, 'feature/spec');
+    const gi = fs.readFileSync(path.join(G.work, '.gitignore'), 'utf8').split('\n');
+    for (const l of ['node_modules/', 'storage/api-docs/api-docs.json', '.mcp.json', '.grok/']) { assert.ok(gi.includes(l), `.gitignore keeps ${l}`); }
+    assert.equal(git(G.work, 'status', '--porcelain', '--untracked-files=no'), '', 'scaffold edit stays invisible');
+    fs.writeFileSync(path.join(G.work, 'spec.yaml'), 'openapi: 3.1.1\n');
+    const res = await publishPr(G.work, spec(G, { prNumber: 5 }), { taskId: 'g5', taskTitle: 'spec' });
+    assert.equal(res.prError, undefined, res.prError);
+    assert.equal(git(G.bare, 'show', 'refs/heads/feature/spec:.gitignore'), 'node_modules/\nstorage/api-docs/api-docs.json', 'CLI lines never committed');
+  });
+
   await ok('fresh-clone marker: everything dirty at prepare is scaffold (tracked → skip-worktree), never committed', async () => {
     const C = mkRepo({ trackTodo: true });
     fs.mkdirSync(path.join(C.work, '.autodev'), { recursive: true });

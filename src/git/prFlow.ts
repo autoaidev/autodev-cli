@@ -13,7 +13,7 @@
 //     own credential stores — never argv, never logs (error text is scrubbed);
 //   - `origin` must point at github.com/<spec.repo> (the raw configured URL, not
 //     an insteadOf rewrite) — we never push anywhere else;
-//   - never push to `base`, never force-push, new branches must start with
+//   - never push to `base`; force only an edit-mode rebase, leased and losing no PR commit; new branches must start with
 //     `autodev/`, PR edit only on an OPEN same-repo PR; one `pull --rebase` retry
 //     on a non-fast-forward push, then fail;
 //   - a dirty tree (non-scaffold) refuses prepare; we never stash or reset.
@@ -79,6 +79,10 @@ export interface PrState {
   prevBranch?: string | null;
   /** Prepared on a deployer fresh clone (`.autodev/fresh-clone`): stays on the PR branch. */
   fresh?: boolean;
+  /** Edit mode: the PR head this run last saw on origin (prepare, then each push). A rebased push is forced only with this lease. */
+  leaseSha?: string;
+  /** Edit mode: commits this run itself pushed to the PR head (the only ones a later rebase may replace without a matching rewrite). */
+  ownShas?: string[];
   /** Tracked scaffold paths PR mode marked skip-worktree (cleared again on restore). */
   skipWorktree?: string[];
   /** Set when publish switched a local checkout back to `prevBranch`. */
@@ -467,11 +471,97 @@ async function localHas(c: Ctx, name: string): Promise<boolean> {
   return (await c.git(['show-ref', '--verify', '--quiet', `refs/heads/${name}`])).code === 0;
 }
 
+/**
+ * A tracked scaffold file the CLI edited (e.g. `.gitignore` with its credential
+ * entries) is skip-worktree. If the target commit changes that file too, git
+ * refuses the checkout ("local changes would be overwritten"). Park the CLI's
+ * edit (restore the file to HEAD) before the checkout; restoreScaffoldEdits
+ * puts it back afterwards.
+ */
+type ParkedEdit = { file: string; content: string; added: string[]; ignoreFile: boolean };
+
+// Only the root .gitignore: its patterns keep their meaning in .git/info/exclude.
+const isIgnoreFile = (file: string): boolean => file === '.gitignore';
+const splitLines = (t: string): string[] => t.split('\n').map((l) => l.replace(/\r$/, ''));
+
+async function parkScaffoldEdits(c: Ctx, scaffold: readonly string[], targets: readonly string[], parked: ParkedEdit[]): Promise<void> {
+  for (const file of scaffold) {
+    let differs = false;
+    for (const t of targets) {
+      if ((await c.git(['diff', '--quiet', 'HEAD', t, '--', file])).code !== 0) { differs = true; break; }
+    }
+    if (!differs) { continue; }
+    const abs = path.join(c.cwd, file);
+    let content: string;
+    try { content = fs.readFileSync(abs, 'utf8'); } catch { continue; }
+    const headVer = await c.git(['show', `HEAD:${file}`]);
+    const headLines = new Set(headVer.code === 0 ? splitLines(headVer.stdout) : []);
+    const added = splitLines(content).filter((l) => l.trim() !== '' && !headLines.has(l));
+    parked.push({ file, content, added, ignoreFile: isIgnoreFile(file) });
+    await c.gitOk(['update-index', '--no-skip-worktree', '--', file], 'git update-index --no-skip-worktree');
+    await c.gitOk(['checkout', '--quiet', 'HEAD', '--', file], `git checkout HEAD -- ${file}`);
+  }
+}
+
+/**
+ * Put the CLI's edits back after a checkout. An ignore file gets the CLI's
+ * added lines appended to the target's version. Any other scaffold file gets
+ * the CLI's full saved copy back (line-merging a TODO.md would misplace tasks).
+ * Both stay skip-worktree, so PR mode never commits them. When the target does
+ * not track the file, nothing is recreated: an ignore file's lines go to
+ * .git/info/exclude and other content is written back only as untracked
+ * scaffold (already excluded).
+ */
+async function restoreScaffoldEdits(c: Ctx, parked: readonly ParkedEdit[]): Promise<void> {
+  for (const p of parked) {
+    try {
+      const abs = path.join(c.cwd, p.file);
+      const tracked = (await c.git(['ls-files', '--error-unmatch', '--', p.file])).code === 0;
+      if (!tracked) {
+        if (p.ignoreFile) { await appendExclude(c, p.added); }
+        else { await appendExclude(c, [excludePattern(p.file)]); fs.mkdirSync(path.dirname(abs), { recursive: true }); fs.writeFileSync(abs, p.content); }
+        continue;
+      }
+      let next: string;
+      if (p.ignoreFile) {
+        let cur = '';
+        try { cur = fs.readFileSync(abs, 'utf8'); } catch { cur = ''; }
+        const have = new Set(splitLines(cur));
+        const missing = p.added.filter((l) => !have.has(l));
+        if (!missing.length) { continue; }
+        next = (cur && !cur.endsWith('\n') ? cur + '\n' : cur) + missing.join('\n') + '\n';
+      } else {
+        next = p.content;
+      }
+      fs.writeFileSync(abs, next);
+      await c.gitOk(['update-index', '--skip-worktree', '--', p.file], 'git update-index --skip-worktree');
+    } catch (e) {
+      c.log(`⚠ could not restore the CLI's edit to ${p.file}: ${scrub(String((e as Error)?.message ?? e)).slice(0, 200)}`);
+    }
+  }
+}
+
+async function checkoutBranch(c: Ctx, branch: string, from: string, remoteExists: boolean, scaffold: readonly string[] = []): Promise<void> {
+  const targets = (await localHas(c, branch))
+    ? [branch, ...(remoteExists ? [`refs/remotes/origin/${branch}`] : [])]
+    : [from];
+  const parked: ParkedEdit[] = [];
+  try {
+    if (scaffold.length) { await parkScaffoldEdits(c, scaffold, targets, parked); }
+    await checkoutBranchRaw(c, branch, from, remoteExists);
+  } finally {
+    await restoreScaffoldEdits(c, parked);
+  }
+}
+
 /** Check out `branch`: keep an existing local branch (fast-forward to origin), else create it from `from`. */
-async function checkoutBranch(c: Ctx, branch: string, from: string, remoteExists: boolean): Promise<void> {
+async function checkoutBranchRaw(c: Ctx, branch: string, from: string, remoteExists: boolean): Promise<void> {
   if (await localHas(c, branch)) {
     await c.gitOk(['checkout', '--quiet', branch, '--'], `git checkout ${branch}`);
-    if (remoteExists) { await c.git(['merge', '--ff-only', '--quiet', `refs/remotes/origin/${branch}`]); }
+    if (remoteExists) {
+      const ff = await c.git(['merge', '--ff-only', '--quiet', `refs/remotes/origin/${branch}`]);
+      if (ff.code !== 0) { c.log(`⚠ local ${branch} could not fast-forward to origin — working from the local head`); }
+    }
     return;
   }
   await c.gitOk(['checkout', '--quiet', '-B', branch, from, '--'], `git checkout -B ${branch}`);
@@ -532,7 +622,7 @@ export async function preparePrBranch(
     if (!defBranch) { throw new PrFlowError(`could not determine the default branch of ${spec.repo}`); }
     if (branch === defBranch) { throw new PrFlowError(`PR #${spec.prNumber} head "${branch}" is the repository's default branch — refusing to push to it`); }
     if (!(await fetchBranch(c, branch))) { throw new PrFlowError(`could not fetch the PR head branch "${branch}" from origin`); }
-    await checkoutBranch(c, branch, `refs/remotes/origin/${branch}`, true);
+    await checkoutBranch(c, branch, `refs/remotes/origin/${branch}`, true, skipped);
   } else {
     branch = spec.branch || defaultBranchName(opts.taskId, spec.title || opts.taskTitle || '');
     if (!branch.startsWith(NEW_BRANCH_PREFIX)) { throw new PrFlowError(`new branches must start with "${NEW_BRANCH_PREFIX}"`); }
@@ -546,24 +636,24 @@ export async function preparePrBranch(
     const fromHead = spec.startFrom === 'head' && !remote;
     if (fromHead) {
       const sha = (await c.gitOk(['rev-parse', '--verify', 'HEAD^{commit}'], 'git rev-parse HEAD')).trim();
-      await checkoutBranch(c, branch, sha, false);
+      await checkoutBranch(c, branch, sha, false, skipped);
       // Count the bundled commits too: they are part of this PR, so "no changes"
       // only applies when nothing differs from the base at all.
       const mb = await c.git(['merge-base', `refs/remotes/origin/${base}`, 'HEAD']);
       startSha = mb.code === 0 && mb.stdout.trim() ? mb.stdout.trim() : '';
     } else {
-      await checkoutBranch(c, branch, remote ? `refs/remotes/origin/${branch}` : `refs/remotes/origin/${base}`, remote);
+      await checkoutBranch(c, branch, remote ? `refs/remotes/origin/${branch}` : `refs/remotes/origin/${base}`, remote, skipped);
     }
   }
   const head = (await c.gitOk(['rev-parse', 'HEAD'], 'git rev-parse HEAD')).trim();
   const st: PrState = {
-    taskId: opts.taskId, spec, mode, branch, base, baseSha: startSha || head,
+    taskId: opts.taskId, spec, mode, branch, base, baseSha: startSha || head, ...(mode === 'edit' ? { leaseSha: head } : {}),
     startedAt: new Date().toISOString(), prNumber: spec.prNumber ?? null,
     prevBranch: prevBranch && prevBranch !== branch ? prevBranch : null, fresh, skipWorktree: skipped,
   };
   if (spec.pushOnPrepare) {
     if (branch === base) { throw new PrFlowError('refusing to push the base branch'); }
-    await pushBranch(c, branch);
+    await pushBranch(c, branch, base);
   }
   savePrState(cwd, st);
   c.log(`🌿 PR mode: on branch ${branch} (base ${base}${mode === 'edit' ? `, editing PR #${spec.prNumber}` : ''})`);
@@ -595,24 +685,98 @@ export async function resumePrBranch(cwd: string, st: PrState, opts: PrFlowOptio
 
 // ── publish ─────────────────────────────────────────────────────────────────
 
-async function pushBranch(c: Ctx, branch: string): Promise<void> {
+/**
+ * Push the task branch. Returns the commits this push put on the remote that
+ * this run made (HEAD minus the remote head it replaced, minus the base and
+ * minus anything pulled in): PR mode may later rewrite only those.
+ */
+async function pushBranch(c: Ctx, branch: string, base: string, lease?: { sha?: string; own?: ReadonlySet<string> }): Promise<string[]> {
   if (!c.remote) { throw new PrFlowError('internal: push target not verified'); }
   // Explicit URL + HEAD refspec: `origin` url / pushurl edits cannot redirect it.
   if (await currentBranch(c) !== branch) { throw new PrFlowError(`refusing to push: HEAD is not on "${branch}"`); }
+  const ownSince = async (...exclude: string[]): Promise<string[]> => {
+    const ex = exclude.filter((x) => x && /^[0-9a-f]{7,64}$|^refs\//i.test(x));
+    // No boundary (ls-remote / FETCH_HEAD failed): claim nothing — never the whole PR.
+    if (!ex.length) { return []; }
+    const baseRef = `refs/remotes/origin/${base}`;
+    const hasBase = (await c.git(['rev-parse', '--verify', '--quiet', baseRef])).code === 0;
+    const r = await c.git(['rev-list', 'HEAD', '--not', ...ex, ...(hasBase ? [baseRef] : [])]);
+    return r.code === 0 ? r.stdout.split('\n').map((x) => x.trim()).filter(Boolean) : [];
+  };
+  const before = (await c.git(['ls-remote', c.remote, `refs/heads/${branch}`])).stdout.trim().split(/\s+/)[0] ?? '';
   const args = ['push', '--quiet', c.remote, `HEAD:refs/heads/${branch}`];
   let r = await c.git(args);
-  if (r.code === 0) { await trackPushed(c, branch); return; }
+  if (r.code === 0) { await trackPushed(c, branch); return ownSince(before); }
   const nonFf = /non-fast-forward|\[rejected\]|fetch first|updates were rejected/i.test(r.stderr);
   if (!nonFf) { throw new PrFlowError(`git push failed: ${scrub(r.stderr.trim()).slice(0, 600)}`); }
+  // Edit mode: the agent may have rebased the PR head onto a newer base (as a
+  // review brief often asks). A plain push is then rejected, and pull --rebase
+  // replays every commit and usually conflicts. Force only with a lease pinned
+  // to the PR head this run last saw, so a push by anyone since is never lost.
+  let leaseSha = lease?.sha && /^[0-9a-f]{7,64}$/i.test(lease.sha) ? lease.sha : undefined;
+  const rewrittenSigs = new Set<string>();
+  const sig = '%ae%x1f%ad%x1f%s';
+  if (leaseSha) {
+    // Never drop a commit that is not this run's own. `git cherry` lists the
+    // commits on the leased head whose change is not in HEAD. Identity is not
+    // evidence (remote VMs commit under the owner's email). A lost commit may
+    // be replaced only if this run pushed it (recorded in PrState.ownShas), or
+    // if HEAD still holds its rewrite (same author, raw author date and
+    // subject — what a rebase keeps). Anything else: refuse the force.
+    const cherry = await c.git(['cherry', 'HEAD', leaseSha]);
+    const lost = cherry.code === 0 ? cherry.stdout.split('\n').filter((l) => l.startsWith('+ ')).map((l) => l.slice(2).trim()).filter(Boolean) : null;
+    const headSigs = new Set((await c.git(['log', '--date=raw', `--format=${sig}`, '-n', '2000', 'HEAD'])).stdout.split('\n').filter(Boolean));
+    const dropped: string[] = [];
+    for (const sha of lost ?? []) {
+      if (lease?.own?.has(sha)) { continue; }
+      const s1 = (await c.git(['log', '-1', '--date=raw', `--format=${sig}`, sha]));
+      if (s1.code !== 0 || !s1.stdout.trim() || !headSigs.has(s1.stdout.trim())) { dropped.push(sha.slice(0, 7)); }
+      else { rewrittenSigs.add(s1.stdout.trim()); }
+    }
+    if (lost === null || dropped.length) {
+      c.log(`↻ not forcing: ${lost === null ? 'the PR head could not be compared' : `${dropped.length} commit(s) on the PR head would be dropped (${dropped.slice(0, 5).join(', ')})`} — falling back to pull --rebase`);
+      leaseSha = undefined;
+    } else if (lost.length) {
+      c.log(`↻ the rebase rewrites ${lost.length} commit(s) already on the PR head (${lost.slice(0, 5).map((x) => x.slice(0, 7)).join(', ')}); none is dropped`);
+    }
+  }
+  if (leaseSha) {
+    const lp = await c.git(['push', '--quiet', `--force-with-lease=refs/heads/${branch}:${leaseSha}`, c.remote, `HEAD:refs/heads/${branch}`]);
+    if (lp.code === 0) {
+      c.log('↻ push rejected (branch was rebased) — pushed with --force-with-lease on the PR head');
+      await trackPushed(c, branch);
+      // A rebased copy of someone else's commit is still theirs: never record it
+      // as this run's own. Every commit on the leased head that is not already
+      // ours counts (a clean rebase is patch-equal, so cherry alone misses it).
+      const baseRef = `refs/remotes/origin/${base}`;
+      const hasBaseRef = (await c.git(['rev-parse', '--verify', '--quiet', baseRef])).code === 0;
+      const prior = await c.git(['rev-list', leaseSha, ...(hasBaseRef ? ['--not', baseRef] : [])]);
+      if (prior.code !== 0) { return []; }   // cannot tell ours from theirs: claim nothing
+      for (const sha of prior.stdout.split('\n').map((x) => x.trim()).filter(Boolean)) {
+        if (lease?.own?.has(sha)) { continue; }
+        const sp = (await c.git(['log', '-1', '--date=raw', `--format=${sig}`, sha])).stdout.trim();
+        if (sp) { rewrittenSigs.add(sp); }
+      }
+      const own: string[] = [];
+      for (const sha of await ownSince(leaseSha)) {
+        const s2 = (await c.git(['log', '-1', '--date=raw', `--format=${sig}`, sha])).stdout.trim();
+        if (!rewrittenSigs.has(s2)) { own.push(sha); }
+      }
+      return own;
+    }
+    c.log('↻ lease push refused (the PR head moved) — falling back to pull --rebase');
+  }
   c.log('↻ push rejected (non-fast-forward) — one pull --rebase, then retry');
   const pull = await c.git(['pull', '--quiet', '--rebase', '--no-autostash', c.remote, branch]);
   if (pull.code !== 0) {
     await c.git(['rebase', '--abort']);
     throw new PrFlowError(`push rejected and pull --rebase failed: ${scrub((pull.stderr || pull.stdout).trim()).slice(0, 600)}`);
   }
+  const upstream = (await c.git(['rev-parse', '--verify', '--quiet', 'FETCH_HEAD'])).stdout.trim();
   r = await c.git(args);
   if (r.code !== 0) { throw new PrFlowError(`git push failed after rebase: ${scrub(r.stderr.trim()).slice(0, 600)}`); }
   await trackPushed(c, branch);
+  return ownSince(upstream);
 }
 
 /** Record the push like `push -u origin` would (best effort; local refs only). */
@@ -653,7 +817,8 @@ export interface PublishContext {
 /**
  * Commit, push and open (or update) the PR for a prepared task. Never throws:
  * returns `{pr}` or `{prError}` (D12: `prError:"no changes"` when there is
- * nothing to publish). Never pushes the base branch, never force-pushes.
+ * nothing to publish). Never pushes the base branch. Force-pushes only in edit mode, only with a
+ * lease on the PR head this run saw, and only when no commit that was on that head would be dropped.
  */
 export async function publishPr(cwd: string, specIn: GitSpec, ctx: PublishContext, opts: PrFlowOptions = {}): Promise<PublishResult> {
   let res: PublishResult;
@@ -729,8 +894,12 @@ async function publishPrOrThrow(cwd: string, specIn: GitSpec, ctx: PublishContex
   const commits = countOut.code === 0 ? Number(countOut.stdout.trim()) || 0 : 0;
   if (commits === 0) { throw new PrFlowError('no changes'); }
 
-  await pushBranch(c, branch);
+  const pushedOwn = await pushBranch(c, branch, base, mode === 'edit' ? { sha: st?.leaseSha ?? st?.baseSha, own: new Set(st?.ownShas ?? []) } : undefined);
   const headSha = (await c.gitOk(['rev-parse', 'HEAD'], 'git rev-parse HEAD')).trim();
+  if (st && mode === 'edit') {
+    const cur = loadPrState(cwd, ctx.taskId);
+    if (cur) { savePrState(cwd, { ...cur, leaseSha: headSha, ownShas: [...new Set([...(cur.ownShas ?? []), ...pushedOwn])].slice(-500) }); }
+  }
 
   const footer = `---\nOpened by AutoDev agent ${ctx.agentName ? scrub(ctx.agentName) : 'agent'} for office task ${spec.officeTaskUrl || ctx.taskId}`;
   let created = false;

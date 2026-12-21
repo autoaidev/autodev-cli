@@ -60,7 +60,9 @@ if (!win) {
   const run = async () => {
     fs.rmSync(argsFile, { force: true });
     sendGrokCliPrompt(root, prompt, undefined, path.join(TMP, 'out'), path.join(TMP, 'exit'), () => {}, undefined, undefined);
-    for (let i = 0; i < 500 && !fs.existsSync(argsFile); i++) { await new Promise((r) => setTimeout(r, 20)); }
+    // The fake grok's `echo >>` creates the file before it writes the line: wait for the newline.
+    const written = () => { try { return fs.readFileSync(argsFile, 'utf8').includes('\n'); } catch { return false; } };
+    for (let i = 0; i < 500 && !written(); i++) { await new Promise((r) => setTimeout(r, 20)); }
     return fs.readFileSync(argsFile, 'utf8').split('\n')[0];
   };
   const fresh = await run();

@@ -668,6 +668,10 @@ export class TaskLoopRunner implements LoopControl {
    *  stops re-nudging it. Reset to 0 on any real progress (a moved checkbox or a
    *  changed file). */
   private _noProgressCount: Map<string, number> = new MirroredMap((k, v) => this._mirror('noProgressCount', k, v));
+  /** Tasks already retried once in a fresh conversation after a stall (per run). */
+  private readonly _freshRetried = new Set<string>();
+  /** AUTODEV_NO_PROGRESS_FRESH_RETRY=0 turns the fresh-conversation retry off. */
+  private _freshRetryOn(): boolean { return process.env['AUTODEV_NO_PROGRESS_FRESH_RETRY'] !== '0'; }
   /** Counts completed tasks since the last auto-compact run. */
   private _autoCompactCounter = 0;
   /** Counts completed tasks since the last session reset. */
@@ -4517,7 +4521,17 @@ export class TaskLoopRunner implements LoopControl {
           const { action, count } = reconcileNoProgress(
             npKey, changed, taskStillOpen, this._noProgressCount, this._blockedTasks, maxNP,
           );
-          if (action === 'block') {
+          if (action === 'block' && !this._freshRetried.has(npKey) && this._freshRetryOn()) {
+            // First stall of this task: the conversation may be stuck on stale context
+            // (old ids, hashes, claims it keeps re-checking). Start a FRESH conversation
+            // and let the task run again there once; only a second stall sets it aside.
+            this._freshRetried.add(npKey);
+            this._blockedTasks.delete(npKey);
+            this._noProgressCount.delete(npKey);
+            this._cb?.log(`🆕 Task made no progress in ${maxNP} turns — retrying it once in a fresh conversation: ${discordLabel(task.text)}`);
+            await this.resetConversation('no progress');
+            if (this.isCancelled(task.id)) { await this._finalizeCancelled(todoPath); this._clearCurrentTask(); continue; } // cancel-ok: finalizer
+          } else if (action === 'block') {
             // Honest needs-attention path — mirrors the provider hard_fail block.
             // Task stays [~] (NEVER [x]) so pickNextTask skips it and the loop
             // works on other tasks instead of churning "go on" on this one.

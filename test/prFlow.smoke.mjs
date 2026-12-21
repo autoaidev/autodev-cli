@@ -422,6 +422,29 @@ try {
     assert.ok(tree.includes('rev.md'), 'the reviewer change survives');
   });
 
+  await ok('Copilot hook config written after prepare is scaffold — never committed', async () => {
+    const K = mkRepo();
+    await preparePrBranch(K.work, spec(K, { branch: 'autodev/acme/k1-x' }), { taskId: 'k1' });
+    fs.mkdirSync(path.join(K.work, '.github', 'copilot'), { recursive: true });
+    fs.writeFileSync(path.join(K.work, '.github', 'copilot', 'settings.json'), '{"hooks":{"x":"/root/agents/1/.autodev/scripts/hook-append.mjs"}}\n');
+    fs.writeFileSync(path.join(K.work, 'real.txt'), 'real work\n');
+    const res = await publishPr(K.work, spec(K, { branch: 'autodev/acme/k1-x' }), { taskId: 'k1', taskTitle: 'x' });
+    assert.equal(res.prError, undefined, res.prError);
+    const tree = git(K.bare, 'ls-tree', '-r', '--name-only', 'refs/heads/autodev/acme/k1-x').split('\n');
+    assert.ok(tree.includes('real.txt') && !tree.some((f) => f.startsWith('.github/copilot/')), 'hook config never committed');
+  });
+
+  await ok('drift guard: every CLI .gitignore entry is PR scaffold or explicitly allowed', async () => {
+    const { PROJECT_GITIGNORE_ENTRIES } = await import('../out/core/projectGitignore.js');
+    const { isScaffoldPath } = await import('../out/git/prFlow.js');
+    // Ignored for safety, but may be legitimate tracked source in some repos → not hidden by PR mode.
+    const ALLOWED = new Set(['.env', '.env.local', 'qa/', 'test-results/', 'playwright-report/', '.playwright-mcp/',
+      'media/profile/', 'media/skills/', 'media/templates/', 'media/AUTODEV*.md', 'media/SUBAGENT_QUICK_REF.md',
+      '.vscode/settings.json', '.vscode/autodev.json', '.opencode/', 'TASKS.md', 'NOTES.md', 'SCRATCHPAD.md', 'LESSONS.md']);
+    const missing = PROJECT_GITIGNORE_ENTRIES.filter((e) => !ALLOWED.has(e) && !isScaffoldPath(e.replace(/\/$/, '/x')) && !isScaffoldPath(e));
+    assert.deepEqual(missing, [], `add to SCAFFOLD_PATHS or to ALLOWED with a reason: ${missing.join(', ')}`);
+  });
+
   await ok('scaffold park: target without .gitignore → CLI lines go to info/exclude, never committed; TODO.md keeps the CLI copy', async () => {
     const H = mkRepo({ trackTodo: true });
     fs.writeFileSync(path.join(H.seed, '.gitignore'), 'node_modules/\n');

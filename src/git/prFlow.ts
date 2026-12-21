@@ -136,6 +136,9 @@ export const SCAFFOLD_PATHS: readonly string[] = [
   // Written AFTER prepare by the opencode dispatcher (live hook events), so it
   // must be a scaffold pattern, not just baseline dirt (seen in the first E2E).
   '.opencode/plugins/autodev-hooks.ts',
+  // Copilot CLI hooks + MCP servers, written per workspace by the dispatcher
+  // (VM paths and task ids). A remote run committed one into a site PR.
+  '.github/copilot/settings.json', '.github/copilot/settings.local.json',
 ];
 
 // ── validation ──────────────────────────────────────────────────────────────

@@ -11,6 +11,7 @@
 //   4. Subpath imports keep working (`autodev-cli/taskLoop`, `autodev-cli/package.json`).
 //   5. bin/autodev.js still runs the CLI (`--version`).
 //   6. `autodev-cli/mcp-secrets` (the app's off-command-line MCP-secret entry) resolves and works.
+//   7. `autodev-cli/mcp-doctor` (the app/extension MCP setup check) resolves and runs.
 // Resolution is by package self-reference, so it tests THIS checkout's exports.
 // Run: node test/packageEntry.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
@@ -124,6 +125,30 @@ ok('autodev-cli/mcp-secrets: public entry adds a secret-bearing MCP server (no a
     assert.equal(mcp.mem2.url, 'http://127.0.0.1:9/mcp');
     assert.equal(mcp.mem2.headers.Authorization, 'Bearer agt_exporttest1');
     assert.equal(mcp.memory?._meta?.kind === 'user', false, 'built-in name not stored as a user entry');
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+ok('autodev-cli/mcp-doctor: public entry resolves and checks a workspace', () => {
+  assert.equal(pkg.exports['./mcp-doctor'], './out/mcpDoctor.js');
+  const keys = Object.keys(pkg.exports);
+  assert.ok(keys.indexOf('./mcp-doctor') < keys.indexOf('./*'), './mcp-doctor listed before the ./* pattern');
+  assert.ok(fs.existsSync(path.join(PKG_ROOT, 'out', 'mcpDoctor.d.ts')), 'types emitted');
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mcpdoctor-entry-')));
+  try {
+    const r = spawnSync(process.execPath, ['-e', `
+      const m = require(${JSON.stringify(pkg.name + '/mcp-doctor')});
+      m.runMcpDoctor(process.env.T_WS, { versionProbe: false, probeThirdParty: false, npmCache: process.env.T_WS }).then((rep) => {
+        console.log(JSON.stringify({ api: m.MCP_DOCTOR_API, status: rep.status, entries: rep.entries.length, fns: [typeof m.repairMcpDoctor, typeof m.formatMcpDoctorReport, typeof m.killMcpDoctorProbes], p: require.resolve(${JSON.stringify(pkg.name + '/mcp-doctor')}) }));
+      });`], {
+      cwd: PKG_ROOT, encoding: 'utf8', timeout: 20_000,
+      env: { ...process.env, NO_COLOR: '1', HOME: tmp, USERPROFILE: tmp, T_WS: tmp, XDG_CACHE_HOME: tmp },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const o = JSON.parse(r.stdout.trim().split('\n').pop());
+    assert.equal(o.api, 1);
+    assert.equal(o.p, path.join(PKG_ROOT, 'out', 'mcpDoctor.js'));
+    assert.equal(o.entries, 0);
+    assert.deepEqual(o.fns, ['function', 'function', 'function']);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 

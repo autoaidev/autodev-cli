@@ -57,6 +57,7 @@ export const TESTS = [
   "test/secureFilePerms.smoke.mjs",
   "test/providers.dummy.office.smoke.mjs",
   "test/mcpDetect.smoke.mjs",
+  "test/mcpDoctor.smoke.mjs",
   "test/gimpPluginInstall.smoke.mjs",
   "test/mcpCatalog.smoke.mjs",
   "test/mcpCatalogMigrate.smoke.mjs",

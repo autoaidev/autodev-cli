@@ -220,6 +220,140 @@ autodev mcp gimp-install-plugin       # just install the GIMP 3.x plugin files
 limit: 5 per hour per IP) and prints it masked; `--json` prints `{key, mcp_url, ttl_hours}`.
 It writes no config; use `mcp add syntheticmem --demo-key` to fetch and store in one step.
 
+## Checking that the servers start: `autodev mcp doctor`
+
+```bash
+autodev mcp doctor                      # this folder
+autodev mcp doctor ~/code/app           # another folder
+autodev mcp doctor --json               # the report as JSON (what the app and the extension show)
+autodev mcp doctor --no-version-probe   # start no process: read the npx cache, npm config files, PATH and logs only
+autodev mcp doctor --repair             # delete broken autodev-cli installs in your npx cache, then check again
+autodev mcp doctor --probe-third-party  # also start each other npx server once (runs their code)
+```
+
+It reads every stdio entry from the files the sync writes (`.mcp.json`, `.vscode/mcp.json`,
+`opencode.json`, `.autodev/copilot-mcp.json`, `.grok/config.toml`, in an attached folder
+`.autodev/office-mcp.json`, `.autodev/claude-mcp.json` and `.autodev/opencode/opencode.json`)
+plus `.cursor/mcp.json`, `mcp.servers` in `.vscode/settings.json` and
+`.github/copilot/settings*.json`. An entry that appears in several files is listed once. For
+each AutoDev and npx entry it reports `ok`, `warn` or `error` with the reason and a fix:
+
+- **What `npx -y autodev-cli@<spec>` really runs.** npx installs into
+  `<npm cache>/_npx/<hash>/` (usually `~/.npm`). When that folder
+  is a partial install, for example after an interrupted first start, npx doesn't notice:
+  it runs whichever `autodev` is on PATH instead, often an old global install. The doctor
+  reads the folder, names what is missing and what npx would run instead. A folder that
+  changed in the last 10 minutes, or that a live process uses, is one npx may still be
+  writing: that is a warning, not an error.
+- **An older `autodev` on PATH**, which npx falls back to, with its version and the exact
+  command to update (`sudo npm i -g autodev-cli@latest` when the global folder isn't yours)
+  or remove it (`npm rm -g autodev-cli`).
+- **The CLI version the entry's `mcp-operate` arguments need:**
+
+  | Argument | First published version |
+  |---|---|
+  | `mcp-operate`, `--url`, `--key` | 1.4.16 |
+  | `--no-socket` | 1.4.17 |
+  | `--file-browser`, `--git`, `--vnc`, `--rdp`, `--mcp-update` | 1.4.50 |
+  | `--http-port`, `--http-host`, `--skill-update` | 1.4.93 |
+  | `--no-worker` | 1.9.2 |
+
+  An older CLI stops with `error: unknown option '<arg>'`.
+- **`node` and `npx` on PATH** (Node.js 18 or newer).
+- **What Claude Code logged.** It reads Claude Code's MCP logs for sessions started in the
+  folder (`~/.cache/claude-cli-nodejs/<folder>/mcp-logs-<server>/`, the newest few files
+  per server from the last seven days) and reports `CONNECT_TIMEOUT`s from the last three,
+  for example "Claude Code gave “memory” 30s to start and it didn't answer in time … The
+  machine was busy or npx was slow."
+
+### What it runs
+
+Nothing from the folder's config, except the launchers AutoDev itself writes, and never
+anything that resolves inside the folder:
+
+- AutoDev entries are only these forms: `npx [-y] autodev-cli[@<registry version, range or
+  tag>]` (also behind `cmd /c`), a bare `autodev` on PATH, the app's
+  `~/.autodev/bin/autodev`, the bin of an autodev-cli package by absolute path, or
+  `node <autodev-cli>/bin/autodev.js` / `node <autodev-cli>/out/cli.js` (by real path; no
+  other module of the package). An entry that only mentions AutoDev (`./x.sh autodev-cli`,
+  `npx some-pkg autodev-cli`, a git or tarball spec) is counted under `skipped.notOurs` /
+  treated as a third-party npx server, and never run.
+- By default it runs AutoDev's CLI with `--version` to see it really starts, and times
+  that, and asks PATH's `node` for its version. For an npx entry that is npx's installed
+  copy, run with `node` directly: only the package's own CLI script (its `bin`, else
+  `out/cli.js`), by real path, inside the package and outside the folder. The doctor never
+  runs npx for an AutoDev entry, so it can't start a download (or leave a half-finished one).
+- `--no-version-probe` starts no process at all: node's version is reported only when it is
+  the runtime of the doctor itself, everything else is read from files.
+- npm's cache is read from npm's own config, never by running npm and never from the
+  folder's `.npmrc`: `npm_config_cache`, else `cache=` in your `~/.npmrc`
+  (`npm_config_userconfig`), npm's global npmrc and its builtin npmrc, else npm's default.
+  A folder whose `.npmrc` sets `cache=` gets a warning (npx run from that folder uses it,
+  the doctor doesn't follow it); a cache that resolves inside the folder is not checked and
+  never repaired.
+- `--probe-third-party` also starts each other npx server once and times its MCP
+  `initialize`. That runs their code, and npm writes their arguments into its own logs
+  (`<npm cache>/_logs/`), as it does whenever an editor starts them. A first download gets
+  up to 3 minutes and is stopped with SIGTERM before SIGKILL; a folder left half-written by
+  the doctor's own probe is reported as "still downloading", not as broken (it can stay
+  behind as a partial npx folder; the next start or the repair deals with it). `mcp-operate` is
+  never started: a second office bridge takes the folder's office connection over from the
+  running one for good.
+
+Probes run from an empty temporary folder (so a `node_modules/autodev-cli` in the project
+can't answer for them; one older than the entry needs is reported separately), each with a
+timeout (`--timeout`, default 30 s) and the whole check with a deadline (`--deadline`,
+default 120 s). Every probe's process tree is killed when it ends, when the doctor exits or
+is interrupted (SIGINT/SIGTERM/SIGHUP), and by `killMcpDoctorProbes()` for library callers.
+
+### Repair
+
+`--repair` deletes only `_npx/<hash>` folders that are incomplete autodev-cli installs: real
+folders directly inside the npx cache whose `package.json` lists nothing but autodev-cli. It
+leaves alone any folder that changed in the last 10 minutes or that a live process uses
+(Linux: its cwd, arguments or open files), and lists those as "try again later". A folder is
+renamed aside before it is deleted, so a concurrent npx never sees it half-deleted. npx
+downloads a fresh copy on the next start. It never touches a global install and never edits
+an MCP config.
+
+Nothing secret is printed. Commands are shown with `--key ***`, package specs and every
+other string in the report have URL credentials and token shapes masked, env values are
+passed to the probes but never shown, and anything a probe prints is scrubbed. The doctor
+doesn't see the editor's environment: it uses the PATH of the shell that runs it, which can
+differ from the PATH VS Code starts servers with.
+
+Programs use the library entry:
+
+```js
+const { runMcpDoctor, repairMcpDoctor, formatMcpDoctorReport, killMcpDoctorProbes } = require('autodev-cli/mcp-doctor');
+const report = await runMcpDoctor('/path/to/folder', { versionProbe: false }); // read-only
+// report.status: 'ok' | 'warn' | 'error'; report.entries[].findings[]: { status, reason, fix?, command?, repairable? }
+// on your own shutdown: killMcpDoctorProbes()
+```
+
+`MCP_DOCTOR_API` (currently `1`) changes only on a breaking change to the exports or the
+report shape.
+
+### Claude Code's MCP start timeout
+
+Claude Code waits 30 seconds for each MCP server to start. When many npx servers start at
+once (every MCP client in a window starts its own copies) on a busy machine, they can take
+longer, and Claude Code shows them stuck on "Connecting…". Raise the limit with
+`MCP_TIMEOUT` (milliseconds). Claude Code reads it from your user settings or from the
+environment, not from a project's `.claude/settings.json` or `.claude/settings.local.json`
+(checked with Claude Code 2.1.351 and 2.1.353), so set it once for your user, in
+`~/.claude/settings.json`:
+
+```json
+{ "env": { "MCP_TIMEOUT": "120000" } }
+```
+
+Reload the VS Code window afterwards. In VS Code you can also use the user setting
+`claudeCode.environmentVariables`. The doctor shows which timeout applies and warns about a
+project file that sets `MCP_TIMEOUT` without effect. The Claude Code that AutoDev starts for
+a loop already gets `MCP_TIMEOUT` from `mcpStartupTimeoutSec` (90 s by default), unless you
+set your own.
+
 ## Removing the office server everywhere
 
 `autodev deprovision [path]` removes `pixel-office*` servers and `mcp__pixel-office…`

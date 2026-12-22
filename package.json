@@ -28,6 +28,9 @@
       "mcp-secrets": [
         "out/mcpSecrets.d.ts"
       ],
+      "mcp-doctor": [
+        "out/mcpDoctor.d.ts"
+      ],
       "out/*": [
         "out/*"
       ],
@@ -84,6 +87,7 @@
     ".": "./out/index.js",
     "./harness": "./out/harness/client.js",
     "./mcp-secrets": "./out/mcpSecrets.js",
+    "./mcp-doctor": "./out/mcpDoctor.js",
     "./*": "./out/*.js",
     "./package.json": "./package.json"
   },

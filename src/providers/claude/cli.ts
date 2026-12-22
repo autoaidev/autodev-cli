@@ -10,13 +10,35 @@ import { claudeAttachedShellArgs, isAttachedRoot } from '../../core/attachedFold
 
 /**
  * Encode a workspace path the way Claude Code names its `~/.claude/projects/`
- * folders: every `:`, `\`, `/` becomes `-`, and runs of dashes are collapsed.
- * Note: Claude **keeps the leading dash** that comes from a leading slash on
- * POSIX paths (e.g. `/home/x/foo` → `-home-x-foo`), so we don't strip `^-`.
- * Trailing dashes are dropped.
+ * folders: every character that is not ASCII alphanumeric becomes `-`.
+ * Runs are NOT collapsed, so a slash next to a dash (`/-`) is `--`, a `.` or
+ * `_` or space is `-`, and a trailing slash stays as a trailing dash.
+ * Claude keeps the leading dash from a leading POSIX slash
+ * (`/home/x/foo` → `-home-x-foo`). Same rule as `claudePathKey` (the MCP log
+ * cache) and a real `~/.claude/projects` directory listing.
+ *
+ * The previous encoder only rewrote `:\/` and collapsed dashes, so session
+ * lookup missed any workspace whose path contained `.`, `_`, a space, or `/-`.
  */
 export function claudeProjectFolder(workspacePath: string): string {
+  return workspacePath.replace(/[^a-zA-Z0-9]/g, '-');
+}
+
+/** Pre-fix encoder (only `:\/`, dashes collapsed). Kept as a lookup fallback. */
+function legacyClaudeProjectFolder(workspacePath: string): string {
   return workspacePath.replace(/[:\\/]/g, '-').replace(/-+/g, '-').replace(/-$/g, '');
+}
+
+/**
+ * A collapsed name is a safe fallback only when it still contains a character
+ * Claude Code would never emit (`.`, `_`, space, …). A name made only of
+ * alphanumerics and dashes is a legal Claude folder for a *different* path:
+ * `/home/x/foo/-bar` collapses to `-home-x-foo-bar`, which is the real folder
+ * for sibling `/home/x/foo/bar`. Using that fallback resumes the sibling session.
+ */
+function unambiguousLegacyName(name: string): string | null {
+  if (!name || /^[A-Za-z0-9-]+$/.test(name)) { return null; }
+  return name;
 }
 
 /**
@@ -32,27 +54,45 @@ export function getClaudeProjectDir(workspacePath: string): string {
 
 /**
  * Resolve the Claude `~/.claude/projects/<encoded>` folder for this workspace.
- * Match is **exact** (case-insensitive only on Windows). We try the primary
- * encoding and a no-leading-dash fallback so historical folders created by
- * older Claude versions still resolve. Prefix matching is intentionally NOT
- * used — the previous fuzzy match (`startsWith(encoded.slice(0,8))`) caused
- * two VS Code instances opened in sibling directories like
- * `-home-code-foo` and `-home-code1-bar` (sharing prefix `-home-cod`) to
- * pick up each other's session JSONLs and end up resuming the same Claude
- * session.
+ * Match is **exact** (case-insensitive only on Windows). We try Claude Code's
+ * encoding, a no-leading-dash fallback (older Claude), and the pre-fix
+ * collapsed encoding when that name still contains a character Claude would
+ * not emit (so it cannot be a sibling project's real folder).
+ * Prefix matching is intentionally NOT used — the previous fuzzy match
+ * (`startsWith(encoded.slice(0,8))`) caused two VS Code instances opened in
+ * sibling directories like `-home-code-foo` and `-home-code1-bar` (sharing
+ * prefix `-home-cod`) to pick up each other's session JSONLs and end up
+ * resuming the same Claude session.
  */
 function findClaudeProjectDir(workspacePath: string): string | undefined {
   try {
     const claudeDir = process.env['CLAUDE_CONFIG_DIR'] ?? path.join(os.homedir(), '.claude');
     const projectsDir = path.join(claudeDir, 'projects');
     const encoded = claudeProjectFolder(workspacePath);
-    const candidates = [encoded, encoded.replace(/^-+/, '')];
+    // Exact names only, in preference order: Claude Code's encoding first, then
+    // the same name without a leading dash (older Claude), then the pre-fix
+    // collapsed encoding so a folder restored before this change still resolves.
+    // readdir order must not win — if both the real folder and the legacy one
+    // exist, the legacy name would hide the session Claude Code actually writes.
+    // No prefix match — sibling directories that share a short prefix must not
+    // share a session.
+    const legacy = unambiguousLegacyName(legacyClaudeProjectFolder(workspacePath));
+    const legacyBare = legacy ? unambiguousLegacyName(legacy.replace(/^-+/, '')) : null;
+    const candidates = [encoded, encoded.replace(/^-+/, ''), legacy, legacyBare]
+      .filter((c): c is string => !!c && c.length > 0);
     const folders = fs.readdirSync(projectsDir);
     const isWindows = process.platform === 'win32';
     const norm = (s: string) => (isWindows ? s.toLowerCase() : s);
-    const targets = new Set(candidates.map(norm));
-    const match = folders.find(f => targets.has(norm(f)));
-    return match ? path.join(projectsDir, match) : undefined;
+    const byNorm = new Map<string, string>();
+    for (const f of folders) {
+      const k = norm(f);
+      if (!byNorm.has(k)) { byNorm.set(k, f); }
+    }
+    for (const c of candidates) {
+      const hit = byNorm.get(norm(c));
+      if (hit) { return path.join(projectsDir, hit); }
+    }
+    return undefined;
   } catch { return undefined; }
 }
 

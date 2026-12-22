@@ -28,7 +28,7 @@ import { machineIdentity } from '../machineIdentity';
 import { buildNotificationEvent } from '../core/liveNarration';
 import { ProviderLoginClient } from '../core/providerLogin';
 import { extractClaudeUsage, type ClaudeUsagePayload } from '../core/claudeUsage';
-import { redactSecrets, redactDeep, redactUrl } from '../core/redactSecrets';
+import { redactSecrets, redactDeep, redactUrl, redactThenTruncate } from '../core/redactSecrets';
 import { GraphStore, GraphInvariantError, NODE_TYPES, EDGE_TYPES } from '../graphStore';
 import { fmtNode, renderNeighbors, renderMap, renderSearch, renderToc } from '../graphRender';
 import { createOperateStatusController, classifyHook } from '../core/operateStatus';
@@ -135,12 +135,70 @@ export function canRunAsTask(params: unknown): boolean {
 }
 
 /**
- * Office-bound JSON-RPC body. Every string is passed through `redactSecrets`
- * (task `output` / `message` / failure text included). Keys, ids and non-secret
- * strings stay. The bearer api key travels as a header, not in this body.
+ * Tool arguments that are STORED RAW on purpose. Redacting them corrupts the
+ * credential the tool just reported saving:
+ *   - `vault_set.value` — encrypted into the office vault
+ *   - `set_mcp_servers` `env` / `args` / `headers` — written onto the teammate
+ *   - `write_file.content` — written to disk as the file body
+ * Every other string (task output, chat messages, narration, choice text) is
+ * still redacted. The bearer api key travels as a header, not in this body.
+ */
+const RAW_ARGUMENT_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  vault_set: new Set(['value']),
+  write_file: new Set(['content']),
+  set_mcp_servers: new Set(['env', 'args', 'headers']),
+};
+
+function rpcToolName(body: unknown): string | null {
+  if (!body || typeof body !== 'object') { return null; }
+  const rec = body as Record<string, unknown>;
+  if (rec['method'] !== 'tools/call') { return null; }
+  const params = rec['params'];
+  if (!params || typeof params !== 'object') { return null; }
+  const name = (params as Record<string, unknown>)['name'];
+  return typeof name === 'string' ? name : null;
+}
+
+/** Structural copy that does not run `redactSecrets` (secret-carrying args). */
+function copyRaw(value: unknown): unknown {
+  if (Array.isArray(value)) { return value.map((v) => copyRaw(v)); }
+  if (value && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) { return value; }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) { out[k] = copyRaw(v); }
+    return out;
+  }
+  return value;
+}
+
+function redactOfficeValue(value: unknown, rawKeys: ReadonlySet<string> | undefined, inArgs: boolean): unknown {
+  if (typeof value === 'string') { return redactSecrets(value); }
+  if (Array.isArray(value)) { return value.map((v) => redactOfficeValue(v, rawKeys, inArgs)); }
+  if (value && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) { return redactDeep(value); }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const nextInArgs = inArgs || k === 'arguments';
+      if (nextInArgs && rawKeys && rawKeys.has(k)) { out[k] = copyRaw(v); continue; }
+      out[k] = redactOfficeValue(v, rawKeys, nextInArgs);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Office-bound JSON-RPC body. Prose the office stores and shows (task output,
+ * messages, narration, choice text) is passed through `redactSecrets`. Keys,
+ * ids and non-secret strings stay. Arguments that ARE the secret
+ * (`vault_set.value`, MCP server env/args/headers, `write_file.content`) are
+ * copied unchanged — redacting them stores `gh_REDACTED` and the tool still
+ * reports success.
  */
 export function redactOfficeRpc<T>(body: T): T {
-  return redactDeep(body);
+  return redactOfficeValue(body, RAW_ARGUMENT_KEYS[rpcToolName(body) ?? ''], false) as T;
 }
 
 /** POST a JSON-RPC message to the remote operator MCP; resolve its JSON reply. */
@@ -1483,7 +1541,7 @@ export function mcpOperateCommand(program: Command): void {
             // The worker summary is stored + shown in the office task feed — redact secrets.
             // NB: the office complete_task reads `output` (not `result`) — passing
             // `result` silently dropped the worker's summary. Use the right key.
-            await officeTool('complete_task', { task_id: t.id, output: redactSecrets((result || 'Done.').slice(0, 1500)) });
+            await officeTool('complete_task', { task_id: t.id, output: redactThenTruncate(result || 'Done.', 1500) });
             logErr(`🤖 autonomy: completed task ${t.id} (${t.title.slice(0, 40)})`);
           }
 
@@ -1498,7 +1556,7 @@ export function mcpOperateCommand(program: Command): void {
             const reply = (await runWorker(`A teammate "${m.from}" sent you this message in the office:\n\n"${m.body}"\n\nIf a reply is warranted, output ONLY the reply text — concise, and do NOT ask a question back unless truly essential. If the message needs work in this workspace, do it, then reply with what you did. If no reply is needed, output exactly: NO_REPLY`)).trim();
             if (reply && !/^NO_REPLY/i.test(reply)) {
               // The A2A reply is delivered + shown in the office chat — redact secrets.
-              await officeTool('send_message', { to: m.from, message: redactSecrets(reply.slice(0, 1000)) });
+              await officeTool('send_message', { to: m.from, message: redactThenTruncate(reply, 1000) });
               logErr(`🤖 autonomy: replied to ${m.from}`);
               replied++;
             }

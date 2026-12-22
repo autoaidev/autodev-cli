@@ -651,4 +651,29 @@ await ok('config files: opencode / grok toml entries are read; disabled + remote
   } finally { w.done(); }
 });
 
+await ok('msk_ keys and other secrets are masked in entries[].command and the text runs line', () => {
+  const w = world();
+  const MSK = 'msk_' + 'AbcdEfGhijkLmnopQrstUv';
+  const GH = 'ghp_' + 'AbcdEfGhijkLmnopQrst';
+  try {
+    w.mcp({
+      mineskin: { command: 'npx', args: ['-y', 'mineskin-mcp', MSK, GH] },
+    });
+    const { report } = w.json(['--no-version-probe']);
+    const text = w.run(['--no-version-probe', w.ws]);
+    const entry = report.entries.find((e) => e.name === 'mineskin');
+    assert.ok(entry, 'mineskin entry is reported');
+    const runs = text.stdout.split('\n').find((l) => l.includes('runs') && l.includes('mineskin-mcp'));
+    assert.ok(runs, 'text output has a runs line:\n' + text.stdout);
+    for (const blob of [entry.command, JSON.stringify(report), runs, text.stdout]) {
+      assert.ok(!blob.includes(MSK), 'msk_ key leaked: ' + blob);
+      assert.ok(!blob.includes(GH), 'github token leaked: ' + blob);
+      assert.ok(!blob.includes(MSK.slice(4)), 'msk_ body leaked');
+      assert.ok(!blob.includes(GH.slice(4)), 'github token body leaked');
+    }
+    assert.match(entry.command, /mineskin-mcp/);
+    assert.match(runs, /runs\s+/);
+  } finally { w.done(); }
+});
+
 console.log(`\nmcp doctor smoke: ${pass} checks passed`);

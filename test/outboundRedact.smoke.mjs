@@ -142,4 +142,85 @@ await ok('office complete_task / send_message JSON-RPC redacts output and messag
   } finally { server.close(); }
 });
 
+await ok('vault_set, set_mcp_servers and write_file keep secret arguments byte-for-byte; prose is still redacted', async () => {
+  const { server, hits, port } = await listen();
+  try {
+    const endpoint = `http://127.0.0.1:${port}/api/office-mcp`;
+    const pem = '-----BEGIN OPENSSH PRIVATE KEY-----\n' + 'AAAAB3NzaC1yc2EAAAADAQAB\n' + '-----END OPENSSH PRIVATE KEY-----';
+    const envTok = 'ghp_' + 'EnvTokenValue0123456789abcd';
+    const argTok = 'ghp_' + 'ArgTokenValue0123456789abcd';
+    const hdr = 'agt_' + 'HeaderTokenValue01234567';
+    const fileBody = 'ANTHROPIC_API_KEY=' + ('sk-' + 'ant-' + 'abc123def456ghi789jkl') + '\nGITHUB_TOKEN=' + gh + '\n';
+    const servers = [{
+      name: 'office',
+      command: 'npx',
+      args: ['-y', 'autodev-cli', '--key', argTok],
+      env: { GITHUB_PERSONAL_ACCESS_TOKEN: envTok },
+      headers: { Authorization: 'Bearer ' + hdr },
+      description: `note ${PROSE} ${gh}`,
+    }];
+    await proxy(endpoint, agt, {
+      jsonrpc: '2.0', id: 'v1', method: 'tools/call',
+      params: { name: 'vault_set', arguments: { key: 'github', value: gh, note: `stored ${PROSE} ${gh}` } },
+    });
+    await proxy(endpoint, agt, {
+      jsonrpc: '2.0', id: 'v2', method: 'tools/call',
+      params: { name: 'vault_set', arguments: { key: 'pem', value: pem } },
+    });
+    await proxy(endpoint, agt, {
+      jsonrpc: '2.0', id: 'm1', method: 'tools/call',
+      params: { name: 'set_mcp_servers', arguments: { servers } },
+    });
+    await proxy(endpoint, agt, {
+      jsonrpc: '2.0', id: 'w1', method: 'tools/call',
+      params: { name: 'write_file', arguments: { path: 'secrets.env', content: fileBody } },
+    });
+    await proxy(endpoint, agt, {
+      jsonrpc: '2.0', id: 'p1', method: 'tools/call',
+      params: { name: 'post_message', arguments: { message: `task text ${PROSE} ${gh}` } },
+    });
+    await proxy(endpoint, agt, {
+      jsonrpc: '2.0', id: 'n1', method: 'tools/call',
+      params: { name: 'report_activity', arguments: { text: `narration ${PROSE} ${agt}` } },
+    });
+    // Exemption is per tool. A different tool's `value` is prose and must still redact.
+    await proxy(endpoint, agt, {
+      jsonrpc: '2.0', id: 'o1', method: 'tools/call',
+      params: { name: 'other_tool', arguments: { value: gh, note: PROSE } },
+    });
+    const until = Date.now() + 2000;
+    while (hits.length < 7 && Date.now() < until) { await new Promise((r) => setTimeout(r, 15)); }
+    assert.equal(hits.length, 7);
+
+    const vault = hits[0].body.params.arguments;
+    assert.equal(vault.value, gh, 'vault_set.value arrives byte-for-byte');
+    assert.equal(vault.key, 'github');
+    assert.ok(vault.note.includes('gh_REDACTED') && vault.note.includes(PROSE), 'vault prose is redacted');
+    assert.ok(!vault.note.includes(gh));
+    assert.equal(hits[1].body.params.arguments.value, pem, 'PEM vault value is not rewritten');
+
+    const sent = hits[2].body.params.arguments.servers[0];
+    assert.deepEqual(sent.env, servers[0].env, 'mcp env values unchanged');
+    assert.deepEqual(sent.args, servers[0].args, 'mcp args unchanged');
+    assert.deepEqual(sent.headers, servers[0].headers, 'mcp headers unchanged');
+    assert.equal(sent.command, 'npx');
+    assert.ok(sent.description.includes('gh_REDACTED') && !sent.description.includes(gh), 'mcp description prose is redacted');
+
+    assert.equal(hits[3].body.params.arguments.content, fileBody, 'write_file.content arrives byte-for-byte');
+    assert.equal(hits[3].body.params.arguments.path, 'secrets.env');
+    assert.equal(servers[0].env.GITHUB_PERSONAL_ACCESS_TOKEN, envTok, 'caller mcp env is not mutated');
+    assert.equal(servers[0].args[3], argTok, 'caller mcp args are not mutated');
+
+    const posted = hits[4].body.params.arguments.message;
+    assert.ok(posted.includes('gh_REDACTED') && posted.includes(PROSE) && !posted.includes(gh), 'task text is redacted');
+    const narr = hits[5].body.params.arguments.text;
+    assert.ok(narr.includes('agt_REDACTED') && narr.includes(PROSE) && !narr.includes(agt), 'narration is redacted');
+    const other = hits[6].body.params.arguments;
+    assert.ok(other.value.includes('gh_REDACTED') && !other.value.includes(gh), 'a non-exempt tool value is still redacted');
+    assert.equal(other.note, PROSE);
+
+    for (const h of hits) { assert.equal(h.headers.authorization, `Bearer ${agt}`); }
+  } finally { server.close(); }
+});
+
 console.log(`\noutbound redaction: ${pass} checks passed`);

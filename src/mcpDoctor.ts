@@ -274,9 +274,10 @@ function shellQuote(p: string, platform: NodeJS.Platform): string {
   return platform === 'win32' ? `"${p}"` : `'${p.replace(/'/g, `'\\''`)}'`;
 }
 
-const SECRETISH = /(?:agt_|pat_|sk-)[A-Za-z0-9._-]{6,}|Bearer\s+\S+/i;
-const SECRETISH_G = /(?:agt_|pat_|sk-)[A-Za-z0-9._-]{6,}|Bearer\s+\S+/gi;
-const TOKEN_SHAPE = /\b(agt_|pat_)[A-Za-z0-9._-]{6,}/g;
+const SECRETISH = /(?:agt_|pat_|sk-)[A-Za-z0-9._-]{6,}|msk_[A-Za-z0-9_-]{16,}|Bearer\s+\S+/i;
+const SECRETISH_G = /(?:agt_|pat_|sk-)[A-Za-z0-9._-]{6,}|msk_[A-Za-z0-9_-]{16,}|Bearer\s+\S+/gi;
+// msk_ is {16,} so the redacted marker `msk_REDACTED` and short names are not eaten.
+const TOKEN_SHAPE = /\b(agt_|pat_)[A-Za-z0-9._-]{6,}|\bmsk_[A-Za-z0-9_-]{16,}/g;
 const URL_USERINFO = /:\/\/([^/\s@]+)@/g;
 
 /** Values in an entry that must never be printed: secret env values, secret args, URL credentials. */

@@ -60,14 +60,21 @@ const PATTERNS: readonly RedactPattern[] = [
   { name: 'password_json', re: /("[Pp]ass(?:word|wd)"\s*:\s*")[^"\\]+(")/g, replacement: '$1REDACTED$2' },
   // JSON `"token"/"auth_token"/"api_token"` values.
   { name: 'token_json', re: /("(?:[Aa]uth|[Aa]pi)?_?[Tt]oken"\s*:\s*")[^"\\]{15,}(")/g, replacement: '$1REDACTED$2' },
-  // Shell/env `FOO_TOKEN=…`, `API_KEY: …`, `*_SECRET=…`, `*_PASSWORD=…`.
-  { name: 'env_var_secret', re: /([A-Z][A-Z0-9_]*(?:TOKEN|SECRET|API[_-]?KEY|PASSWORD|PASSWD)[A-Z0-9_]*\s*[:=]\s*["']?)[A-Za-z0-9/_+.=-]{15,}/g, replacement: '$1REDACTED' },
+  // Shell/env assignments whose NAME contains TOKEN, SECRET, API_KEY (or
+  // APIKEY / API-KEY), PASSWORD, or PASSWD — including a bare name with nothing
+  // before the keyword (`API_KEY=…`, `TOKEN=…`, `PASSWORD=…`, `SECRET=…`).
+  // The prefix is optional: an earlier form required one leading [A-Z], which
+  // consumed the first letter of a bare keyword so `API_KEY=` never matched.
+  { name: 'env_var_secret', re: /((?:[A-Z][A-Z0-9_]*)?(?:TOKEN|SECRET|API[_-]?KEY|PASSWORD|PASSWD)[A-Z0-9_]*\s*[:=]\s*["']?)[A-Za-z0-9/_+.=-]{15,}/g, replacement: '$1REDACTED' },
   // ── Our own pixel-office agent credential shapes ────────────────────────────
   // These are the office agent api_keys (`agt_…`) and personal access tokens
   // (`pat_…`). They authenticate a character to the office and must NEVER show
   // up in the office feed itself.
   { name: 'agt_key', re: /agt_[A-Za-z0-9]{16,}/g, replacement: 'agt_REDACTED' },
   { name: 'pat_key', re: /pat_[A-Za-z0-9]{16,}/g, replacement: 'pat_REDACTED' },
+  // MineSkin (and similarly prefixed) API keys. A bare `msk_…` in a command
+  // line has no env-var name for the rule above to catch.
+  { name: 'msk_key', re: /msk_[A-Za-z0-9_-]{16,}/g, replacement: 'msk_REDACTED' },
 ];
 
 /**
@@ -88,12 +95,47 @@ export function redactSecrets(text: string): string {
 }
 
 /**
+ * Redact `text` in full, THEN keep at most `max` characters.
+ *
+ * Cutting first drops the prefix a pattern needs: a token sliced mid-way no
+ * longer matches `ghp_…`, and a PEM block sliced inside loses its BEGIN line
+ * so the private-key rule never fires. Redaction is idempotent, so a later
+ * pass over the shortened text is harmless.
+ *
+ * `tail` keeps the end and, when it cuts, prefixes `…` (the task-stdout
+ * summary). The default keeps the head (complete_task, send_message, Discord).
+ */
+export function redactThenTruncate(text: string, max: number, end: 'head' | 'tail' = 'head'): string {
+  const redacted = redactSecrets(text || '');
+  const cap = max < 0 ? 0 : max;
+  if (redacted.length <= cap) { return redacted; }
+  if (end === 'tail') { return '…' + redacted.slice(-cap); }
+  return redacted.slice(0, cap);
+}
+
+/** A JSON object literal or a null-prototype dictionary — not Date, URL, Map, … */
+function isPlainObject(value: object): boolean {
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
  * Deep-redact every STRING value inside an object/array, leaving structure and
  * KEYS intact. Hook events forwarded to the office are objects (not flat
  * strings) — their tool_input.command, tool_response, message text, etc. can
  * each carry a secret — so we walk the whole value and run `redactSecrets` on
  * every string leaf. Non-string leaves (numbers, booleans, null) pass through
  * untouched. Returns a NEW value; the input is not mutated.
+ *
+ * Date, URL, and any other object with `toJSON` are serialized through that
+ * hook (then redacted) instead of walked with `Object.entries`. Those objects
+ * have no enumerable own fields, so walking them used to turn them into `{}`
+ * and drop the ISO timestamp / href that `JSON.stringify` would have emitted.
+ * A URL href is also passed through `redactUrl`: stringifying it would
+ * otherwise publish a userinfo password that the old `{}` had hidden.
+ * A non-plain object with no enumerable fields (Map, and friends) is left
+ * intact. One that has enumerable fields is copied and redacted — leaving the
+ * instance itself would let `JSON.stringify` emit the raw strings.
  */
 export function redactDeep<T>(value: T): T {
   if (typeof value === 'string') {
@@ -103,8 +145,30 @@ export function redactDeep<T>(value: T): T {
     return value.map((v) => redactDeep(v)) as unknown as T;
   }
   if (value && typeof value === 'object') {
+    // Buffer.toJSON() is `{type:'Buffer', data:[bytes]}`. Publishing that
+    // publishes the secret. Decode and redact instead (ASCII secrets survive
+    // utf8). A non-text buffer still cannot leak its raw bytes.
+    if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
+      return redactSecrets(value.toString('utf8')) as unknown as T;
+    }
+    const toJSON = (value as { toJSON?: () => unknown }).toJSON;
+    if (typeof toJSON === 'function') {
+      try {
+        const json = toJSON.call(value);
+        // A toJSON that returns `this` would recurse forever.
+        if (json !== value) {
+          const next = redactDeep(json);
+          if (value instanceof URL && typeof next === 'string') {
+            return redactUrl(next) as unknown as T;
+          }
+          return next as unknown as T;
+        }
+      } catch { /* fall through — keep the object rather than turning it into {} */ }
+    }
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (!isPlainObject(value) && entries.length === 0) { return value; }
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    for (const [k, v] of entries) {
       out[k] = redactDeep(v);
     }
     return out as unknown as T;

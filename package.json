@@ -25,6 +25,9 @@
       "harness": [
         "out/harness/client.d.ts"
       ],
+      "mcp-secrets": [
+        "out/mcpSecrets.d.ts"
+      ],
       "out/*": [
         "out/*"
       ],
@@ -80,6 +83,7 @@
   "exports": {
     ".": "./out/index.js",
     "./harness": "./out/harness/client.js",
+    "./mcp-secrets": "./out/mcpSecrets.js",
     "./*": "./out/*.js",
     "./package.json": "./package.json"
   },

@@ -326,9 +326,37 @@ export function gitConfirmsIgnored(root: string, rel = '.autodev', files: readon
   return { ok: false, reason: `could not confirm that ${rel}/ is excluded from git (${target.file})` };
 }
 
-/** Keep AutoDev's files out of git the way this project asked (see GitIgnoreMode). */
+/**
+ * The deployer's fresh-clone marker (prFlow FRESH_CLONE_MARKER): written into a
+ * workspace it just cloned, BEFORE `autodev init`. PR mode renames it to
+ * `<marker>.used` at prepare, so either name means "a deployer clone".
+ */
+export const FRESH_CLONE_MARKER_REL = '.autodev/fresh-clone';
+
+/** Is `root` a deployer fresh clone (marker present, consumed or not)? */
+export function isFreshCloneRoot(root: string): boolean {
+  const m = path.join(root, ...FRESH_CLONE_MARKER_REL.split('/'));
+  return fs.existsSync(m) || fs.existsSync(m + '.used');
+}
+
+/**
+ * Keep AutoDev's files out of git the way this project asked (see GitIgnoreMode).
+ * A deployer fresh clone is someone's repository checked out to open PRs from:
+ * the default ('gitignore') goes to `.git/info/exclude` there instead, so the
+ * repo's tracked .gitignore is never edited (an edited tracked file can block
+ * checkouts / rebases and must never reach a PR).
+ */
 export function ensureProjectIgnore(root: string, mode: GitIgnoreMode): string[] {
-  if (mode === 'off') { return []; }
+  const target = projectIgnoreTarget(root, mode);
+  if (target === 'off') { return []; }
   if (mode === 'exclude') { return ensureGitExclude(root); }
+  if (target === 'exclude') { return ensureGitExclude(root, PROJECT_GITIGNORE_ENTRIES); }
   return ensureProjectGitignore(root);
+}
+
+/** Which file ensureProjectIgnore writes for `root` / `mode` (for log lines). */
+export function projectIgnoreTarget(root: string, mode: GitIgnoreMode): 'gitignore' | 'exclude' | 'off' {
+  if (mode === 'off') { return 'off'; }
+  if (mode === 'exclude') { return 'exclude'; }
+  return isFreshCloneRoot(root) && gitExcludeTarget(root) ? 'exclude' : 'gitignore';
 }

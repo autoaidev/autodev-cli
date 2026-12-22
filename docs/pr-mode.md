@@ -43,7 +43,9 @@ survives a restart. An invalid spec is not dropped: the task fails with `prError
    `.autodev/pr/state-<task-id>.json` (0600). A retry or restart of the same task checks the
    saved branch out again (refusing non-scaffold changes) instead of assuming HEAD is on it.
 2. **Every turn** gets a PR-mode block: the branch and base, "do not push or open PRs
-   yourself", and "write a title (first line) and a markdown body to `.autodev/pr/PR.md`".
+   yourself", "write a title (first line) and a markdown body to `.autodev/pr/PR.md`", and
+   "keep QA output (screenshots, review notes) under the ignored `.autodev/`; never commit
+   ad-hoc `docs/` folders of screenshots".
 3. **After the task is done** (agent-marked or force-marked), before `task_done`
    (publish): `git add -A` and commit, push with `-u` (never force; on a non-fast-forward,
    one `pull --rebase` and a retry), then `gh pr create` (or reuse the open PR for that
@@ -87,6 +89,14 @@ carries `prError` instead of `pr`.
   `AGENTS.md` that the task really should change is therefore not committed.
 - If `.autodev/fresh-clone` exists at prepare (a deployer-made clone), everything dirty at
   that moment counts as scaffold. The marker is renamed to `fresh-clone.used`.
+- On a fresh clone (either marker name) `autodev init` and the loop write AutoDev's ignore
+  entries to `.git/info/exclude`, never to the repository's tracked `.gitignore`.
+- A tracked scaffold edit (skip-worktree) is parked before every checkout PR mode makes —
+  prepare, the `pull --rebase` fallback and the switch back after publish — and put back
+  afterwards, so it never blocks them when the other side changed that file too.
+- Edit mode: when a lease-forced push replaces commits that were already on the PR head and
+  not made by this run (their rebased copies), the PR comment lists them (`old → new`
+  SHA and subject) under **Rewritten commits**.
 
 ## `--exit-when-done` (remote-run VMs)
 

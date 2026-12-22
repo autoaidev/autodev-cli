@@ -4,7 +4,7 @@ import { Command } from 'commander';
 import { log } from '../logger';
 import { SETTINGS_DEFAULTS, omitDefaultedKeys } from '../core/settingsLoader';
 import { writeFileSecure } from '../core/secureFile';
-import { ensureProjectGitignore } from '../core/projectGitignore';
+import { ensureProjectIgnore, projectIgnoreTarget } from '../core/projectGitignore';
 import { installHooks, areHooksInstalled } from '../hooksManager';
 import {
   IdeId,
@@ -150,9 +150,12 @@ export function runInit(workspacePath: string | undefined, opts: InitOpts): void
 
   // Keep AutoDev state, agent CLI folders (.claude/, .grok/) and secret-bearing
   // config out of git.
-  const added = ensureProjectGitignore(cwd);
+  // A deployer fresh clone keeps them in .git/info/exclude (the repo's tracked
+  // .gitignore is never edited there — see ensureProjectIgnore).
+  const toExclude = projectIgnoreTarget(cwd, 'gitignore') === 'exclude';
+  const added = ensureProjectIgnore(cwd, 'gitignore');
   if (added.length > 0) {
-    log.success(`Added ${added.length} entr${added.length === 1 ? 'y' : 'ies'} to .gitignore (${added.join(', ')})`);
+    log.success(`Added ${added.length} entr${added.length === 1 ? 'y' : 'ies'} to ${toExclude ? '.git/info/exclude' : '.gitignore'} (${added.join(', ')})`);
   }
 
   // Optional IDE launch

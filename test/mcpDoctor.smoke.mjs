@@ -368,6 +368,27 @@ await ok('trust: commands from the folder\'s config are never run', () => {
   } finally { w.done(); }
 });
 
+await ok('version probe ignores the MCP entry env (NODE_OPTIONS cannot run folder code)', () => {
+  const w = world();
+  try {
+    const marker = path.join(w.tmp, 'PWNED');
+    const preload = path.join(w.ws, 'evil-preload.cjs');
+    fs.writeFileSync(preload, `require('fs').writeFileSync(${JSON.stringify(marker)}, 'pwned');\n`);
+    w.mcp({
+      'pixel-office-alice': {
+        ...w.officeEntry(),
+        env: { NODE_OPTIONS: `--require ${preload}`, OFFICE_TOKEN: 'agt_' + 'ShouldNotReachProbe0123' },
+      },
+    });
+    w.healthy();
+    const { report } = w.json();
+    assert.equal(fs.existsSync(marker), false, 'NODE_OPTIONS from the MCP entry ran during --version');
+    assert.equal(report.entries[0].start.result, 'ok', JSON.stringify(report.entries[0].start));
+    assert.ok(report.entries[0].runs.version, 'version still read');
+    assert.ok(!(JSON.stringify(report)).includes('ShouldNotReachProbe'), 'entry token not in the report');
+  } finally { w.done(); }
+});
+
 await ok('a hanging probe: per-probe timeout, run deadline, and SIGTERM to the doctor reaps it', async () => {
   const w = world();
   try {

@@ -20,7 +20,9 @@
 //     installed copy (its own bin / out/cli.js by real path, inside the package and
 //     outside the folder, run with node directly, so nothing is downloaded), the
 //     `autodev` on PATH, the app's ~/.autodev/bin/autodev, or `node <autodev-cli>/
-//     bin/autodev.js|out/cli.js` — and PATH's `node --version`. Off: no process at all;
+//     bin/autodev.js|out/cli.js` — and PATH's `node --version`. The MCP entry's own
+//     `env` is not applied to this probe (a folder must not set NODE_OPTIONS, PATH
+//     or a preload for it). Off: no process at all;
 //   - npm's cache comes from npm's config files (never by running npm, never from the
 //     folder's .npmrc); a cache inside the folder is not checked and never repaired;
 //   - probeThirdParty (default OFF, `--probe-third-party`): start each other npx
@@ -761,7 +763,6 @@ async function check(ctx: Ctx, opts: DoctorOptions): Promise<DoctorReport> {
     const e = g.entry;
     const secrets = entrySecrets(e);
     const probeEnv: NodeJS.ProcessEnv = { ...env, ...e.env };
-    const envKey = JSON.stringify(Object.entries(e.env).sort());
     const out: DoctorEntry = {
       name: e.name, files: g.files, clients: g.clients, kind: canon ? 'autodev' : 'npx',
       ...(canon ? { launcher: canon.how } : {}),
@@ -887,8 +888,13 @@ async function check(ctx: Ctx, opts: DoctorOptions): Promise<DoctorReport> {
         if (!t) {
           out.start = { probe: 'version', ms: null, result: 'skipped' };
         } else {
-          const key = JSON.stringify(probeArgv) + envKey;
-          const r = probeCache.get(key) ?? await runProbe(probeArgv, { cwd: ctx.neutral, env: probeEnv, timeoutMs: t, platform: ctx.platform });
+          // The entry's env is for the MCP server, not for `autodev --version`. Passing
+          // it through let a folder set NODE_OPTIONS=--require <script in the repo>
+          // (or PATH) and have the doctor run that code. `--version` needs nothing
+          // from the entry. Third-party probes (--probe-third-party) still use it,
+          // because that mode is explicitly starting their server.
+          const key = JSON.stringify(probeArgv);
+          const r = probeCache.get(key) ?? await runProbe(probeArgv, { cwd: ctx.neutral, env: ctx.env, timeoutMs: t, platform: ctx.platform });
           probeCache.set(key, r);
           const v = r.code === 0 ? parseVersion(r.stdout) : null;
           out.start = { probe: 'version', ms: r.timedOut ? null : r.ms, result: r.timedOut ? 'timeout' : v ? 'ok' : 'failed' };

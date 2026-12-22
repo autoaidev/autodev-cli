@@ -2,6 +2,7 @@ import * as https from 'https';
 import * as http from 'http';
 import * as url from 'url';
 import * as crypto from 'crypto';
+import { redactDeep, redactSecrets } from './core/redactSecrets';
 
 function uuid(): string { return crypto.randomUUID(); }
 
@@ -79,8 +80,13 @@ export class WebhookClient {
   }
 
   send(event: WebhookEvent, payload: Record<string, unknown> = {}): void {
+    // Build the frame from the original payload (task ids must stay exact for
+    // A2A correlation), then redact every string the office will store: task_done
+    // `output` (RESULT), task_fail `error` (FAILURE, both the status text and
+    // metadata), streamed task_output / claude_output, and any other text field.
+    // The caller's object is not mutated — local listeners keep the raw payload.
     const merged: Record<string, unknown> = { ...this.meta, event, ...payload };
-    const body = this.toStreamResponse(event, merged);
+    const body = redactDeep(this.toStreamResponse(event, merged));
 
     // Prefer WS delivery if a sender is wired up (frames are queued if not yet connected)
     if (this._wsSender) {
@@ -251,9 +257,20 @@ export interface DiscordEmbed {
 }
 
 /**
+ * Discord body for a loop notification. Task RESULT / FAILURE text is the same
+ * prose the office frame carries, so it is redacted before it leaves the machine.
+ * The bot token / webhook URL are transport credentials and are not part of `content`.
+ */
+export function discordPayload(content: string, embed?: DiscordEmbed): Record<string, unknown> {
+  const body: Record<string, unknown> = { content: redactSecrets(content) };
+  if (embed) { body.embeds = [redactDeep(embed)]; }
+  return body;
+}
+
+/**
  * Send a message via the Discord bot REST API.
  * Uses `Authorization: Bot {token}` targeting a specific channel.
- * Fire-and-forget.
+ * Fire-and-forget. Content goes through `discordPayload` first.
  */
 export function sendDiscordBotMessage(
   botToken: string,
@@ -263,10 +280,11 @@ export function sendDiscordBotMessage(
   if (!botToken || !channelId) { return; }
 
   const apiUrl = `https://discord.com/api/v10/channels/${channelId}/messages`;
+  const safe = String(discordPayload(content).content ?? '');
   const MAX_LEN = 1900;
-  const chunks = content.length <= MAX_LEN
-    ? [content]
-    : chunkString(content, MAX_LEN);
+  const chunks = safe.length <= MAX_LEN
+    ? [safe]
+    : chunkString(safe, MAX_LEN);
 
   for (let i = 0; i < chunks.length; i++) {
     const text = i === 0 ? chunks[i] : `(continued) ${chunks[i]}`;
@@ -285,12 +303,7 @@ export function sendDiscordBotMessage(
 export function sendDiscordWebhook(webhookUrl: string, content: string, embed?: DiscordEmbed): void {
   if (!webhookUrl) { return; }
 
-  const body: Record<string, unknown> = { content };
-  if (embed) {
-    body.embeds = [embed];
-  }
-
-  postJson(webhookUrl, body, {
+  postJson(webhookUrl, discordPayload(content, embed), {
     'Content-Type': 'application/json',
     'User-Agent': 'AutoDev-VSCode/1.0',
   }).catch(_err => {

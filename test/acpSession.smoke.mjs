@@ -217,4 +217,21 @@ await okAsync('a terminal tool_call_update pairs start→end once (no flush dupl
   sess.close();
 });
 
+await okAsync('a missing agent binary fails ensureReady immediately (no 120s request timeout)', async () => {
+  const events = [];
+  const spec = { buildArgs: () => [], narrationTitle: 'test', decodeUpdate: decodeAcpUpdateStandard };
+  const sess = new AcpSession({
+    root: process.cwd(),
+    bin: path.join(__dirname, 'no-such-acp-bin'),
+    spec,
+    hooks: { emitHook: (name, extra) => events.push({ name, extra }), log: () => {} },
+  });
+  const t0 = Date.now();
+  await assert.rejects(() => sess.ensureReady(), /session\/new|exited|not running|timeout/i);
+  assert.ok(Date.now() - t0 < 2000, `spawn failure took ${Date.now() - t0}ms`);
+  assert.equal(sess.isAlive(), false);
+  assert.equal(sess.isUsable(), false, 'a dead spawn is not reusable as a live session');
+  sess.close();
+});
+
 console.log(`\nacpSession: ${pass} checks passed`);

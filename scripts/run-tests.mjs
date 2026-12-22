@@ -38,6 +38,7 @@ export const TESTS = [
   "test/presenceGuard.smoke.mjs",
   "test/cliExitHardFail.smoke.mjs",
   "test/redactSecrets.smoke.mjs",
+  "test/outboundRedact.smoke.mjs",
   "test/claudeUsage.smoke.mjs",
   "test/claudeTranscriptUsage.smoke.mjs",
   "test/graphStore.smoke.mjs",
@@ -173,6 +174,10 @@ const filter = process.argv[2];
 const tests = filter ? TESTS.filter(t => t.includes(filter)) : TESTS;
 const runTmp = fs.mkdtempSync(path.join(os.tmpdir(), "autodev-cli-test-"));
 const env = { ...process.env, TMPDIR: runTmp, TMP: runTmp, TEMP: runTmp };
+// Node prints a stderr warning when both NO_COLOR and FORCE_COLOR are set, and
+// several smokes assert on stdout+stderr. Children set NO_COLOR; drop an
+// inherited FORCE_COLOR so the suite is deterministic in either environment.
+delete env.FORCE_COLOR;
 let code = 0;
 const cleanup = () => { try { fs.rmSync(runTmp, { recursive: true, force: true }); } catch { /* best-effort */ } };
 process.on("SIGINT", () => { cleanup(); process.exit(130); });

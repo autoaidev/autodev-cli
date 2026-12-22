@@ -27,7 +27,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { buildClaudeCliCommand, claudeProjectFolder } from '../out/providers/claudeCliProvider.js';
+import { buildClaudeCliCommand, claudeProjectFolder, listClaudeSessions } from '../out/providers/claudeCliProvider.js';
+import { claudePathKey } from '../out/core/claudeMcpLogs.js';
 import { buildCopilotCliCommand } from '../out/providers/copilotCliProvider.js';
 import { buildOpenCodeCliCommand } from '../out/providers/opencodeCliProvider.js';
 import { providerRegistry } from '../out/core/provider/ProviderRegistry.js';
@@ -231,10 +232,68 @@ ok('session resolution: grok-tui resolves to the workspace stored id (undefined 
 // ---------------------------------------------------------------------------
 // 4. Pure config helpers
 // ---------------------------------------------------------------------------
-ok('claudeProjectFolder: encodes / : \\ to -, collapses runs, keeps leading, drops trailing dash', () => {
+ok('claudeProjectFolder: Claude Code encoding — every non-alphanumeric char is "-", runs are not collapsed', () => {
+  // Real ~/.claude/projects entry observed for this workspace path:
+  //   -root-agents-200-task-c13729378519950f
+  // Claude Code replaces each non-alphanumeric character and does not collapse,
+  // so "." / "_" / space become "-" and a "/-" in the path becomes "--".
+  assert.strictEqual(
+    claudeProjectFolder('/root/agents/200-task-c13729378519950f'),
+    '-root-agents-200-task-c13729378519950f',
+  );
   assert.strictEqual(claudeProjectFolder('/home/x/foo'), '-home-x-foo');
-  assert.strictEqual(claudeProjectFolder('/home//x/foo/'), '-home-x-foo');
-  assert.strictEqual(claudeProjectFolder('C:\\Users\\a'), 'C-Users-a');
+  assert.strictEqual(claudeProjectFolder('/home/x/my.project_name'), '-home-x-my-project-name');
+  assert.strictEqual(claudeProjectFolder('/home/x/my project'), '-home-x-my-project');
+  assert.strictEqual(claudeProjectFolder('/home/x/foo/-bar'), '-home-x-foo--bar');
+  assert.strictEqual(claudeProjectFolder('/home//x/foo/'), '-home--x-foo-');
+  assert.strictEqual(claudeProjectFolder('C:\\Users\\a'), 'C--Users-a');
+  // Same rule the MCP-log cache uses (claudePathKey).
+  for (const p of ['/home/x/foo', '/tmp/a.b_c d', '/tmp/foo/-bar', 'C:\\Users\\a']) {
+    assert.strictEqual(claudeProjectFolder(p), claudePathKey(p), p);
+  }
+});
+
+ok('session lookup prefers the Claude Code folder over a pre-fix collapsed one', () => {
+  // `/home/x/my.project` → `-home-x-my-project` (Claude Code) vs `-home-x-my.project`
+  // (old encoder, dot kept). When both directories exist, the real one must win
+  // even if readdir returns the legacy name first.
+  const prev = process.env.CLAUDE_CONFIG_DIR;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-proj-'));
+  const legacyName = (p) => p.replace(/[:\\/]/g, '-').replace(/-+/g, '-').replace(/-$/g, '');
+  try {
+    process.env.CLAUDE_CONFIG_DIR = dir;
+    const ws = '/home/x/my.project';
+    const projects = path.join(dir, 'projects');
+    const legacy = legacyName(ws);
+    const real = claudeProjectFolder(ws);
+    assert.notStrictEqual(real, legacy);
+    fs.mkdirSync(path.join(projects, legacy), { recursive: true });
+    fs.writeFileSync(path.join(projects, legacy, 'legacy-session.jsonl'), '{}\n');
+    assert.deepStrictEqual(listClaudeSessions(ws).map((s) => s.id), ['legacy-session'],
+      'a pre-fix folder still resolves when it is the only match');
+    fs.mkdirSync(path.join(projects, real), { recursive: true });
+    fs.writeFileSync(path.join(projects, real, 'real-session.jsonl'), '{}\n');
+    assert.deepStrictEqual(listClaudeSessions(ws).map((s) => s.id), ['real-session'],
+      'Claude Code encoding wins when both folders exist');
+    // Collapsing "/-" must not resume a sibling. `/home/x/foo/-bar` used to
+    // fall back to `-home-x-foo-bar`, which is Claude's folder for `/home/x/foo/bar`.
+    const slash = '/home/x/foo/-bar';
+    const sibling = claudeProjectFolder('/home/x/foo/bar');
+    const slashReal = claudeProjectFolder(slash);
+    assert.notStrictEqual(slashReal, sibling);
+    fs.mkdirSync(path.join(projects, sibling), { recursive: true });
+    fs.writeFileSync(path.join(projects, sibling, 'sib.jsonl'), '{}\n');
+    assert.deepStrictEqual(listClaudeSessions(slash).map((s) => s.id), [],
+      'a missing "/-" folder does not fall back onto the sibling');
+    fs.mkdirSync(path.join(projects, slashReal), { recursive: true });
+    fs.writeFileSync(path.join(projects, slashReal, 'real-slash.jsonl'), '{}\n');
+    assert.deepStrictEqual(listClaudeSessions(slash).map((s) => s.id), ['real-slash'],
+      'the real "/-" folder is used when it exists');
+  } finally {
+    if (prev === undefined) { delete process.env.CLAUDE_CONFIG_DIR; }
+    else { process.env.CLAUDE_CONFIG_DIR = prev; }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 ok('parseWsUrl: splits token/endpoint out of the WS URL; base keeps scheme+path', () => {

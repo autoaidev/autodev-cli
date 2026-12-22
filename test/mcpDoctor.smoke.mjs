@@ -368,6 +368,27 @@ await ok('trust: commands from the folder\'s config are never run', () => {
   } finally { w.done(); }
 });
 
+await ok('version probe ignores the MCP entry env (NODE_OPTIONS cannot run folder code)', () => {
+  const w = world();
+  try {
+    const marker = path.join(w.tmp, 'PWNED');
+    const preload = path.join(w.ws, 'evil-preload.cjs');
+    fs.writeFileSync(preload, `require('fs').writeFileSync(${JSON.stringify(marker)}, 'pwned');\n`);
+    w.mcp({
+      'pixel-office-alice': {
+        ...w.officeEntry(),
+        env: { NODE_OPTIONS: `--require ${preload}`, OFFICE_TOKEN: 'agt_' + 'ShouldNotReachProbe0123' },
+      },
+    });
+    w.healthy();
+    const { report } = w.json();
+    assert.equal(fs.existsSync(marker), false, 'NODE_OPTIONS from the MCP entry ran during --version');
+    assert.equal(report.entries[0].start.result, 'ok', JSON.stringify(report.entries[0].start));
+    assert.ok(report.entries[0].runs.version, 'version still read');
+    assert.ok(!(JSON.stringify(report)).includes('ShouldNotReachProbe'), 'entry token not in the report');
+  } finally { w.done(); }
+});
+
 await ok('a hanging probe: per-probe timeout, run deadline, and SIGTERM to the doctor reaps it', async () => {
   const w = world();
   try {
@@ -627,6 +648,31 @@ await ok('config files: opencode / grok toml entries are read; disabled + remote
     assert.deepEqual(loaded.entries.find((e) => e.rel === '.grok/config.toml').env, { X_TOKEN: 'agt_TomlSecret0123456789' });
     const { r } = w.json(['--no-version-probe']);
     assert.ok(!r.stdout.includes('TomlSecret'));
+  } finally { w.done(); }
+});
+
+await ok('msk_ keys and other secrets are masked in entries[].command and the text runs line', () => {
+  const w = world();
+  const MSK = 'msk_' + 'AbcdEfGhijkLmnopQrstUv';
+  const GH = 'ghp_' + 'AbcdEfGhijkLmnopQrst';
+  try {
+    w.mcp({
+      mineskin: { command: 'npx', args: ['-y', 'mineskin-mcp', MSK, GH] },
+    });
+    const { report } = w.json(['--no-version-probe']);
+    const text = w.run(['--no-version-probe', w.ws]);
+    const entry = report.entries.find((e) => e.name === 'mineskin');
+    assert.ok(entry, 'mineskin entry is reported');
+    const runs = text.stdout.split('\n').find((l) => l.includes('runs') && l.includes('mineskin-mcp'));
+    assert.ok(runs, 'text output has a runs line:\n' + text.stdout);
+    for (const blob of [entry.command, JSON.stringify(report), runs, text.stdout]) {
+      assert.ok(!blob.includes(MSK), 'msk_ key leaked: ' + blob);
+      assert.ok(!blob.includes(GH), 'github token leaked: ' + blob);
+      assert.ok(!blob.includes(MSK.slice(4)), 'msk_ body leaked');
+      assert.ok(!blob.includes(GH.slice(4)), 'github token body leaked');
+    }
+    assert.match(entry.command, /mineskin-mcp/);
+    assert.match(runs, /runs\s+/);
   } finally { w.done(); }
 });
 

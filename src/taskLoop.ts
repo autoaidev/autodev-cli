@@ -365,7 +365,7 @@ export function reconcileNoProgress(
 import { RateLimitError, RateLimitDetector, AuthError, AuthDetector } from './rateLimit';
 import { CliExitHandler, recentFailureText, hooksShowToolWorkSince } from './cliExit';
 import { LiveNarrationStreamer, appendHookEventLine, stripAnsi } from './core/liveNarration';
-import { redactDeep } from './core/redactSecrets';
+import { redactDeep, redactSecrets, redactThenTruncate } from './core/redactSecrets';
 import { providerRetryBackoffMs, shouldRetryHardFail } from './core/retryBackoff';
 import {
   isProviderOutageText, outageExcerpt, outageBackoffMs, outageCeilingMs, providerFamily, outageTimeScale,
@@ -530,7 +530,10 @@ function readOutputFile(filePath: string): string {
 /** First line of task text, capped at 200 chars — safe to post to Discord. */
 function discordLabel(taskText: string): string {
   const first = taskText.split('\n')[0].trim();
-  return first.length > 200 ? first.slice(0, 197) + '\u2026' : first;
+  // Redact the whole first line, then cut. A token that starts near character
+  // 200 used to lose its prefix and survive in the Discord title.
+  const redacted = redactSecrets(first);
+  return redacted.length > 200 ? redacted.slice(0, 197) + '\u2026' : redacted;
 }
 
 function resolveGitInfo(workDir: string): { gitRepo: string; gitBranch: string } {
@@ -4784,7 +4787,9 @@ export class TaskLoopRunner implements LoopControl {
               const raw = readOutputFile(outFile);
               // Strip ANSI escape codes and take the tail (the meaningful summary is at the end)
               const clean = raw.replace(/\x1B\[[0-9;]*[mGKHF]/g, '').replace(/\r/g, '');
-              taskOutput = clean.length > 4000 ? '…' + clean.slice(-4000) : clean;
+              // Redact the FULL tail, then cut. A token or PEM block sliced first
+              // loses the prefix the patterns match on and leaks the rest.
+              taskOutput = redactThenTruncate(clean, 4000, 'tail');
             }
           } catch { /* ignore */ }
         }
@@ -4807,8 +4812,9 @@ export class TaskLoopRunner implements LoopControl {
           ...prResult,
         });
         this._applyBranchAfterTaskDone();
-        const discordOutput = taskOutput
-          ? `\n\`\`\`\n${taskOutput.slice(0, 1800)}\n\`\`\``
+        const discordBody = redactThenTruncate(taskOutput, 1800);
+        const discordOutput = discordBody
+          ? `\n\`\`\`\n${discordBody}\n\`\`\``
           : '';
         // @cancel-invariant:end
         this._notifyDiscord(`\u2705 **Task done** (${afterRemaining} remaining):\n${discordLabel(task.text)}${discordOutput}`);
@@ -4981,7 +4987,7 @@ export class TaskLoopRunner implements LoopControl {
         // back to [ ], flip the office to a distinct 'needs reauth' state, and
         // block until the operator re-authenticates and clicks Retry.
         if (err instanceof AuthError) {
-          const rawMsg = err.rawMessage.slice(0, 300);
+          const rawMsg = redactThenTruncate(err.rawMessage, 300);
           const currentProvider = this._cb?.getActiveProvider() ?? 'unknown';
           this._cb?.log(`🔑 Authentication required (${currentProvider}) — pausing loop until re-auth. ${rawMsg}`);
           this._notifyDiscord(`🔑 **Authentication required** (${currentProvider}) — loop paused until you re-authenticate.\n\`\`\`\n${rawMsg}\n\`\`\``);
@@ -5143,7 +5149,7 @@ export class TaskLoopRunner implements LoopControl {
         }
         // --- Thrashing: /compact is failing, Claude recommends /clear -----
         if (err instanceof ThrashingError) {
-          const rawMsg = err.rawMessage.slice(0, 300);
+          const rawMsg = redactThenTruncate(err.rawMessage, 300);
           const provider = this._cb?.getActiveProvider() ?? '';
           this._cb?.log(`🗑 Autocompact thrashing (${provider}) — running /clear to reset session…\n${rawMsg}`);
           this._notifyDiscord(`🗑 **Autocompact thrashing** (${provider}) — running \`/clear\` to reset session…\n\`\`\`\n${rawMsg}\n\`\`\``);
@@ -5187,7 +5193,7 @@ export class TaskLoopRunner implements LoopControl {
         // --- Context length (OpenCode + Claude): run /compact once then retry
         if (err instanceof ContextLengthError && !this._compactedTaskLines.has(task.line)) {
           this._compactedTaskLines.add(task.line);
-          const rawMsg = err.rawMessage.slice(0, 300);
+          const rawMsg = redactThenTruncate(err.rawMessage, 300);
           const provider = this._cb?.getActiveProvider() ?? '';
           this._cb?.log(`🗜 Context length exceeded (${provider}) — running /compact: ${rawMsg}`);
           this._notifyDiscord(`🗜 **Context length exceeded** (${provider}) — running \`/compact\`…\n\`\`\`\n${rawMsg}\n\`\`\``);
@@ -5249,7 +5255,7 @@ export class TaskLoopRunner implements LoopControl {
         }
         // --- Context length already compacted or plan limit: pause + retry button
         if (err instanceof ContextLengthError) {
-          const rawMsg = err.rawMessage.slice(0, 300);
+          const rawMsg = redactThenTruncate(err.rawMessage, 300);
           const provider = this._cb?.getActiveProvider() ?? '';
           this._cb?.log(`⏸ Context length exceeded (${provider}) and already compacted — pausing. Click Retry to resume.\n${rawMsg}`);
           this._notifyDiscord(`⏸ **Context length exceeded** (${provider}) — already compacted or plan limit hit. Pausing…\n\`\`\`\n${rawMsg}\n\`\`\``);

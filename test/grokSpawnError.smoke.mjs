@@ -102,4 +102,27 @@ ok('opencodeCli still handles spawn errors (the reference implementation)', () =
   assert.ok(/\.on\('error'/.test(oc), 'opencode must keep its async error handling');
 });
 
+// ---------------------------------------------------------------------------
+// 5. The detached grok keepalive has the same hole: no 'error' listener, and
+//    spawn() of a missing binary crashes the process with Unhandled 'error'.
+// ---------------------------------------------------------------------------
+ok("grok keepalive registers an async child.on('error') handler", () => {
+  const ka = fs.readFileSync(path.join(here, '..', 'src', 'providers', 'grok', 'keepalive.ts'), 'utf8');
+  assert.ok(/child\.on\('error'/.test(ka), 'without this, a missing grok binary crashes the keepalive process');
+  assert.ok(/!spawned/.test(ka), 'a failed spawn must end the process; an error after spawn must not');
+});
+
+await okAsync('keepalive exits on a missing binary instead of an unhandled error event', async () => {
+  const entry = path.join(here, '..', 'out', 'providers', 'grok', 'keepaliveMain.js');
+  const { spawnSync } = await import('node:child_process');
+  const r = spawnSync(process.execPath, [
+    entry, '--socket', path.join(here, 'no-sock'), '--cwd', here,
+    '--sid-file', path.join(here, 'no-sid'), '--bin', path.join(here, 'definitely-not-grok'),
+  ], { encoding: 'utf8', timeout: 10_000 });
+  const err = `${r.stderr || ''}\n${r.stdout || ''}`;
+  assert.strictEqual(r.status, 1, `expected exit 1, got ${r.status} signal ${r.signal}\n${err}`);
+  assert.ok(!/Unhandled 'error' event/.test(err), err);
+  assert.match(err, /grok keepalive:/);
+});
+
 console.log(`\n${pass} checks passed`);

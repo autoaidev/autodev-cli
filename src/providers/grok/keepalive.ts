@@ -33,6 +33,26 @@ export async function runKeepalive(opts: RunKeepaliveOpts): Promise<void> {
     cwd, stdio: ['pipe', 'pipe', 'ignore'],
     env: { ...process.env, TERM: process.env['TERM'] || 'xterm-256color' },
   });
+  // spawn() does not throw when `bin` is missing — it emits 'error' later, and
+  // with no listener that crashes this detached process (`Unhandled 'error' event`).
+  // Same contract as AcpSession: an error before 'spawn' ends the process; an
+  // error after a successful spawn is only logged ('exit' still owns teardown).
+  let spawned = false;
+  let stopping = false;
+  const stop = (code: number): void => { if (stopping) { return; } stopping = true; process.exit(code); };
+  child.stdin?.on('error', () => { /* EPIPE when the binary never started */ });
+  child.stdout?.on('error', () => { /* ignore */ });
+  child.on('spawn', () => { spawned = true; });
+  child.on('error', (err: NodeJS.ErrnoException) => {
+    const line = `grok keepalive: ${err.message}\n`;
+    if (!spawned) {
+      if (stopping) { return; }
+      stopping = true;
+      process.stderr.write(line, () => process.exit(1));
+      return;
+    }
+    try { process.stderr.write(line); } catch { /* ignore */ }
+  });
   let buf = '';
   let nextId = 1;
   const pending = new Map<number, (m: { result?: Record<string, unknown>; error?: unknown }) => void>();
@@ -64,7 +84,9 @@ export async function runKeepalive(opts: RunKeepaliveOpts): Promise<void> {
   });
 
   // When the leader (or this client) dies, exit so no orphan lingers.
-  child.on('exit', () => { process.exit(0); });
+  // A failed spawn may also emit 'exit'; only a process that actually started
+  // should take the clean exit-0 path (the 'error' handler exits 1 otherwise).
+  child.on('exit', () => { if (spawned) { stop(0); } });
   const bye = (): void => { try { child.kill('SIGKILL'); } catch { /* ignore */ } process.exit(0); };
   process.on('SIGTERM', bye);
   process.on('SIGINT', bye);

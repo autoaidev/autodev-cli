@@ -226,7 +226,7 @@ It writes no config; use `mcp add syntheticmem --demo-key` to fetch and store in
 autodev mcp doctor                      # this folder
 autodev mcp doctor ~/code/app           # another folder
 autodev mcp doctor --json               # the report as JSON (what the app and the extension show)
-autodev mcp doctor --no-version-probe   # run nothing: read the npx cache, PATH and logs only
+autodev mcp doctor --no-version-probe   # start no process: read the npx cache, npm config files, PATH and logs only
 autodev mcp doctor --repair             # delete broken autodev-cli installs in your npx cache, then check again
 autodev mcp doctor --probe-third-party  # also start each other npx server once (runs their code)
 ```
@@ -239,7 +239,7 @@ plus `.cursor/mcp.json`, `mcp.servers` in `.vscode/settings.json` and
 each AutoDev and npx entry it reports `ok`, `warn` or `error` with the reason and a fix:
 
 - **What `npx -y autodev-cli@<spec>` really runs.** npx installs into
-  `<npm cache>/_npx/<hash>/` (`npm config get cache`, usually `~/.npm`). When that folder
+  `<npm cache>/_npx/<hash>/` (usually `~/.npm`). When that folder
   is a partial install, for example after an interrupted first start, npx doesn't notice:
   it runs whichever `autodev` is on PATH instead, often an old global install. The doctor
   reads the folder, names what is missing and what npx would run instead. A folder that
@@ -273,19 +273,30 @@ anything that resolves inside the folder:
 
 - AutoDev entries are only these forms: `npx [-y] autodev-cli[@<registry version, range or
   tag>]` (also behind `cmd /c`), a bare `autodev` on PATH, the app's
-  `~/.autodev/bin/autodev`, an absolute `autodev` of an autodev-cli package, or
-  `node <autodev-cli>/….js`. An entry that only mentions AutoDev (`./x.sh autodev-cli`,
+  `~/.autodev/bin/autodev`, the bin of an autodev-cli package by absolute path, or
+  `node <autodev-cli>/bin/autodev.js` / `node <autodev-cli>/out/cli.js` (by real path; no
+  other module of the package). An entry that only mentions AutoDev (`./x.sh autodev-cli`,
   `npx some-pkg autodev-cli`, a git or tarball spec) is counted under `skipped.notOurs` /
   treated as a third-party npx server, and never run.
-- By default (turn it off with `--no-version-probe`) it runs AutoDev's CLI with `--version`
-  to see it really starts, and times that. For an npx entry that is npx's installed copy,
-  run with `node` directly: the doctor never runs npx for an AutoDev entry, so it can't
-  start a download (or leave a half-finished one).
+- By default it runs AutoDev's CLI with `--version` to see it really starts, and times
+  that, and asks PATH's `node` for its version. For an npx entry that is npx's installed
+  copy, run with `node` directly: only the package's own CLI script (its `bin`, else
+  `out/cli.js`), by real path, inside the package and outside the folder. The doctor never
+  runs npx for an AutoDev entry, so it can't start a download (or leave a half-finished one).
+- `--no-version-probe` starts no process at all: node's version is reported only when it is
+  the runtime of the doctor itself, everything else is read from files.
+- npm's cache is read from npm's own config, never by running npm and never from the
+  folder's `.npmrc`: `npm_config_cache`, else `cache=` in your `~/.npmrc`
+  (`npm_config_userconfig`), npm's global npmrc and its builtin npmrc, else npm's default.
+  A folder whose `.npmrc` sets `cache=` gets a warning (npx run from that folder uses it,
+  the doctor doesn't follow it); a cache that resolves inside the folder is not checked and
+  never repaired.
 - `--probe-third-party` also starts each other npx server once and times its MCP
   `initialize`. That runs their code, and npm writes their arguments into its own logs
   (`<npm cache>/_logs/`), as it does whenever an editor starts them. A first download gets
   up to 3 minutes and is stopped with SIGTERM before SIGKILL; a folder left half-written by
-  the doctor's own probe is reported as "still downloading", not as broken. `mcp-operate` is
+  the doctor's own probe is reported as "still downloading", not as broken (it can stay
+  behind as a partial npx folder; the next start or the repair deals with it). `mcp-operate` is
   never started: a second office bridge takes the folder's office connection over from the
   running one for good.
 

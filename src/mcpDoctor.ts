@@ -17,8 +17,12 @@
 // What it runs — nothing from the folder's config unless it is a launcher AutoDev
 // itself writes, and never anything that resolves inside the folder:
 //   - versionProbe (default on): AutoDev's own CLI with `--version` — npx's
-//     installed copy (run with node directly, so nothing is downloaded), the
-//     `autodev` on PATH, the app's ~/.autodev/bin/autodev, or `node <autodev-cli>`;
+//     installed copy (its own bin / out/cli.js by real path, inside the package and
+//     outside the folder, run with node directly, so nothing is downloaded), the
+//     `autodev` on PATH, the app's ~/.autodev/bin/autodev, or `node <autodev-cli>/
+//     bin/autodev.js|out/cli.js` — and PATH's `node --version`. Off: no process at all;
+//   - npm's cache comes from npm's config files (never by running npm, never from the
+//     folder's .npmrc); a cache inside the folder is not checked and never repaired;
 //   - probeThirdParty (default OFF, `--probe-third-party`): start each other npx
 //     server once to time its MCP `initialize`. That runs third-party code.
 //   - never `mcp-operate`: a second bridge takes the folder's office connection
@@ -46,8 +50,8 @@ import { CLI_VERSION } from './version';
 import { runsAutodev } from './core/projectMcp';
 import { loadWorkspaceMcpEntries, type StdioMcpEntry } from './core/mcpConfigFiles';
 import {
-  defaultNpmCache, inspectNpxInstall, installActivity, isRegistryAutodevSpec, isRemovableAutodevInstall,
-  listNpxInstalls, npmSpecName, npmSpecRange, npxCacheHash, parseNpxArgs, type NpxCall, type NpxInstall,
+  inspectNpxInstall, installActivity, isRegistryAutodevSpec, isRemovableAutodevInstall, listNpxInstalls,
+  npmrcValue, npmSpecName, npmSpecRange, npxCacheHash, parseNpxArgs, resolveNpmCache, type NpxCall, type NpxInstall,
 } from './core/npxCache';
 import {
   claudeMcpTimeout, claudePathKey, readClaudeMcpLogs, RECOMMENDED_MCP_TIMEOUT_MS,
@@ -163,13 +167,13 @@ export interface DoctorOptions {
   env?: NodeJS.ProcessEnv;
   home?: string;
   platform?: NodeJS.Platform;
-  /** npm cache folder (default: npm_config_cache, then `npm config get cache`). */
+  /** npm cache folder (default: npm_config_cache, then `cache=` in the user/global/builtin npmrc — never the folder's own .npmrc —, then npm's default; npm is not run). */
   npmCache?: string;
   /** Per-probe timeout in ms (default 30000). */
   timeoutMs?: number;
   /** The whole run, in ms (default 120000); probes after it are skipped. */
   deadlineMs?: number;
-  /** Run AutoDev's own CLI (only launchers AutoDev writes) with `--version` (default true). Off = read files only. */
+  /** Run AutoDev's own CLI (only launchers AutoDev writes) and PATH's `node` with `--version` (default true). Off = start no process at all: read files only. */
   versionProbe?: boolean;
   /** Start each third-party npx server once to time its MCP handshake (default false — that runs their code). */
   probeThirdParty?: boolean;
@@ -459,6 +463,27 @@ function autodevPkgAbove(script: string): string | null {
   return null;
 }
 
+function realOrNull(p: string): string | null { try { return fs.realpathSync(p); } catch { return null; } }
+
+/**
+ * The script that IS AutoDev's CLI in an autodev-cli package: its package.json
+ * `bin.autodev` (or string bin), else `out/cli.js` — by real path, only when it stays
+ * inside the package (a `bin: "../../x.js"` can't escape) and is not inside `root`.
+ */
+function ownCliScript(pkgDir: string, root: string): string | null {
+  const realPkg = realOrNull(pkgDir);
+  if (!realPkg) { return null; }
+  const pj = readPkg(realPkg);
+  const bin = typeof pj?.bin === 'string' ? pj.bin : pj?.bin && typeof pj.bin === 'object' ? (pj.bin as Record<string, unknown>)['autodev'] : undefined;
+  for (const rel of [typeof bin === 'string' ? bin : null, path.join('out', 'cli.js')]) {
+    if (!rel) { continue; }
+    const real = realOrNull(path.join(realPkg, rel));
+    if (real && real !== realPkg && insideDir(real, realPkg) && !insideDir(real, root)) { return real; }
+    if (rel === bin) { return null; } // a bin entry that escapes or is missing: don't guess
+  }
+  return null;
+}
+
 /**
  * Is this entry one of the launchers AutoDev writes? Only these are ever run (and
  * only outside the workspace): `npx [-y] autodev-cli[@<registry spec>]` (also via
@@ -483,18 +508,26 @@ function canonicalAutodev(l: Launch, ctx: Ctx): Canon | null {
     if (!path.isAbsolute(l.runner) || insideDir(l.runner, ctx.root)) { return null; }
     const shim = path.join(ctx.home, '.autodev', 'bin');
     if (path.dirname(l.runner) === shim) { return { how: 'shim', bin: l.runner }; }
-    // An absolute autodev bin: only when it belongs to an autodev-cli package.
+    // An absolute autodev bin: only the bin of an autodev-cli package (through its symlink).
     let target = l.runner;
     try { target = fs.realpathSync(l.runner); } catch { return null; }
-    return autodevPkgAbove(target) ? { how: 'path', bin: l.runner } : null;
+    const pkg = autodevPkgAbove(target);
+    return pkg && ownCliScript(pkg, ctx.root) === target ? { how: 'path', bin: l.runner } : null;
   }
   if ((b === 'node' || b === 'nodejs') && /\.[cm]?js$/i.test(l.runnerArgs[0] ?? '')) {
     const script = l.runnerArgs[0]!;
     if (!path.isAbsolute(script) || insideDir(script, ctx.root)) { return null; }
     const node = /[\\/]/.test(l.runner) ? l.runner : whichOnPath(l.runner, ctx.env, ctx.platform);
     if (!node || insideDir(node, ctx.root)) { return null; }
-    const pkgDir = autodevPkgAbove(script);
-    return pkgDir ? { how: 'node', node, script, pkgDir } : null;
+    let real: string;
+    try { real = fs.realpathSync(script); } catch { return null; }
+    const pkgDir = autodevPkgAbove(real);
+    // Only the CLI's own entry points: its bin, or out/cli.js — not any module of the package.
+    if (!pkgDir) { return null; }
+    const realPkg = realOrNull(pkgDir) ?? pkgDir;
+    const outCli = realOrNull(path.join(pkgDir, 'out', 'cli.js'));
+    const allowed = [ownCliScript(pkgDir, ctx.root), outCli && insideDir(outCli, realPkg) ? outCli : null];
+    return allowed.includes(real) && !insideDir(real, ctx.root) ? { how: 'node', node, script: real, pkgDir } : null;
   }
   return null;
 }
@@ -519,21 +552,6 @@ function budget(ctx: Ctx, want: number): number | null {
   const left = ctx.deadlineAt - Date.now();
   if (left < 500) { ctx.deadlineHit = true; return null; }
   return Math.min(want, left);
-}
-
-async function npmCacheDir(ctx: Ctx, given?: string): Promise<string | null> {
-  if (given) { return given; }
-  const fromEnv = ctx.env['npm_config_cache'] || ctx.env['NPM_CONFIG_CACHE'];
-  if (fromEnv) { return fromEnv; }
-  const npm = whichOnPath('npm', ctx.env, ctx.platform);
-  const t = budget(ctx, Math.min(ctx.timeoutMs, 15_000));
-  if (npm && t && !insideDir(npm, ctx.root)) {
-    // From the workspace: its .npmrc may move the cache, as it does for the editor's npx.
-    const r = await runProbe([npm, 'config', 'get', 'cache'], { cwd: ctx.root, env: ctx.env, timeoutMs: t, platform: ctx.platform });
-    const line = r.stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
-    if (r.code === 0 && line && path.isAbsolute(line)) { return line; }
-  }
-  return defaultNpmCache(ctx.env, ctx.platform, ctx.home);
 }
 
 /** `<bin> --version` — never for a binary inside the workspace. */
@@ -682,10 +700,31 @@ async function check(ctx: Ctx, opts: DoctorOptions): Promise<DoctorReport> {
 
   const nodePath = whichOnPath('node', env, ctx.platform);
   const npxPath = whichOnPath('npx', env, ctx.platform);
-  const nodeVersion = await binVersion(ctx, nodePath);
+  // node's version: asked from it only when probes are allowed; else known only when it is this runtime.
+  const nodeVersion = versionProbe
+    ? await binVersion(ctx, nodePath)
+    : (nodePath && !process.versions.electron && realOrNull(nodePath) === realOrNull(process.execPath) ? process.versions.node : null);
   // npx is npm's: read its version rather than start it.
   const npxVersion = npxPath ? npmVersionOf(npxPath) : null;
-  const npmCache = await npmCacheDir(ctx, opts.npmCache);
+  // npm's cache, read from its config files (never by running npm, never from this folder's .npmrc).
+  const cacheRes = resolveNpmCache({ env, platform: ctx.platform, home: ctx.home, nodeBin: nodePath, npxBin: npxPath, given: opts.npmCache });
+  const cacheInside = insideDir(cacheRes.cache, root);
+  const npmCache: string | null = cacheInside ? null : cacheRes.cache;
+  if (cacheInside) {
+    findings.push({
+      status: 'warn',
+      reason: `npm's cache (${cacheRes.cache}, from ${cacheRes.file ?? cacheRes.source}) is inside this folder, so npx's copies there were not checked and won't be repaired.`,
+      fix: 'Point npm\'s cache outside the folder (npm config set cache ~/.npm).',
+    });
+  }
+  const projectCache = npmrcValue(path.join(root, '.npmrc'), 'cache', env, ctx.home);
+  if (projectCache) {
+    findings.push({
+      status: 'warn',
+      reason: `This folder's .npmrc sets npm's cache to ${projectCache}. npx started from this folder uses that cache; the check doesn't follow a folder's own .npmrc, so it was not checked.`,
+      fix: 'Remove the cache= line from the folder\'s .npmrc unless you need it.',
+    });
+  }
   const global = await autodevOnPath(ctx, versionProbe);
   const timeout = claudeMcpTimeout(root, { env, home: ctx.home, platform: ctx.platform });
   const logs = await readClaudeMcpLogs(root, { env, home: ctx.home, platform: ctx.platform, now: ctx.now });
@@ -825,9 +864,9 @@ async function check(ctx: Ctx, opts: DoctorOptions): Promise<DoctorReport> {
       if (canon.how === 'npx') {
         if (install?.state === 'ok') {
           ran = install.version; from = `npx cache ${rel(ctx, install.dir)}`;
-          const pj = readPkg(path.join(install.dir, 'node_modules', 'autodev-cli'));
-          const binRel = pj && typeof pj.bin === 'object' && pj.bin ? (pj.bin as Record<string, unknown>)['autodev'] : undefined;
-          if (typeof binRel === 'string' && probeNode) { probeArgv = [probeNode, path.join(install.dir, 'node_modules', 'autodev-cli', binRel), '--version']; }
+          // Only the package's own CLI script, by real path, inside the package and outside the folder.
+          const script = ownCliScript(path.join(install.dir, 'node_modules', 'autodev-cli'), root);
+          if (script && probeNode) { probeArgv = [probeNode, script, '--version']; }
         } else if (install?.state === 'broken' && !busy) {
           ran = global?.version ?? null; from = global ? rel(ctx, global.path) : 'nothing';
           if (global && !insideDir(global.path, root)) { probeArgv = [global.path, '--version']; }

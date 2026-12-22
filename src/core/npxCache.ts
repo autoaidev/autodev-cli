@@ -296,3 +296,71 @@ export function defaultNpmCache(env: NodeJS.ProcessEnv, platform: NodeJS.Platfor
   }
   return path.join(home, '.npm');
 }
+
+/** An npm config value from the environment (`npm_config_<key>`, any case), or undefined. */
+function npmEnv(env: NodeJS.ProcessEnv, key: string): string | undefined {
+  const want = `npm_config_${key}`.toLowerCase();
+  for (const [k, v] of Object.entries(env)) { if (k.toLowerCase() === want && v) { return v; } }
+  return undefined;
+}
+
+/** `key = value` from an npmrc (ini) file; `${VAR}` and a leading `~/` expanded. Null when unset/unreadable. */
+export function npmrcValue(file: string, key: string, env: NodeJS.ProcessEnv, home: string): string | null {
+  let text: string;
+  try { text = fs.readFileSync(file, 'utf8'); } catch { return null; }
+  let found: string | null = null;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';') || line.startsWith('[')) { continue; }
+    const eq = line.indexOf('=');
+    if (eq <= 0 || line.slice(0, eq).trim() !== key) { continue; }
+    let v = line.slice(eq + 1).trim();
+    if (/^(["']).*\1$/.test(v)) { v = v.slice(1, -1); }
+    v = v.replace(/\$\{([^}]+)\}/g, (_m, name: string) => env[name] ?? '');
+    if (v.startsWith('~/') || v === '~') { v = path.join(home, v.slice(1)); }
+    found = v; // the last one wins, as in npm
+  }
+  if (found === null || found === '') { return null; }
+  return path.isAbsolute(found) ? found : path.resolve(path.dirname(file), found);
+}
+
+export interface NpmCacheResolution {
+  cache: string;
+  /** Where it came from: an explicit option, the environment, an npmrc file, or npm's default. */
+  source: 'option' | 'env' | 'user-npmrc' | 'global-npmrc' | 'builtin-npmrc' | 'default';
+  file?: string;
+}
+
+/**
+ * npm's cache folder WITHOUT running npm, and without the folder's own .npmrc
+ * (a repository must not choose where the doctor looks): `npm_config_cache`, then
+ * `cache=` in the user npmrc (`npm_config_userconfig` or ~/.npmrc), the global npmrc
+ * (`npm_config_globalconfig` or `<prefix>/etc/npmrc`) and npm's builtin npmrc, else
+ * npm's default. `nodeBin`/`npxBin` (PATH's) locate the prefix and npm itself.
+ */
+export function resolveNpmCache(o: { env: NodeJS.ProcessEnv; platform: NodeJS.Platform; home: string; nodeBin?: string | null; npxBin?: string | null; given?: string }): NpmCacheResolution {
+  if (o.given) { return { cache: o.given, source: 'option' }; }
+  const fromEnv = npmEnv(o.env, 'cache');
+  if (fromEnv) { return { cache: path.resolve(fromEnv.replace(/^~(?=$|[\\/])/, o.home)), source: 'env' }; }
+  const user = npmEnv(o.env, 'userconfig') ?? path.join(o.home, '.npmrc');
+  const u = npmrcValue(user, 'cache', o.env, o.home);
+  if (u) { return { cache: u, source: 'user-npmrc', file: user }; }
+  const real = (p: string): string => { try { return fs.realpathSync(p); } catch { return p; } };
+  let prefix = npmEnv(o.env, 'prefix');
+  if (!prefix && o.nodeBin) {
+    const nodeDir = path.dirname(real(o.nodeBin));
+    prefix = o.platform === 'win32' ? nodeDir : path.dirname(nodeDir);
+  }
+  const global = npmEnv(o.env, 'globalconfig') ?? (prefix ? path.join(prefix, 'etc', 'npmrc') : null);
+  if (global) {
+    const g = npmrcValue(global, 'cache', o.env, o.home);
+    if (g) { return { cache: g, source: 'global-npmrc', file: global }; }
+  }
+  if (o.npxBin) {
+    // <npm>/bin/npx-cli.js → <npm>/npmrc
+    const builtin = path.join(path.dirname(path.dirname(real(o.npxBin))), 'npmrc');
+    const b = npmrcValue(builtin, 'cache', o.env, o.home);
+    if (b) { return { cache: b, source: 'builtin-npmrc', file: builtin }; }
+  }
+  return { cache: defaultNpmCache(o.env, o.platform, o.home), source: 'default' };
+}

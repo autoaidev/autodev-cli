@@ -755,13 +755,13 @@ export function mcpCommand(program: Command): void {
   // autodev mcp doctor [path] [--json] [--repair] [--timeout <sec>] [--deadline <sec>] [--no-version-probe] [--probe-third-party]
   cmd
     .command('doctor [path]')
-    .description('Check that this workspace\'s AutoDev and npx MCP entries will start: what npx really runs (an incomplete or stale npx copy, an old global autodev), the CLI version their arguments need, node/npx, and Claude Code\'s own connect timeouts. Runs only AutoDev\'s own CLI (with --version), never a command from the folder. Exit code 1 when something is broken')
+    .description('Check that this workspace\'s AutoDev and npx MCP entries will start: what npx really runs (an incomplete or stale npx copy, an old global autodev), the CLI version their arguments need, node/npx, and Claude Code\'s own connect timeouts. Runs only AutoDev\'s own CLI and PATH\'s node (with --version), never a command or script from the folder; --no-version-probe runs nothing. Exit code 1 when something is broken')
     .option('--json', 'Output the report as JSON (secrets masked; the shape the app + extension consume)')
     .option('--repair', 'Delete incomplete autodev-cli installs in your own npx cache (only those, and never one npx may still be writing), then check again. Never touches global installs or MCP configs')
     .option('--timeout <sec>', 'Per-probe timeout in seconds (default 30)')
     .option('--deadline <sec>', 'Time limit for the whole check in seconds (default 120)')
-    .option('--no-version-probe', 'Run nothing: read the npx cache, PATH and logs only')
-    .option('--probe-third-party', 'Also start each third-party npx server once to time its MCP handshake. This runs their code (and npm logs their arguments in its cache _logs)')
+    .option('--no-version-probe', 'Start no process at all: read the npx cache, npm\'s config files, PATH and Claude\'s logs only')
+    .option('--probe-third-party', 'Also start each third-party npx server once to time its MCP handshake. This runs their code; npm logs their arguments in its cache _logs, and a probe cut off mid-download can leave a partial npx folder (reported as in progress)')
     .action(async (p: string | undefined, opts: { json?: boolean; repair?: boolean; timeout?: string; deadline?: string; versionProbe?: boolean; probeThirdParty?: boolean }) => {
       const root = resolveRoot(p);
       const sec = (v: string | undefined, flag: string): number | undefined => {

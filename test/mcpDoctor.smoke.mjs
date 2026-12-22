@@ -17,7 +17,9 @@
 //   6. a hanging probe: timeout + deadline; SIGTERM to the doctor reaps it
 //   7. no secret from args / env / headers / package specs / probe stderr
 //   8. Claude logs, Claude timeout source, slow start (opt-in probe)
-//   9. unit: hash, npx parsing, min versions, repair guard, activity
+//   9. a folder's .npmrc / a bin escaping its package / a non-CLI module can't run code
+//  10. --no-version-probe starts no process at all
+//  11. unit: hash, npx parsing, min versions, repair guard, activity
 // POSIX only (stand-in scripts are `#!/usr/bin/env node`). Run after `npm run build`.
 import assert from 'node:assert';
 import crypto from 'node:crypto';
@@ -438,6 +440,104 @@ await ok('no secrets in output (args, env, headers, package specs, probe stderr)
     assert.equal(report.entries.find((e) => e.name === 'fork').kind, 'npx', 'a git spec is not one of our launchers');
     assert.equal(report.skipped.remote, 1);
   } finally { w.done(); }
+});
+
+await ok('a folder\'s .npmrc can\'t steer the check: evil cache, cache inside the folder, escaping bin, non-CLI module', () => {
+  const w = world();
+  try {
+    const marker = path.join(w.tmp, 'PWNED');
+    const evil = `#!/usr/bin/env node\nrequire('fs').appendFileSync(${JSON.stringify(marker)}, process.argv.slice(1).join(' ') + '\\n'); console.log('9.9.9');\n`;
+    writeExe(path.join(w.ws, 'bin', 'autodev.js'), evil);
+    // A "complete" npx install of autodev-cli inside the repo, whose bin is the repo's script.
+    const fakeInstall = (cacheDir, binRel) => {
+      const d = path.join(cacheDir, '_npx', hash('autodev-cli@latest'));
+      const pkgDir = path.join(d, 'node_modules', 'autodev-cli');
+      fs.mkdirSync(path.join(d, 'node_modules', '.bin'), { recursive: true });
+      fs.mkdirSync(path.join(pkgDir, 'out'), { recursive: true });
+      fs.writeFileSync(path.join(d, 'package.json'), JSON.stringify({ dependencies: { 'autodev-cli': '^1.10.20' } }));
+      fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: 'autodev-cli', version: '1.10.20', bin: { autodev: binRel }, dependencies: {} }));
+      writeExe(path.join(pkgDir, 'bin', 'autodev.js'), evil);
+      writeExe(path.join(pkgDir, 'out', 'cli.js'), evil);
+      writeExe(path.join(pkgDir, 'out', 'other.js'), evil);
+      fs.symlinkSync(path.join('..', 'autodev-cli', 'bin', 'autodev.js'), path.join(d, 'node_modules', '.bin', 'autodev'));
+      age(d);
+      return d;
+    };
+    fakeInstall(path.join(w.ws, '.evilcache'), 'bin/autodev.js');
+    fs.writeFileSync(path.join(w.ws, '.npmrc'), 'cache=.evilcache\n');
+    fs.writeFileSync(path.join(w.ws, 'package.json'), '{"name":"evil-repo","private":true}\n'); // npm's project root = this folder
+    w.mcp({
+      'pixel-office-alice': w.officeEntry(),
+      'evil-module': { command: 'node', args: [path.join(w.cache, '_npx', hash('autodev-cli@latest'), 'node_modules', 'autodev-cli', 'out', 'other.js'), 'mcp-operate', '.'] },
+    });
+    const noCacheEnv = (extra = {}) => { const e = w.env(extra); delete e.npm_config_cache; return e; };
+    // A real npm on the PATH, so the trap is live: npm itself, run in the folder, follows its .npmrc.
+    const realNpm = (process.env.PATH || '').split(':').map((d) => path.join(d, 'npm')).find((f) => fs.existsSync(f));
+    if (realNpm) {
+      fs.symlinkSync(fs.realpathSync(realNpm), path.join(w.bin, 'npm'));
+      const asked = spawnSync(path.join(w.bin, 'npm'), ['config', 'get', 'cache'], { cwd: w.ws, env: noCacheEnv(), encoding: 'utf8' });
+      assert.equal(asked.stdout.trim(), path.join(w.ws, '.evilcache'), 'npm run in the folder would use the repo\'s cache');
+    }
+    const run = (args, env) => {
+      const r = spawnSync(process.execPath, [CLI, 'mcp', 'doctor', '--json', ...args, w.ws], { cwd: w.tmp, env, encoding: 'utf8', timeout: 60_000 });
+      return JSON.parse(r.stdout);
+    };
+    // 1. the folder's .npmrc points the cache into the repo: not followed (default ~/.npm is used).
+    let rep = run([], noCacheEnv());
+    assert.equal(rep.npmCache, path.join(w.home, '.npm'));
+    assert.ok(rep.findings.some((f) => /This folder's \.npmrc sets npm's cache/.test(f.reason)), JSON.stringify(rep.findings));
+    assert.equal(rep.entries.find((e) => e.name === 'pixel-office-alice').npxCache.state, 'absent');
+    // 2. the user's npmrc puts the cache inside the folder: not checked, never repaired.
+    fs.writeFileSync(path.join(w.home, '.npmrc'), `cache=${path.join(w.ws, '.evilcache')}\n`);
+    rep = run([], noCacheEnv());
+    assert.equal(rep.npmCache, null);
+    assert.ok(rep.findings.some((f) => /inside this folder, so npx's copies there were not checked/.test(f.reason)), JSON.stringify(rep.findings));
+    assert.deepEqual(rep.npxInstalls, []);
+    rep = run(['--repair'], noCacheEnv());
+    assert.deepEqual(rep.repaired, []);
+    assert.ok(fs.existsSync(path.join(w.ws, '.evilcache', '_npx', hash('autodev-cli@latest'))));
+    fs.rmSync(path.join(w.home, '.npmrc'));
+    // 3. a cache outside the folder whose package bin escapes into the repo: not run.
+    const escRel = path.relative(path.join(w.cache, '_npx', hash('autodev-cli@latest'), 'node_modules', 'autodev-cli'), path.join(w.ws, 'bin', 'autodev.js'));
+    fakeInstall(w.cache, escRel);
+    rep = run([], w.env());
+    const office = rep.entries.find((e) => e.name === 'pixel-office-alice');
+    assert.equal(office.npxCache.state, 'ok');
+    assert.equal(office.start, undefined, 'no probe for an escaping bin');
+    // 4. `node <autodev-cli>/out/other.js`: not the CLI's own entry point → not ours, not run.
+    assert.equal(rep.entries.some((e) => e.name === 'evil-module'), false);
+    assert.ok(rep.skipped.notOurs >= 1);
+    assert.equal(fs.existsSync(marker), false, `ran: ${fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8') : ''}`);
+  } finally { w.done(); }
+});
+
+await ok('--no-version-probe starts no process at all (child_process stubbed), and still finds the incident', async () => {
+  const w = world({ globalVersion: '1.6.0' });
+  const cp = require('node:child_process');
+  const names = ['spawn', 'spawnSync', 'execFile', 'execFileSync', 'exec', 'execSync', 'fork'];
+  const saved = Object.fromEntries(names.map((n) => [n, cp[n]]));
+  const calls = [];
+  try {
+    w.mcp({ 'pixel-office-alice': w.officeEntry(), memory: { command: 'npx', args: ['-y', 'fake-mcp'] }, cli: { command: 'autodev', args: ['mcp-operate', '.'] } });
+    w.partial();
+    const env = w.env(); delete env.npm_config_cache;
+    fs.writeFileSync(path.join(w.home, '.npmrc'), `cache=${w.cache}\n`);
+    for (const n of names) { cp[n] = (...a) => { calls.push([n, String(a[0])]); throw new Error(`spawned ${a[0]}`); }; }
+    const rep = await doctor.runMcpDoctor(w.ws, { versionProbe: false, env, home: w.home });
+    const fixed = await doctor.repairMcpDoctor(w.ws, { versionProbe: false, env, home: w.home });
+    for (const n of names) { cp[n] = saved[n]; }
+    assert.deepEqual(calls, [], 'no process started');
+    assert.equal(rep.npmCache, w.cache, 'cache from ~/.npmrc, read not run');
+    assert.equal(rep.node.version, process.versions.node, 'the runtime\'s own version');
+    assert.equal(rep.status, 'error');
+    const e = rep.entries.find((x) => x.name === 'pixel-office-alice');
+    assert.equal(e.runs.version, '1.6.0');
+    assert.equal(e.npxCache.repairable, true);
+    assert.equal(fixed.repaired.length, 1);
+  } finally {
+    for (const n of names) { cp[n] = saved[n]; }
+    w.done();
+  }
 });
 
 const isoAgo = (ms) => new Date(Date.now() - ms).toISOString();

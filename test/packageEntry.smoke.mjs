@@ -10,10 +10,12 @@
 //      not the `./*` pattern's out/harness.js).
 //   4. Subpath imports keep working (`autodev-cli/taskLoop`, `autodev-cli/package.json`).
 //   5. bin/autodev.js still runs the CLI (`--version`).
+//   6. `autodev-cli/mcp-secrets` (the app's off-command-line MCP-secret entry) resolves and works.
 // Resolution is by package self-reference, so it tests THIS checkout's exports.
 // Run: node test/packageEntry.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -90,6 +92,39 @@ ok('subpath imports unchanged (taskLoop, package.json)', () => {
     console.log(typeof t.TaskLoopRunner, pj.name);`]);
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout.trim(), `function ${pkg.name}`);
+});
+
+ok('autodev-cli/mcp-secrets: public entry adds a secret-bearing MCP server (no argv), refuses built-ins', () => {
+  assert.equal(pkg.exports['./mcp-secrets'], './out/mcpSecrets.js');
+  const keys = Object.keys(pkg.exports);
+  assert.ok(keys.indexOf('./mcp-secrets') < keys.indexOf('./*'), './mcp-secrets listed before the ./* pattern');
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mcpsecrets-')));
+  const ws = path.join(tmp, 'ws'); const home = path.join(tmp, 'home');
+  fs.mkdirSync(ws, { recursive: true }); fs.mkdirSync(home, { recursive: true });
+  try {
+    const r = spawnSync(process.execPath, ['-e', `
+      const m = require(${JSON.stringify(pkg.name + '/mcp-secrets')});
+      const ws = process.env.T_WS;
+      m.addProjectMcpServerFromSpec({ workspace: ws, name: 'mem2', server: { type: 'http', url: 'http://127.0.0.1:9/mcp', headers: { Authorization: 'Bearer agt_' + 'exporttest1' } } });
+      let refused = '';
+      try { m.addProjectMcpServer(ws, 'memory', { command: 'npx', args: [] }); } catch (e) { refused = e.name + ': ' + e.message; }
+      let invalid = '';
+      try { m.addProjectMcpServerFromSpec({ workspace: ws, name: 'x' }); } catch (e) { invalid = e.message; }
+      console.log(JSON.stringify({ api: m.MCP_SECRETS_API, refused, invalid, p: require.resolve(${JSON.stringify(pkg.name + '/mcp-secrets')}) }));`], {
+      cwd: PKG_ROOT, encoding: 'utf8', timeout: 20_000,
+      env: { ...process.env, NO_COLOR: '1', HOME: home, USERPROFILE: home, T_WS: ws },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const o = JSON.parse(r.stdout.trim().split('\n').pop());
+    assert.equal(o.api, 1);
+    assert.equal(o.p, path.join(PKG_ROOT, 'out', 'mcpSecrets.js'));
+    assert.match(o.refused, /^McpSecretsError: "memory" is a built-in/);
+    assert.match(o.invalid, /mcp spec invalid/);
+    const mcp = JSON.parse(fs.readFileSync(path.join(ws, '.mcp.json'), 'utf8')).mcpServers;
+    assert.equal(mcp.mem2.url, 'http://127.0.0.1:9/mcp');
+    assert.equal(mcp.mem2.headers.Authorization, 'Bearer agt_exporttest1');
+    assert.equal(mcp.memory?._meta?.kind === 'user', false, 'built-in name not stored as a user entry');
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
 ok('bin/autodev.js still runs the CLI (--version)', () => {

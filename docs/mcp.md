@@ -183,6 +183,13 @@ Notes on `mcp add`:
   are not validated.
 - Remote headers and stdio env values are copied into every provider file listed above.
   Treat those files as secrets (they are 0600 and gitignored by `init`).
+- `--header` / `--env` values are visible in `ps` while the command runs. A program that
+  adds a secret-bearing server should call the library entry instead:
+  `require('autodev-cli/mcp-secrets').addProjectMcpServer(workspace, name, server)` (or
+  `addProjectMcpServerFromSpec({ workspace, name, server })`). It does what `mcp add` does —
+  refuses built-in names, saves to `.mcp.json`, checks the entry was stored, syncs every
+  provider — and throws `McpSecretsError` with a message that never contains the values.
+  `MCP_SECRETS_API` (currently `1`) changes only on a breaking change.
 
 ### Creative apps (Blender, GIMP)
 

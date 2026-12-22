@@ -275,6 +275,7 @@ try {
     const c = ghState().comments;
     assert.equal(c.length, 1); assert.equal(c[0].number, 7);
     assert.match(c[0].body, /Handled the empty-password case/);
+    assert.doesNotMatch(c[0].body, /Rewritten commits/, 'a plain follow-up lists no rewrites');
     assert.ok(!ghCalls().some((x) => x[1] === 'create'), 'no new PR in edit mode');
     // refusals
     setGh({ prs: [{ number: 8, url: 'u', state: 'CLOSED', head: 'feature/login', base: 'main' },
@@ -327,6 +328,9 @@ try {
     assert.equal(res.prError, undefined, res.prError);
     assert.equal(git(R.bare, 'rev-parse', 'refs/heads/feature/docs'), git(R.work, 'rev-parse', 'refs/heads/feature/docs'), 'pushed head == local branch head (forced with lease)');
     assert.equal(git(R.bare, 'show', 'refs/heads/feature/docs:docs.md'), 'v2 on main');
+    const c1 = ghState().comments.at(-1).body;
+    assert.match(c1, /Rewritten commits/, 'the PR comment lists the rebased commit');
+    assert.match(c1, /→ [0-9a-f]{7} docs$/m, 'old → new sha + subject');
     // second run: a REVIEWER commits on the PR head before prepare; the agent rewrites history → must not drop it
     git(R.seed, 'fetch', '-q', R.bare, 'feature/docs'); git(R.seed, 'checkout', '-q', '-B', 'feature/docs', 'FETCH_HEAD');
     fs.writeFileSync(path.join(R.seed, 'review.md'), 'reviewer note\n');
@@ -410,6 +414,8 @@ try {
     git(R.work, 'fetch', '-q', 'origin', 'main'); git(R.work, ...AGENT, 'rebase', '-q', 'origin/main');   // R → R'
     fs.writeFileSync(path.join(R.work, 'a.md'), 'a\n');
     assert.equal((await publishPr(R.work, spec(R, { prNumber: 31 }), { taskId: 'q1', taskTitle: 'a' })).prError, undefined);
+    const qc = ghState().comments.at(-1).body;
+    assert.match(qc, /Rewritten commits/); assert.match(qc, / reviewer$/m, "the reviewer's rebased commit is listed");
     const st = loadPrState(R.work, 'q1');
     const revPrime = git(R.work, 'log', '--format=%H', '--author=rev@example.com', '-n', '1', 'refs/heads/feature/r');
     assert.ok(!(st.ownShas ?? []).includes(revPrime), "R' is not recorded as this run's own");
@@ -517,6 +523,87 @@ try {
     assert.equal(git(C.bare, 'show', 'refs/heads/autodev/acme/c1-x:README.md'), '# widgets');
   });
 
+  await ok('pull --rebase fallback: a CLI-edited tracked .gitignore does not block the rebase when the remote changed it too', async () => {
+    const P = mkRepo();
+    fs.writeFileSync(path.join(P.seed, '.gitignore'), 'node_modules/\n');
+    git(P.seed, 'add', '-A'); git(P.seed, ...ID, 'commit', '-q', '-m', 'ignore');
+    git(P.seed, 'push', '-q', P.bare, 'main:main');
+    git(P.work, 'fetch', '-q', 'origin'); git(P.work, 'reset', '-q', '--hard', 'origin/main');
+    fs.mkdirSync(path.join(P.work, '.autodev'), { recursive: true });
+    fs.writeFileSync(path.join(P.work, '.autodev', 'fresh-clone'), '');
+    fs.appendFileSync(path.join(P.work, '.gitignore'), '.mcp.json\n');   // an older CLI's scaffold edit
+    await preparePrBranch(P.work, spec(P, { branch: 'autodev/acme/p1-x', pushOnPrepare: true }), { taskId: 'p1' });
+    // someone else changes .gitignore on the same branch meanwhile
+    const other = path.join(P.dir, 'other');
+    wireClone(other, P.repo);
+    git(other, 'fetch', '-q', 'origin'); git(other, 'checkout', '-q', '-b', 'autodev/acme/p1-x', 'origin/autodev/acme/p1-x');
+    fs.writeFileSync(path.join(other, '.gitignore'), 'node_modules/\ndist/\n');
+    git(other, 'add', '-A'); git(other, ...ID, 'commit', '-q', '-m', 'theirs'); git(other, 'push', '-q', 'origin', 'autodev/acme/p1-x');
+    fs.writeFileSync(path.join(P.work, 'mine.txt'), 'mine\n');
+    const res = await publishPr(P.work, spec(P, { branch: 'autodev/acme/p1-x' }), { taskId: 'p1', taskTitle: 'x' });
+    assert.equal(res.prError, undefined, res.prError);
+    const tree = git(P.bare, 'ls-tree', '--name-only', 'refs/heads/autodev/acme/p1-x').split('\n');
+    assert.ok(tree.includes('mine.txt'), 'rebased and pushed');
+    assert.equal(git(P.bare, 'show', 'refs/heads/autodev/acme/p1-x:.gitignore'), 'node_modules/\ndist/', 'CLI lines never committed');
+    const gi = fs.readFileSync(path.join(P.work, '.gitignore'), 'utf8').split('\n');
+    for (const l of ['node_modules/', 'dist/', '.mcp.json']) { assert.ok(gi.includes(l), `.gitignore keeps ${l}`); }
+    assert.equal(git(P.work, 'status', '--porcelain', '--untracked-files=no'), '', 'scaffold edit stays invisible');
+  });
+
+  await ok('restore: a tracked scaffold edit does not block switching back to a branch that changed that file', async () => {
+    const B = mkRepo({ trackTodo: true });
+    git(B.work, 'checkout', '-q', '-b', 'my-feature');
+    fs.writeFileSync(path.join(B.work, 'TODO.md'), '# TODO\n\n## Todo\n- [ ] feature work\n');
+    git(B.work, 'add', '-A'); git(B.work, ...ID, 'commit', '-q', '-m', 'feature todo');
+    const mine = '# TODO\n\n## Doing\n- [ ] my local edit\n';
+    fs.writeFileSync(path.join(B.work, 'TODO.md'), mine);
+    const st = await preparePrBranch(B.work, spec(B, { branch: 'autodev/acme/b1-x' }), { taskId: 'b1' });
+    assert.deepEqual(st.skipWorktree, ['TODO.md']);
+    fs.writeFileSync(path.join(B.work, 'b.txt'), 'b\n');
+    const logs = [];
+    const res = await publishPr(B.work, spec(B, { branch: 'autodev/acme/b1-x' }), { taskId: 'b1', taskTitle: 'x' }, { log: (m) => logs.push(m) });
+    assert.equal(res.prError, undefined, res.prError);
+    assert.ok(!logs.some((m) => /could not switch back/.test(m)), logs.join('\n'));
+    assert.equal(git(B.work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'my-feature', 'back on the pre-prepare branch');
+    assert.equal(fs.readFileSync(path.join(B.work, 'TODO.md'), 'utf8'), mine, 'the local TODO edit survives');
+    assert.equal(git(B.work, 'ls-files', '-v', 'TODO.md'), 'H TODO.md', 'skip-worktree cleared');
+    assert.deepEqual(git(B.work, 'show', '--name-only', '--format=', 'refs/heads/autodev/acme/b1-x').split('\n'), ['b.txt']);
+  });
+
+  await ok('fresh clone: CLI ignore entries go to .git/info/exclude; the tracked .gitignore is untouched', async () => {
+    const { ensureProjectIgnore, PROJECT_GITIGNORE_ENTRIES } = await import('../out/core/projectGitignore.js');
+    const X = mkRepo();
+    fs.writeFileSync(path.join(X.seed, '.gitignore'), 'node_modules/\n');
+    git(X.seed, 'add', '-A'); git(X.seed, ...ID, 'commit', '-q', '-m', 'ignore');
+    git(X.seed, 'push', '-q', X.bare, 'main:main');
+    git(X.work, 'fetch', '-q', 'origin'); git(X.work, 'reset', '-q', '--hard', 'origin/main');
+    fs.mkdirSync(path.join(X.work, '.autodev'), { recursive: true });
+    fs.writeFileSync(path.join(X.work, '.autodev', 'fresh-clone'), '');
+    const added = ensureProjectIgnore(X.work, 'gitignore');
+    assert.ok(added.length >= PROJECT_GITIGNORE_ENTRIES.length - 1, 'entries added');
+    assert.equal(fs.readFileSync(path.join(X.work, '.gitignore'), 'utf8'), 'node_modules/\n', 'tracked .gitignore untouched');
+    const ex = fs.readFileSync(path.join(X.work, '.git', 'info', 'exclude'), 'utf8').split('\n');
+    for (const e of ['.mcp.json', '.claude/', 'TODO.md', '.env']) { assert.ok(ex.includes(e), `exclude has ${e}`); }
+    fs.writeFileSync(path.join(X.work, '.mcp.json'), '{}');
+    fs.writeFileSync(path.join(X.work, 'TODO.md'), '# TODO\n');
+    fs.mkdirSync(path.join(X.work, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(X.work, '.claude', 'settings.json'), '{}');
+    assert.equal(git(X.work, 'status', '--porcelain'), '', 'scaffold ignored, .gitignore clean');
+    // still exclude after prepare consumed the marker (fresh-clone.used)
+    await preparePrBranch(X.work, spec(X, { branch: 'autodev/acme/x1-x' }), { taskId: 'x1' });
+    assert.ok(fs.existsSync(path.join(X.work, '.autodev', 'fresh-clone.used')));
+    ensureProjectIgnore(X.work, 'gitignore');
+    assert.equal(fs.readFileSync(path.join(X.work, '.gitignore'), 'utf8'), 'node_modules/\n', 'still untouched after prepare');
+    fs.writeFileSync(path.join(X.work, 'x.txt'), 'x\n');
+    const res = await publishPr(X.work, spec(X, { branch: 'autodev/acme/x1-x' }), { taskId: 'x1', taskTitle: 'x' });
+    assert.equal(res.prError, undefined, res.prError);
+    assert.deepEqual(git(X.work, 'show', '--name-only', '--format=', 'HEAD').split('\n'), ['x.txt']);
+    // a non-fresh repo keeps the historic .gitignore behaviour
+    const Y = mkRepo();
+    ensureProjectIgnore(Y.work, 'gitignore');
+    assert.match(fs.readFileSync(path.join(Y.work, '.gitignore'), 'utf8'), /^\.mcp\.json$/m);
+  });
+
   // ── review fixes: push target, resume, restore, default branch ─────────────
   await ok('M3: pushes go to the explicit github URL — an origin url/pushurl edit cannot redirect them', async () => {
     const P = mkRepo();
@@ -607,6 +694,7 @@ try {
       assert.match(turn.prompt, /PR mode/);
       assert.match(turn.prompt, /autodev\/acme\/aaa001-build-widget/);
       assert.match(turn.prompt, /Do NOT `git push`/);
+      assert.match(turn.prompt, /QA output \(screenshots[^\n]*under `\.autodev\/`/, 'QA output goes under .autodev/');
       const done = L.events('task_done', T)[0].p;
       assert.equal(done.prError, undefined, done.prError);
       assert.equal(done.pr.number, 1); assert.equal(done.pr.created, true);

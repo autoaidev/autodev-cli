@@ -20,6 +20,7 @@ import {
 import { writeFileSecure } from '../core/secureFile';
 import { maskSettings, maskSettingValueRaw, redactUrl } from '../core/redactSecrets';
 import { installGimpPlugin, type GimpInstallResult } from '../core/gimpPluginInstall';
+import { runMcpDoctor, repairMcpDoctor, formatMcpDoctorReport, McpDoctorError, type DoctorReport } from '../mcpDoctor';
 
 // Names autodev treats as built-in MCP servers (toggled via disabledBuiltinMcp,
 // not via an enabled:false entry in .mcp.json).
@@ -749,6 +750,35 @@ export function mcpCommand(program: Command): void {
       log.success(`Fetched a free demo key for ${remote.name} (${maskKey(demo.key)}, ~${demo.ttlHours ?? 24}h).`);
       log.plain(`  Enable it with:  autodev mcp add ${id} --demo-key`);
       log.gray(`  (or paste this key into the app/extension SyntheticMem field; register at ${remote.registerUrl} to keep memories permanently)`);
+    });
+
+  // autodev mcp doctor [path] [--json] [--repair] [--timeout <sec>] [--no-start-probe]
+  cmd
+    .command('doctor [path]')
+    .description('Check that this workspace\'s AutoDev and npx MCP entries will start: what npx really runs (an incomplete or stale npx copy, an old global autodev), the CLI version their arguments need, node/npx, how long each server takes to start, and Claude Code\'s own connect timeouts. Exit code 1 when something is broken')
+    .option('--json', 'Output the report as JSON (secrets masked; the shape the app + extension consume)')
+    .option('--repair', 'Delete incomplete autodev-cli installs in your own npx cache (only those), then check again. Never touches global installs or MCP configs')
+    .option('--timeout <sec>', 'Per-probe timeout in seconds (default 60)')
+    .option('--no-start-probe', 'Skip timing how long each npx server takes to answer the MCP handshake')
+    .action(async (p: string | undefined, opts: { json?: boolean; repair?: boolean; timeout?: string; startProbe?: boolean }) => {
+      const root = resolveRoot(p);
+      const sec = opts.timeout !== undefined ? Number(opts.timeout) : undefined;
+      if (sec !== undefined && !(Number.isFinite(sec) && sec > 0)) {
+        log.error(`--timeout expects a number of seconds (got "${opts.timeout}").`);
+        process.exit(1);
+      }
+      const o = { timeoutMs: sec ? Math.round(sec * 1000) : undefined, startProbe: opts.startProbe !== false };
+      let report: DoctorReport;
+      try {
+        report = opts.repair ? await repairMcpDoctor(root, o) : await runMcpDoctor(root, o);
+      } catch (e) {
+        const msg = e instanceof McpDoctorError ? e.message : `mcp doctor failed: ${(e as Error)?.message ?? e}`;
+        if (opts.json) { process.stdout.write(JSON.stringify({ error: msg }) + '\n'); } else { log.error(msg); }
+        process.exit(1);
+        return;
+      }
+      process.stdout.write(opts.json ? JSON.stringify(report, null, 2) + '\n' : formatMcpDoctorReport(report));
+      process.exitCode = report.status === 'error' ? 1 : 0;
     });
 
   // autodev mcp gimp-install-plugin [dir]

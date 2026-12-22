@@ -10,7 +10,7 @@ Unless noted, `[path]` is the workspace directory and defaults to the current di
 - Workspace: [`init`](#autodev-init-path) · [`start`](#autodev-start-path) · [`pr`](#autodev-pr-preparepublishstatus-path) · [`status`](#autodev-status-path) · [`config`](#autodev-config-path) · [`tail-output`](#autodev-tail-output-path)
 - Office: [`login`](#autodev-login) · [`office`](#autodev-office-slug) · [`connect`](#autodev-connect-path) · [`mcp-operate`](#autodev-mcp-operate-path) · [`deprovision`](#autodev-deprovision-path)
 - Runners and models: [`providers`](#autodev-providers) · [`defaults`](#autodev-defaults) · [`models`](#autodev-models)
-- MCP: [`mcp list|add|remove|resync|enable|disable|catalog|demo-key|gimp-install-plugin|detect`](#autodev-mcp)
+- MCP: [`mcp list|add|remove|resync|enable|disable|catalog|demo-key|gimp-install-plugin|detect|doctor`](#autodev-mcp)
 - Sessions: [`sessions`](#autodev-sessions-path) · [`session-show`](#autodev-session-show-id) · [`resume`](#autodev-resume-sessionid-path)
 - Backup: [`export`](#autodev-export-path) · [`import`](#autodev-import-zipfile-destpath)
 - IDE: [`up`](#autodev-up-path) · [`launch`](#autodev-launch-path)
@@ -498,6 +498,7 @@ synced to all provider configs. Details in [mcp.md](mcp.md).
 | `demo-key [--json] [--server <id>]` | Fetch a free 24-hour demo key (default server `syntheticmem`). Writes nothing |
 | `gimp-install-plugin [dir]` | Install the GIMP 3.x MCP plugin + client into a GIMP config dir (default: newest `3.*`). It doesn't start the plugin; see [mcp.md](mcp.md#creative-apps-blender-gimp) |
 | `detect [path] [--json] [--enable blender\|gimp] [--gimp-client <path>]` | Detect Blender/GIMP; `--enable` writes and syncs their MCP server |
+| `doctor [path] [--json] [--repair] [--timeout <sec>] [--no-start-probe]` | Check that the AutoDev and npx MCP entries will start: what npx really runs (an incomplete npx copy, an old global `autodev`), the CLI version their arguments need, node/npx, start times, Claude Code's connect timeouts. `--repair` deletes only incomplete autodev-cli installs in your npx cache. Exit 1 when something is broken; see [mcp.md](mcp.md#checking-that-the-servers-start-autodev-mcp-doctor) |
 
 `mcp add` flags:
 

@@ -252,6 +252,8 @@ export class AcpSession {
   private readonly _mcpServers: unknown[];
 
   private child: child_process.ChildProcess | null = null;
+  /** Children whose exit/error already tore the session down (error+exit both fire). */
+  private readonly _finalized = new WeakSet<child_process.ChildProcess>();
   private buf = '';
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
@@ -658,16 +660,30 @@ export class AcpSession {
     this._droppedChars = 0;
     this.earlyStderr = '';
     child.stdout?.setEncoding('utf8');
+    child.stdin?.on('error', () => { /* EPIPE after a failed spawn — teardown is the 'error'/'exit' handler */ });
     child.stdout?.on('data', (chunk: string) => this._onStdout(chunk));
     child.stderr?.on('data', (chunk: Buffer) => {
       const s = chunk.toString();
       if (this.earlyStderr.length < 4000) { this.earlyStderr += s; }
     });
+    let spawned = false;
+    child.on('spawn', () => { spawned = true; });
     child.on('exit', (code, sig) => this._onExit(code, sig, child));
-    child.on('error', (err) => this.hooks.log(`ACP: child error: ${err.message}`));
+    // A failed spawn emits 'error' and often never 'exit' ('spawn' does not fire).
+    // Leaving the child in place made initialize sit until the 120s request timeout.
+    // An 'error' after a successful spawn (kill/send) is only logged — 'exit' still
+    // owns teardown, so a live process is not orphaned by a late error.
+    child.on('error', (err) => {
+      this.hooks.log(`ACP: child error: ${err.message}`);
+      if (!spawned) { this._onExit(null, null, child); }
+    });
   }
 
   private _onExit(code: number | null, sig: NodeJS.Signals | null, which?: child_process.ChildProcess): void {
+    if (which) {
+      if (this._finalized.has(which)) { return; }
+      this._finalized.add(which);
+    }
     // A STALE exit: this process was already replaced (close() + respawn, e.g. the
     // cancel SIGKILL+restart path) — its late exit must not tear down the new child.
     if (which && this.child && this.child !== which) {

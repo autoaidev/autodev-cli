@@ -200,6 +200,94 @@ export function isRemovableAutodevInstall(install: NpxInstall, npmCache: string,
   return names.length === 1 && names[0] === 'autodev-cli';
 }
 
+/**
+ * A plain registry spec of autodev-cli — `autodev-cli`, `autodev-cli@latest`,
+ * `autodev-cli@1.10.20`, `autodev-cli@^1.9` — the only npx form AutoDev writes.
+ * Not a git / tarball / file / alias spec (those can carry anything, credentials too).
+ */
+export function isRegistryAutodevSpec(spec: string): boolean {
+  if (npmSpecName(spec) !== 'autodev-cli') { return false; }
+  const range = npmSpecRange(spec);
+  return range === '' || /^[A-Za-z0-9.^~<>=*| -]+$/.test(range);
+}
+
+/** How long an incomplete install counts as "npx is still writing it". */
+export const INSTALL_BUSY_MS = 10 * 60_000;
+
+/** The newest mtime in an `_npx/<hash>` folder (the folder, its package files, two levels of node_modules; capped). */
+export function newestMtime(dir: string, cap = 600): number {
+  let newest = 0;
+  let n = 0;
+  const look = (p: string): fs.Stats | null => {
+    if (n++ > cap) { return null; }
+    try { const st = fs.lstatSync(p); if (st.mtimeMs > newest) { newest = st.mtimeMs; } return st; } catch { return null; }
+  };
+  look(dir);
+  look(path.join(dir, 'package.json'));
+  look(path.join(dir, 'package-lock.json'));
+  const nm = path.join(dir, 'node_modules');
+  if (!look(nm)?.isDirectory()) { return newest; }
+  look(path.join(nm, '.package-lock.json'));
+  let names: string[] = [];
+  try { names = fs.readdirSync(nm); } catch { return newest; }
+  for (const name of names) {
+    if (n > cap) { break; }
+    const p = path.join(nm, name);
+    const st = look(p);
+    if (!st?.isDirectory()) { continue; }
+    let inner: string[] = [];
+    try { inner = fs.readdirSync(p); } catch { continue; }
+    for (const i of inner.slice(0, 40)) { if (n > cap) { break; } look(path.join(p, i)); }
+  }
+  return newest;
+}
+
+/**
+ * Live processes that use `dir` (Linux /proc: cwd, argv or an open file inside it) —
+ * an npx still installing there, or a server started from it. Other systems: [].
+ */
+export function processesUsing(dir: string, procRoot = '/proc', platform: NodeJS.Platform = process.platform): number[] {
+  if (platform !== 'linux') { return []; }
+  let real = dir;
+  try { real = fs.realpathSync(dir); } catch { /* as given */ }
+  const inside = (p: string): boolean => p === real || p.startsWith(real + path.sep) || p === dir || p.startsWith(dir + path.sep);
+  const out: number[] = [];
+  let pids: string[] = [];
+  try { pids = fs.readdirSync(procRoot).filter((d) => /^\d+$/.test(d)); } catch { return []; }
+  for (const pid of pids) {
+    if (Number(pid) === process.pid) { continue; }
+    const base = path.join(procRoot, pid);
+    let argv: string[] = [];
+    try { argv = fs.readFileSync(path.join(base, 'cmdline'), 'utf8').split('\0').filter(Boolean); } catch { continue; }
+    if (argv.some((a) => a.includes(real) || a.includes(dir))) { out.push(Number(pid)); continue; }
+    try { if (inside(fs.readlinkSync(path.join(base, 'cwd')))) { out.push(Number(pid)); continue; } } catch { /* not ours to read */ }
+    // Open files only for npm/npx themselves (an installing npm holds files there).
+    if (!argv.some((a) => /(^|[\\/])(npm|npx)(\.cmd|\.exe)?$|npm-cli\.js|npx-cli\.js/.test(a))) { continue; }
+    let fds: string[] = [];
+    try { fds = fs.readdirSync(path.join(base, 'fd')); } catch { continue; }
+    for (const fd of fds.slice(0, 400)) {
+      try { if (inside(fs.readlinkSync(path.join(base, 'fd', fd)))) { out.push(Number(pid)); break; } } catch { /* closed */ }
+    }
+  }
+  return out;
+}
+
+export interface InstallActivity {
+  /** Newest change inside the install (ms since epoch; 0 = unknown). */
+  changedAt: number;
+  /** Changed within INSTALL_BUSY_MS, or a live process uses it. */
+  busy: boolean;
+  pids: number[];
+}
+
+/** Is npx (or something) still working in this install? */
+export function installActivity(dir: string, now = Date.now(), platform: NodeJS.Platform = process.platform): InstallActivity {
+  const changedAt = newestMtime(dir);
+  if (changedAt > 0 && now - changedAt < INSTALL_BUSY_MS) { return { changedAt, busy: true, pids: [] }; }
+  const pids = processesUsing(dir, '/proc', platform);
+  return { changedAt, busy: pids.length > 0, pids };
+}
+
 /** The npm cache folder: `npm_config_cache` if set, else `npm config get cache`, else npm's default. */
 export function defaultNpmCache(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, home: string): string {
   if (platform === 'win32') {

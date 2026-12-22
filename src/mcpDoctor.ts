@@ -2,32 +2,43 @@
 // Public entry point: `require('autodev-cli/mcp-doctor')` (package.json
 // "exports" subpath), also `autodev mcp doctor [--json] [--repair] [path]`.
 //
-// Checks that the AutoDev MCP entries of a workspace (and every `npx` entry next
+// Checks that the AutoDev MCP entries of a workspace (and the `npx` entries next
 // to them) will really start:
 //   - what `npx … autodev-cli@<spec>` runs: npx's own install of it under
 //     `<npm cache>/_npx/<hash>/` (broken = a partial install; npx then silently
-//     runs whatever `autodev` is on PATH), or a stale copy;
+//     runs whatever `autodev` is on PATH), or a stale copy — read from the files,
+//     npx itself is never run for an AutoDev entry;
 //   - an older global `autodev` on PATH that npx falls back to;
-//   - the entry's launcher with `--version`, compared with the CLI version its
-//     arguments need (MIN_CLI_VERSIONS);
+//   - the CLI version the entry's `mcp-operate` arguments need (MIN_CLI_VERSIONS);
 //   - node / npx on PATH;
-//   - how long each npx server takes to answer `initialize`, and what Claude
-//     Code itself logged about starting them (CONNECT_TIMEOUT) and its timeout.
-// `--repair` deletes ONLY incomplete autodev-cli installs inside the user's own
-// npx cache, then checks again. It never touches a global install (it prints the
-// command for that) and never edits an MCP config.
+//   - what Claude Code logged about starting the servers (CONNECT_TIMEOUT) and the
+//     connect timeout it uses.
 //
-// Nothing secret is printed: commands are shown masked (`--key ***`), entry env
-// values are passed to the probes but never echoed, and any text a probe prints
-// is scrubbed. AutoDev's own office bridge (`mcp-operate`) is never started as a
-// probe — a second bridge takes the workspace's office connection over from the
-// running one — so its start time is measured with `--version` instead.
+// What it runs — nothing from the folder's config unless it is a launcher AutoDev
+// itself writes, and never anything that resolves inside the folder:
+//   - versionProbe (default on): AutoDev's own CLI with `--version` — npx's
+//     installed copy (run with node directly, so nothing is downloaded), the
+//     `autodev` on PATH, the app's ~/.autodev/bin/autodev, or `node <autodev-cli>`;
+//   - probeThirdParty (default OFF, `--probe-third-party`): start each other npx
+//     server once to time its MCP `initialize`. That runs third-party code.
+//   - never `mcp-operate`: a second bridge takes the folder's office connection
+//     over from the running one for good.
+// Probes run from an empty temp folder (a repo-local node_modules can't answer for
+// them), are killed with their whole tree when done, on the doctor's exit and via
+// killMcpDoctorProbes(), and the whole run has a deadline.
+//
+// `--repair` deletes ONLY incomplete autodev-cli installs inside the user's own npx
+// cache, never one npx may still be writing (changed in the last 10 minutes, or in
+// use by a live process), then checks again. Never a global install, never an MCP
+// config. Nothing secret is printed: commands, package specs and every report
+// string are masked/scrubbed.
 //
 // Stable contract (MCP_DOCTOR_API): the names exported here and the JSON shape of
 // DoctorReport; the CLI internals behind them may move.
 // ---------------------------------------------------------------------------
 
 import { spawn } from 'child_process';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -35,14 +46,14 @@ import { CLI_VERSION } from './version';
 import { runsAutodev } from './core/projectMcp';
 import { loadWorkspaceMcpEntries, type StdioMcpEntry } from './core/mcpConfigFiles';
 import {
-  defaultNpmCache, inspectNpxInstall, isRemovableAutodevInstall, listNpxInstalls,
-  npmSpecName, npmSpecRange, npxCacheHash, parseNpxArgs, type NpxCall, type NpxInstall,
+  defaultNpmCache, inspectNpxInstall, installActivity, isRegistryAutodevSpec, isRemovableAutodevInstall,
+  listNpxInstalls, npmSpecName, npmSpecRange, npxCacheHash, parseNpxArgs, type NpxCall, type NpxInstall,
 } from './core/npxCache';
 import {
   claudeMcpTimeout, claudePathKey, readClaudeMcpLogs, RECOMMENDED_MCP_TIMEOUT_MS,
   type ClaudeMcpLogSummary, type ClaudeMcpTimeout,
 } from './core/claudeMcpLogs';
-import { maskSettingValueRaw, redactSecrets, redactUrl } from './core/redactSecrets';
+import { isSecretKey, maskSettingValueRaw, redactSecrets, redactUrl } from './core/redactSecrets';
 import { killProcessTree } from './core/killProcessTree';
 
 /** Bumped only on a breaking change to this module's exports or the report shape. */
@@ -87,7 +98,7 @@ export interface DoctorFinding {
 }
 
 export interface DoctorStart {
-  /** `initialize` = time to answer the MCP handshake; `version` = time to print `--version` (AutoDev's bridge). */
+  /** `initialize` = time to answer the MCP handshake (third-party, opt-in); `version` = AutoDev's CLI printing `--version`. */
   probe: 'initialize' | 'version';
   ms: number | null;
   result: 'ok' | 'timeout' | 'failed' | 'skipped';
@@ -98,17 +109,20 @@ export interface DoctorEntry {
   /** Config files (workspace-relative) that carry this exact entry. */
   files: string[];
   clients: string[];
+  /** `autodev` = a launcher AutoDev writes; `npx` = any other npx server. */
   kind: 'autodev' | 'npx';
+  /** AutoDev entries: how the CLI is launched. */
+  launcher?: 'npx' | 'path' | 'shim' | 'node';
   /** The command line, secrets masked. */
   command: string;
-  /** The npx package spec, e.g. `autodev-cli@latest`. */
+  /** The npx package spec (masked), e.g. `autodev-cli@latest`. */
   package?: string;
-  /** AutoDev entries: the CLI version their arguments need. */
+  /** AutoDev entries: the CLI version their `mcp-operate` arguments need. */
   needs?: { version: string; because: string[] };
-  /** AutoDev entries: what `--version` printed, and where that CLI came from. */
+  /** AutoDev entries: the CLI it runs, and where that comes from. */
   runs?: { version: string | null; from: string | null };
-  /** npx entries: npx's install for this exact spec. */
-  npxCache?: { dir: string; state: 'ok' | 'broken' | 'absent'; version: string | null; missing: string[]; repairable: boolean };
+  /** npx entries: npx's install for this exact spec. `inProgress`: npx is still writing it. */
+  npxCache?: { dir: string; state: 'ok' | 'broken' | 'absent'; version: string | null; missing: string[]; repairable: boolean; inProgress: boolean };
   start?: DoctorStart;
   /** What Claude Code logged about starting this server here. */
   claude?: ClaudeMcpLogSummary;
@@ -129,14 +143,19 @@ export interface DoctorReport {
   /** The `autodev` a bare name resolves to on PATH (npx's fallback). */
   autodevOnPath: { path: string; version: string | null; writable: boolean } | null;
   /** Every npx install of autodev-cli; `stale` = older than these entries need. */
-  npxInstalls: Array<NpxInstall & { repairable: boolean; stale: boolean }>;
+  npxInstalls: Array<NpxInstall & { repairable: boolean; stale: boolean; inProgress: boolean }>;
   claude: { timeout: ClaudeMcpTimeout; logs: ClaudeMcpLogSummary[] };
   entries: DoctorEntry[];
   /** Findings not tied to one entry (node, npx, the global autodev, Claude's timeout). */
   findings: DoctorFinding[];
-  skipped: { remote: number; other: number; unreadable: Array<{ rel: string; error: string }> };
+  /** Not checked: remote entries, other commands (uvx, …), and commands that only mention AutoDev (never run). */
+  skipped: { remote: number; other: number; notOurs: number; unreadable: Array<{ rel: string; error: string }> };
+  /** The run hit its deadline; some probes were skipped. */
+  deadlineHit?: boolean;
   /** After `--repair`: the npx folders that were deleted. */
   repaired?: string[];
+  /** After `--repair`: folders left alone because npx may still be writing them. */
+  repairSkipped?: Array<{ dir: string; reason: string }>;
 }
 
 export interface DoctorOptions {
@@ -146,12 +165,14 @@ export interface DoctorOptions {
   platform?: NodeJS.Platform;
   /** npm cache folder (default: npm_config_cache, then `npm config get cache`). */
   npmCache?: string;
-  /** Per-probe timeout in ms (default 60000). */
+  /** Per-probe timeout in ms (default 30000). */
   timeoutMs?: number;
-  /** Spawn each AutoDev entry's launcher with `--version` (default true). */
+  /** The whole run, in ms (default 120000); probes after it are skipped. */
+  deadlineMs?: number;
+  /** Run AutoDev's own CLI (only launchers AutoDev writes) with `--version` (default true). Off = read files only. */
   versionProbe?: boolean;
-  /** Time each npx server's `initialize` (default true). */
-  startProbe?: boolean;
+  /** Start each third-party npx server once to time its MCP handshake (default false — that runs their code). */
+  probeThirdParty?: boolean;
   /** For tests: "now" in ms. */
   now?: number;
 }
@@ -171,14 +192,13 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-/** The newest `since` among the MIN_CLI_VERSIONS args in `cliArgs` (null: none known). */
+/** The CLI version `mcp-operate <args>` needs (null: not an mcp-operate call). */
 export function requiredCliVersion(cliArgs: readonly string[]): { version: string; because: string[] } | null {
+  if (cliArgs[0] !== 'mcp-operate') { return null; }
   let version: string | null = null;
   const because: string[] = [];
   for (const { arg, since } of MIN_CLI_VERSIONS) {
-    const used = arg.startsWith('-')
-      ? cliArgs.some((a) => a === arg || a.startsWith(arg + '='))
-      : cliArgs[0] === arg;
+    const used = arg === 'mcp-operate' || cliArgs.slice(1).some((a) => a === arg || a.startsWith(arg + '='));
     if (!used) { continue; }
     because.push(arg);
     if (!version || compareVersions(since, version) > 0) { version = since; }
@@ -221,6 +241,16 @@ export function whichOnPath(bin: string, env: NodeJS.ProcessEnv, platform: NodeJ
   return null;
 }
 
+/** Is `p` the folder `root` or inside it (also through symlinks)? */
+function insideDir(p: string, root: string): boolean {
+  const real = (x: string): string => { try { return fs.realpathSync(x); } catch { return path.resolve(x); } };
+  for (const [a, b] of [[path.resolve(p), path.resolve(root)], [real(p), real(root)]] as const) {
+    const r = path.relative(b, a);
+    if (r === '' || (!r.startsWith('..') && !path.isAbsolute(r))) { return true; }
+  }
+  return false;
+}
+
 function parseVersion(text: string): string | null {
   for (const line of text.split(/\r?\n/)) {
     const m = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(line.trim());
@@ -229,23 +259,56 @@ function parseVersion(text: string): string | null {
   return null;
 }
 
-const SECRETISH = /(?:agt_|pat_|sk-)[A-Za-z0-9._-]{6,}|Bearer\s+\S+/i;
-
-/** Values in an entry that must never be printed: env values, and args that are or follow a secret. */
-function entrySecrets(e: StdioMcpEntry): string[] {
-  const out: string[] = [];
-  for (const v of Object.values(e.env)) { if (v && v.length >= 4) { out.push(v); } }
-  const masked = maskSettingValueRaw('args', e.args) as unknown[];
-  e.args.forEach((a, i) => { if (masked[i] !== a || SECRETISH.test(a)) { out.push(a); const eq = a.indexOf('='); if (eq > 0) { out.push(a.slice(eq + 1)); } } });
-  return out.filter((s) => s.length >= 4);
+function readPkg(dir: string): { name?: string; version?: string; bin?: unknown } | null {
+  try { return JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')) as { name?: string; version?: string; bin?: unknown }; } catch { return null; }
 }
 
+/** A path for the shell, single-quoted (POSIX) or double-quoted (Windows cmd). */
+function shellQuote(p: string, platform: NodeJS.Platform): string {
+  return platform === 'win32' ? `"${p}"` : `'${p.replace(/'/g, `'\\''`)}'`;
+}
+
+const SECRETISH = /(?:agt_|pat_|sk-)[A-Za-z0-9._-]{6,}|Bearer\s+\S+/i;
+const SECRETISH_G = /(?:agt_|pat_|sk-)[A-Za-z0-9._-]{6,}|Bearer\s+\S+/gi;
 const TOKEN_SHAPE = /\b(agt_|pat_)[A-Za-z0-9._-]{6,}/g;
+const URL_USERINFO = /:\/\/([^/\s@]+)@/g;
+
+/** Values in an entry that must never be printed: secret env values, secret args, URL credentials. */
+function entrySecrets(e: StdioMcpEntry): string[] {
+  const out: string[] = [];
+  for (const [k, v] of Object.entries(e.env)) {
+    if (!v) { continue; }
+    const opaque = v.length >= 20 && !/\s/.test(v) && !/^([\\/~.]|[A-Za-z]:[\\/])/.test(v);
+    if (isSecretKey(k) || SECRETISH.test(v) || opaque) { out.push(v); }
+  }
+  const masked = maskSettingValueRaw('args', e.args) as unknown[];
+  e.args.forEach((a, i) => {
+    // The value of a secret flag (`--key X`, `--token=X`): all of it.
+    const m = masked[i];
+    if (m === '***' || (typeof m === 'string' && /^--?[A-Za-z0-9_-]+=\*\*\*$/.test(m))) { out.push(a); const eq = a.indexOf('='); if (eq > 0) { out.push(a.slice(eq + 1)); } }
+    // Inside any other arg: token shapes and URL credentials only (the rest stays readable).
+    for (const t of a.match(SECRETISH_G) ?? []) { out.push(t); out.push(t.replace(/^Bearer\s+/i, '')); }
+    for (const u of a.matchAll(URL_USERINFO)) { out.push(u[1]!); const c = u[1]!.indexOf(':'); if (c >= 0) { out.push(u[1]!.slice(c + 1)); } }
+  });
+  return out.filter((s) => s.length >= 4);
+}
 
 function scrub(text: string, secrets: readonly string[]): string {
   let out = text;
   for (const s of [...new Set(secrets)].sort((a, b) => b.length - a.length)) { out = out.split(s).join('***'); }
   return redactSecrets(redactUrl(out)).replace(TOKEN_SHAPE, '$1***');
+}
+
+/** Every string in `v` scrubbed (keys kept). */
+function scrubDeep<T>(v: T, secrets: readonly string[]): T {
+  if (typeof v === 'string') { return scrub(v, secrets) as unknown as T; }
+  if (Array.isArray(v)) { return v.map((x) => scrubDeep(x, secrets)) as unknown as T; }
+  if (v && typeof v === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, x] of Object.entries(v as Record<string, unknown>)) { out[k] = scrubDeep(x, secrets); }
+    return out as T;
+  }
+  return v;
 }
 
 /** The command line for display, with secrets masked. */
@@ -259,14 +322,27 @@ export function maskedCommandLine(command: string, args: readonly string[]): str
 
 interface ProbeResult { code: number | null; stdout: string; stderr: string; ms: number; timedOut: boolean; spawnError?: string; answered?: unknown }
 
+/** Probe process trees still running (killed by killMcpDoctorProbes / on exit). */
+const liveProbes = new Set<number>();
+
+/** Kill every probe the doctor still has running (call it on your own shutdown). */
+export function killMcpDoctorProbes(): void {
+  for (const pid of [...liveProbes]) {
+    try { killProcessTree(pid); } catch { /* best effort */ }
+    liveProbes.delete(pid);
+  }
+}
+
 function quoteWin(a: string): string { return /^[A-Za-z0-9_\-.:\\/@=]+$/.test(a) ? a : `"${a.replace(/"/g, '""')}"`; }
 
 /**
  * Run `argv` once with a timeout and reap its whole tree. With `stdinLine` the
  * line is written to its stdin and the probe ends at the first stdout JSON-RPC
- * line whose id is `answerId` (an MCP initialize handshake).
+ * line whose id is `answerId` (an MCP initialize handshake). `graceMs`: on a
+ * timeout, SIGTERM first and SIGKILL only after that long (an npx that is
+ * installing gets to stop cleanly).
  */
-function runProbe(argv: string[], o: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number; platform: NodeJS.Platform; stdinLine?: string; answerId?: string }): Promise<ProbeResult> {
+function runProbe(argv: string[], o: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number; platform: NodeJS.Platform; stdinLine?: string; answerId?: string; graceMs?: number }): Promise<ProbeResult> {
   return new Promise((resolve) => {
     const t0 = Date.now();
     const win = o.platform === 'win32';
@@ -281,19 +357,29 @@ function runProbe(argv: string[], o: { cwd: string; env: NodeJS.ProcessEnv; time
       resolve({ code: null, stdout: '', stderr: '', ms: Date.now() - t0, timedOut: false, spawnError: (e as Error).message });
       return;
     }
+    const pid = child.pid;
+    if (pid) { liveProbes.add(pid); }
     let stdout = '';
     let stderr = '';
     let settled = false;
-    const finish = (r: Omit<ProbeResult, 'stdout' | 'stderr' | 'ms'> & { ms?: number }): void => {
+    const reap = (): void => { if (pid) { try { killProcessTree(pid); } catch { /* best effort */ } liveProbes.delete(pid); } };
+    const finish = (r: Omit<ProbeResult, 'stdout' | 'stderr' | 'ms'>): void => {
       if (settled) { return; }
       settled = true;
       clearTimeout(timer);
-      const ms = r.ms ?? Date.now() - t0;
+      const ms = Date.now() - t0;
       try { child.stdin?.end(); } catch { /* gone */ }
-      if (child.pid) { try { killProcessTree(child.pid); } catch { /* best effort */ } }
-      resolve({ ...r, ms, stdout, stderr });
+      const done = (): void => { reap(); resolve({ ...r, ms, stdout, stderr }); };
+      if (r.timedOut && o.graceMs && pid) {
+        try { killProcessTree(pid, { signal: 'SIGTERM' }); } catch { /* best effort */ }
+        let waited = false;
+        const g = setTimeout(() => { waited = true; done(); }, o.graceMs);
+        child.once('close', () => { if (!waited) { clearTimeout(g); done(); } });
+        return;
+      }
+      done();
     };
-    const timer = setTimeout(() => finish({ code: null, timedOut: true }), o.timeoutMs);
+    const timer = setTimeout(() => finish({ code: null, timedOut: true }), Math.max(1, o.timeoutMs));
     child.on('error', (e) => finish({ code: null, timedOut: false, spawnError: e.message }));
     child.on('close', (code) => finish({ code, timedOut: false }));
     child.stderr?.on('data', (b: Buffer) => { stderr = (stderr + b.toString('utf8')).slice(-16_384); });
@@ -331,30 +417,86 @@ interface Launch {
   npx: NpxCall | null;
   /** Arguments after the launcher (what the CLI / server receives). */
   cliArgs: string[];
-  /** argv that runs the same launcher with `--version`. */
-  versionArgv: string[];
 }
 
+const baseName = (s: string): string => path.basename(s).toLowerCase().replace(/\.(cmd|exe|bat)$/, '');
+
 function launchOf(command: string, args: string[]): Launch {
-  const base = (s: string): string => path.basename(s).toLowerCase().replace(/\.(cmd|exe|bat)$/, '');
   let wrapper: string[] = [];
   let runner = command;
   let runnerArgs = args;
-  if (base(command) === 'cmd' && /^\/[cs]$/i.test(args[0] ?? '')) {
+  if (baseName(command) === 'cmd' && /^\/[cs]$/i.test(args[0] ?? '')) {
     const ci = args.findIndex((a) => /^\/c$/i.test(a));
     if (ci >= 0 && args[ci + 1]) { wrapper = [command, ...args.slice(0, ci + 1)]; runner = args[ci + 1]!; runnerArgs = args.slice(ci + 2); }
   }
-  const b = base(runner);
+  const b = baseName(runner);
   let npx: NpxCall | null = null;
-  let prefix: string[] = [];
   let cliArgs = runnerArgs;
   if (b === 'npx') {
     npx = parseNpxArgs(runnerArgs);
-    if (npx) { prefix = npx.launcher; cliArgs = npx.rest; }
+    if (npx) { cliArgs = npx.rest; }
   } else if ((b === 'node' || b === 'nodejs') && /\.[cm]?js$/i.test(runnerArgs[0] ?? '')) {
-    prefix = [runnerArgs[0]!]; cliArgs = runnerArgs.slice(1);
+    cliArgs = runnerArgs.slice(1);
   }
-  return { wrapper, runner, runnerArgs, npx, cliArgs, versionArgv: [...wrapper, runner, ...prefix, '--version'] };
+  return { wrapper, runner, runnerArgs, npx, cliArgs };
+}
+
+/** How an AutoDev launcher we trust starts the CLI. */
+type Canon =
+  | { how: 'npx'; spec: string; hash: string }
+  | { how: 'path' | 'shim'; bin: string }
+  | { how: 'node'; node: string; script: string; pkgDir: string };
+
+/** The autodev-cli package folder above `script` (≤4 levels), or null. */
+function autodevPkgAbove(script: string): string | null {
+  let d = path.dirname(script);
+  for (let i = 0; i < 4; i++) {
+    if (readPkg(d)?.name === 'autodev-cli') { return d; }
+    const up = path.dirname(d);
+    if (up === d) { break; }
+    d = up;
+  }
+  return null;
+}
+
+/**
+ * Is this entry one of the launchers AutoDev writes? Only these are ever run (and
+ * only outside the workspace): `npx [-y] autodev-cli[@<registry spec>]` (also via
+ * `cmd /c`), a bare `autodev` on PATH, the app's ~/.autodev/bin/autodev, an absolute
+ * autodev bin of an autodev-cli package, or `node <autodev-cli>/…js`.
+ */
+function canonicalAutodev(l: Launch, ctx: Ctx): Canon | null {
+  if (l.npx) {
+    if (l.npx.packages.length !== 1 || !isRegistryAutodevSpec(l.npx.packages[0]!)) { return null; }
+    // With -p/--package the positional is the bin name: it must be AutoDev's.
+    const positional = l.npx.launcher[l.npx.launcher.length - 1];
+    if (positional !== l.npx.packages[0] && positional !== 'autodev') { return null; }
+    if (/[\\/]/.test(l.runner)) { return null; } // a path to some "npx": not the one AutoDev writes
+    return { how: 'npx', spec: l.npx.packages[0]!, hash: npxCacheHash(l.npx.packages) };
+  }
+  const b = baseName(l.runner);
+  if (b === 'autodev' && l.runnerArgs[0] !== undefined) {
+    if (!/[\\/]/.test(l.runner)) {
+      const bin = whichOnPath(l.runner, ctx.env, ctx.platform);
+      return bin && !insideDir(bin, ctx.root) ? { how: 'path', bin } : null;
+    }
+    if (!path.isAbsolute(l.runner) || insideDir(l.runner, ctx.root)) { return null; }
+    const shim = path.join(ctx.home, '.autodev', 'bin');
+    if (path.dirname(l.runner) === shim) { return { how: 'shim', bin: l.runner }; }
+    // An absolute autodev bin: only when it belongs to an autodev-cli package.
+    let target = l.runner;
+    try { target = fs.realpathSync(l.runner); } catch { return null; }
+    return autodevPkgAbove(target) ? { how: 'path', bin: l.runner } : null;
+  }
+  if ((b === 'node' || b === 'nodejs') && /\.[cm]?js$/i.test(l.runnerArgs[0] ?? '')) {
+    const script = l.runnerArgs[0]!;
+    if (!path.isAbsolute(script) || insideDir(script, ctx.root)) { return null; }
+    const node = /[\\/]/.test(l.runner) ? l.runner : whichOnPath(l.runner, ctx.env, ctx.platform);
+    if (!node || insideDir(node, ctx.root)) { return null; }
+    const pkgDir = autodevPkgAbove(script);
+    return pkgDir ? { how: 'node', node, script, pkgDir } : null;
+  }
+  return null;
 }
 
 // ── the check ──────────────────────────────────────────────────────────────
@@ -366,6 +508,17 @@ interface Ctx {
   platform: NodeJS.Platform;
   timeoutMs: number;
   now: number;
+  deadlineAt: number;
+  /** Empty temp folder the probes run in. */
+  neutral: string;
+  deadlineHit: boolean;
+}
+
+/** The time a probe may take now (null: past the deadline). */
+function budget(ctx: Ctx, want: number): number | null {
+  const left = ctx.deadlineAt - Date.now();
+  if (left < 500) { ctx.deadlineHit = true; return null; }
+  return Math.min(want, left);
 }
 
 async function npmCacheDir(ctx: Ctx, given?: string): Promise<string | null> {
@@ -373,18 +526,38 @@ async function npmCacheDir(ctx: Ctx, given?: string): Promise<string | null> {
   const fromEnv = ctx.env['npm_config_cache'] || ctx.env['NPM_CONFIG_CACHE'];
   if (fromEnv) { return fromEnv; }
   const npm = whichOnPath('npm', ctx.env, ctx.platform);
-  if (npm) {
-    const r = await runProbe([npm, 'config', 'get', 'cache'], { cwd: ctx.root, env: ctx.env, timeoutMs: Math.min(ctx.timeoutMs, 15_000), platform: ctx.platform });
+  const t = budget(ctx, Math.min(ctx.timeoutMs, 15_000));
+  if (npm && t && !insideDir(npm, ctx.root)) {
+    // From the workspace: its .npmrc may move the cache, as it does for the editor's npx.
+    const r = await runProbe([npm, 'config', 'get', 'cache'], { cwd: ctx.root, env: ctx.env, timeoutMs: t, platform: ctx.platform });
     const line = r.stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
     if (r.code === 0 && line && path.isAbsolute(line)) { return line; }
   }
   return defaultNpmCache(ctx.env, ctx.platform, ctx.home);
 }
 
+/** `<bin> --version` — never for a binary inside the workspace. */
 async function binVersion(ctx: Ctx, bin: string | null): Promise<string | null> {
-  if (!bin) { return null; }
-  const r = await runProbe([bin, '--version'], { cwd: ctx.root, env: ctx.env, timeoutMs: Math.min(ctx.timeoutMs, 15_000), platform: ctx.platform });
+  if (!bin || insideDir(bin, ctx.root)) { return null; }
+  const t = budget(ctx, Math.min(ctx.timeoutMs, 15_000));
+  if (!t) { return null; }
+  const r = await runProbe([bin, '--version'], { cwd: ctx.neutral, env: ctx.env, timeoutMs: t, platform: ctx.platform });
   return r.code === 0 ? parseVersion(r.stdout) : null;
+}
+
+/** The npm package version behind an `npx` (its npx-cli.js, or the Windows .cmd's node_modules/npm). */
+function npmVersionOf(npxBin: string): string | null {
+  const dirs: string[] = [];
+  try { dirs.push(path.dirname(fs.realpathSync(npxBin))); } catch { /* not resolvable */ }
+  dirs.push(path.join(path.dirname(npxBin), 'node_modules', 'npm', 'bin'));
+  for (let d of dirs) {
+    for (let i = 0; i < 3; i++) {
+      const pj = readPkg(d);
+      if (pj?.name === 'npm' && typeof pj.version === 'string') { return pj.version; }
+      d = path.dirname(d);
+    }
+  }
+  return null;
 }
 
 /** The autodev-cli package behind an `autodev` on PATH (npm's symlink, or the Windows .cmd shim's folder). */
@@ -393,22 +566,16 @@ function autodevPackageOf(bin: string): string | null {
   try { candidates.push(path.dirname(path.dirname(fs.realpathSync(bin)))); } catch { /* not resolvable */ }
   candidates.push(path.join(path.dirname(bin), 'node_modules', 'autodev-cli'));
   candidates.push(path.join(path.dirname(bin), '..', 'lib', 'node_modules', 'autodev-cli'));
-  for (const c of candidates) {
-    try {
-      const pj = JSON.parse(fs.readFileSync(path.join(c, 'package.json'), 'utf8')) as { name?: string };
-      if (pj.name === 'autodev-cli') { return c; }
-    } catch { /* next */ }
-  }
+  for (const c of candidates) { if (readPkg(c)?.name === 'autodev-cli') { return c; } }
   return null;
 }
 
-async function autodevOnPath(ctx: Ctx): Promise<DoctorReport['autodevOnPath']> {
+async function autodevOnPath(ctx: Ctx, versionProbe: boolean): Promise<DoctorReport['autodevOnPath']> {
   const bin = whichOnPath('autodev', ctx.env, ctx.platform);
   if (!bin) { return null; }
   const pkg = autodevPackageOf(bin);
-  let version: string | null = null;
-  if (pkg) { try { version = (JSON.parse(fs.readFileSync(path.join(pkg, 'package.json'), 'utf8')) as { version?: string }).version ?? null; } catch { /* spawn below */ } }
-  if (!version) { version = await binVersion(ctx, bin); }
+  let version: string | null = pkg ? readPkg(pkg)?.version ?? null : null;
+  if (!version && versionProbe) { version = await binVersion(ctx, bin); }
   let writable = false;
   try { fs.accessSync(pkg ?? path.dirname(bin), fs.constants.W_OK); writable = true; } catch { writable = false; }
   return { path: bin, version, writable };
@@ -431,12 +598,15 @@ function rel(ctx: Ctx, p: string): string {
 
 function secs(ms: number): string { return ms >= 10_000 ? `${Math.round(ms / 1000)}s` : `${(ms / 1000).toFixed(1)}s`; }
 
+const NPM_NAME = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
+
 function claudeTimeoutFix(timeout: ClaudeMcpTimeout, pkg?: string): string {
   const raise = timeout.effectiveMs < RECOMMENDED_MCP_TIMEOUT_MS
     ? `Give MCP servers longer to start: add "env": {"MCP_TIMEOUT": "${RECOMMENDED_MCP_TIMEOUT_MS}"} to ~/.claude/settings.json (your user settings — Claude Code ignores MCP_TIMEOUT in a project's .claude/settings files), then reload the window. `
     : '';
-  const bin = pkg && !/^autodev-cli\b/.test(pkg)
-    ? `Or install the server once (npm i -g ${npmSpecName(pkg)}) and point the entry at the installed command, so it starts without npx.`
+  const name = pkg ? npmSpecName(pkg) : '';
+  const bin = name && name !== 'autodev-cli' && NPM_NAME.test(name)
+    ? `Or install the server once (npm i -g ${name}) and point the entry at the installed command, so it starts without npx.`
     : 'Or start fewer copies at once (other MCP clients in the same window start their own).';
   return raise + bin;
 }
@@ -455,6 +625,11 @@ function claudeLogFinding(name: string, s: ClaudeMcpLogSummary, timeout: ClaudeM
   };
 }
 
+function ago(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return s < 120 ? `${s}s ago` : `${Math.round(s / 60)} min ago`;
+}
+
 interface Group { entry: StdioMcpEntry; files: string[]; clients: string[] }
 
 function groupEntries(entries: StdioMcpEntry[]): Group[] {
@@ -468,179 +643,248 @@ function groupEntries(entries: StdioMcpEntry[]): Group[] {
   return [...byKey.values()];
 }
 
-/** Run the check for one workspace. Never writes anything. */
+/** Run the check for one workspace. Never writes anything (outside its own temp folder). */
 export async function runMcpDoctor(workspace: string, opts: DoctorOptions = {}): Promise<DoctorReport> {
   if (typeof workspace !== 'string' || !workspace) { throw new McpDoctorError('no workspace folder given'); }
   const root = path.resolve(workspace);
   try { if (!fs.statSync(root).isDirectory()) { throw new Error('x'); } } catch { throw new McpDoctorError(`not a folder: ${root}`); }
-  const env = cleanEnv(opts.env ?? process.env);
-  const ctx: Ctx = {
-    root, env, home: opts.home ?? os.homedir(), platform: opts.platform ?? process.platform,
-    timeoutMs: opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : 60_000, now: opts.now ?? Date.now(),
-  };
+  const neutral = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mcp-doctor-'));
+  const onExit = (): void => killMcpDoctorProbes();
+  process.once('exit', onExit);
+  try {
+    const start = Date.now();
+    const ctx: Ctx = {
+      root, env: cleanEnv(opts.env ?? process.env), home: opts.home ?? os.homedir(), platform: opts.platform ?? process.platform,
+      timeoutMs: opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : 30_000, now: opts.now ?? Date.now(),
+      deadlineAt: start + (opts.deadlineMs && opts.deadlineMs > 0 ? opts.deadlineMs : 120_000), neutral, deadlineHit: false,
+    };
+    return await check(ctx, opts);
+  } finally {
+    process.removeListener('exit', onExit);
+    try { fs.rmSync(neutral, { recursive: true, force: true }); } catch { /* temp */ }
+  }
+}
+
+async function check(ctx: Ctx, opts: DoctorOptions): Promise<DoctorReport> {
+  const { root, env } = ctx;
   const versionProbe = opts.versionProbe !== false;
-  const startProbe = opts.startProbe !== false;
+  const probeThirdParty = opts.probeThirdParty === true;
   const findings: DoctorFinding[] = [];
 
   const loaded = loadWorkspaceMcpEntries(root);
   const groups = groupEntries(loaded.entries);
-  const mine = groups.filter((g) => runsAutodev(g.entry.command, g.entry.args) || !!launchOf(g.entry.command, g.entry.args).npx);
-  const other = groups.length - mine.length;
+  type Classified = { g: Group; l: Launch; canon: Canon | null };
+  const classified: Classified[] = groups.map((g) => { const l = launchOf(g.entry.command, g.entry.args); return { g, l, canon: canonicalAutodev(l, ctx) }; });
+  const mine = classified.filter((c) => c.canon || c.l.npx);
+  const notOurs = classified.filter((c) => !c.canon && !c.l.npx && runsAutodev(c.g.entry.command, c.g.entry.args)).length;
+  const other = classified.length - mine.length - notOurs;
+  const allSecrets = groups.flatMap((g) => entrySecrets(g.entry));
 
   const nodePath = whichOnPath('node', env, ctx.platform);
   const npxPath = whichOnPath('npx', env, ctx.platform);
   const nodeVersion = await binVersion(ctx, nodePath);
-  const npxVersion = await binVersion(ctx, npxPath);
+  // npx is npm's: read its version rather than start it.
+  const npxVersion = npxPath ? npmVersionOf(npxPath) : null;
   const npmCache = await npmCacheDir(ctx, opts.npmCache);
-  const global = await autodevOnPath(ctx);
+  const global = await autodevOnPath(ctx, versionProbe);
   const timeout = claudeMcpTimeout(root, { env, home: ctx.home, platform: ctx.platform });
-  const logs = readClaudeMcpLogs(root, { env, home: ctx.home, platform: ctx.platform, now: ctx.now });
+  const logs = await readClaudeMcpLogs(root, { env, home: ctx.home, platform: ctx.platform, now: ctx.now });
+  // The node the probes of AutoDev's CLI run with: PATH's, else this process's (a real node only).
+  const probeNode = nodePath && !insideDir(nodePath, root) ? nodePath : (!process.versions.electron ? process.execPath : null);
 
-  const needsNode = mine.some((g) => { const l = launchOf(g.entry.command, g.entry.args); return !!l.npx || /^node(js)?(\.exe)?$/i.test(path.basename(l.runner)); });
+  const needsNode = mine.some((c) => !!c.l.npx || c.canon?.how === 'node');
   if (needsNode && !nodePath) {
     findings.push({ status: 'error', reason: 'Node.js (`node`) is not on PATH, so the npx/node MCP servers here can\'t start.', fix: `Install Node.js ${MIN_NODE_MAJOR} or newer (it includes npx), then restart the editor.` });
   } else if (needsNode && nodeVersion && Number(nodeVersion.split('.')[0]) < MIN_NODE_MAJOR) {
     findings.push({ status: 'error', reason: `Node.js ${nodeVersion} on PATH is too old (AutoDev needs ${MIN_NODE_MAJOR} or newer).`, fix: `Install Node.js ${MIN_NODE_MAJOR} or newer, then restart the editor.` });
   }
-  if (mine.some((g) => !!launchOf(g.entry.command, g.entry.args).npx) && !npxPath && nodePath) {
+  if (mine.some((c) => !!c.l.npx) && !npxPath && nodePath) {
     findings.push({ status: 'error', reason: '`npx` is not on PATH, so the npx MCP servers here can\'t start.', fix: 'Reinstall Node.js (npx ships with npm), then restart the editor.' });
   }
 
   const entries: DoctorEntry[] = [];
-  const autodevHashes: string[] = [];
-  const versionCache = new Map<string, ProbeResult>();
+  const autodevHashes = mine.filter((c) => c.canon?.how === 'npx').map((c) => (c.canon as { hash: string }).hash);
+  const probeCache = new Map<string, ProbeResult>();
   let maxNeeded: string | null = null;
 
-  for (const g of mine) {
+  // Is npx still writing an install? (Reads /proc on Linux: once per folder per run.)
+  const activityMemo = new Map<string, { busy: boolean; changedAt: number }>();
+  const activity = (dir: string): { busy: boolean; changedAt: number } => {
+    let a = activityMemo.get(dir);
+    if (!a) { const x = installActivity(dir, Date.now(), ctx.platform); a = { busy: x.busy, changedAt: x.changedAt }; activityMemo.set(dir, a); }
+    return a;
+  };
+
+  // A project-local autodev-cli: npx started from this folder (as an editor does) may use it.
+  const localPkg = readPkg(path.join(root, 'node_modules', 'autodev-cli'));
+
+  for (const { g, l, canon } of mine) {
     const e = g.entry;
     const secrets = entrySecrets(e);
-    const l = launchOf(e.command, e.args);
-    const isAutodev = runsAutodev(e.command, e.args);
     const probeEnv: NodeJS.ProcessEnv = { ...env, ...e.env };
     const envKey = JSON.stringify(Object.entries(e.env).sort());
     const out: DoctorEntry = {
-      name: e.name, files: g.files, clients: g.clients, kind: isAutodev ? 'autodev' : 'npx',
+      name: e.name, files: g.files, clients: g.clients, kind: canon ? 'autodev' : 'npx',
+      ...(canon ? { launcher: canon.how } : {}),
       command: maskedCommandLine(e.command, e.args), status: 'ok', findings: [],
     };
-    const spec = l.npx?.packages.find((p) => npmSpecName(p) === 'autodev-cli') ?? l.npx?.packages[0];
-    if (spec) { out.package = spec; }
-    const pkgName = spec ? npmSpecName(spec) : null;
+    const spec = canon?.how === 'npx' ? canon.spec : l.npx?.packages[0];
+    if (spec) { out.package = scrub(spec, secrets); }
+    const pkgName = spec && NPM_NAME.test(npmSpecName(spec)) ? npmSpecName(spec) : null;
     const hash = l.npx ? npxCacheHash(l.npx.packages) : null;
-    if (hash && pkgName === 'autodev-cli') { autodevHashes.push(hash); }
     const claudeLog = logs.find((s) => s.server === claudePathKey(e.name));
     if (claudeLog) { out.claude = claudeLog; }
+    if (l.npx && !npxPath) { out.findings.push({ status: 'error', reason: 'It is started with npx, which is not on PATH.' }); }
 
-    if (l.npx && !npxPath) {
-      out.findings.push({ status: 'error', reason: 'It is started with npx, which is not on PATH.' });
+    // npx's own install for this exact spec — read, never created by the doctor.
+    const npxDir = hash && npmCache ? path.join(npmCache, '_npx', hash) : null;
+    const existedBefore = !!npxDir && fs.existsSync(npxDir);
+    const inspect = (): { install: NpxInstall | null; busy: boolean; changedAt: number } => {
+      if (!npxDir || !pkgName || !fs.existsSync(npxDir)) { return { install: null, busy: false, changedAt: 0 }; }
+      const install = inspectNpxInstall(npxDir, pkgName, ctx.platform);
+      if (install.state !== 'broken') { activityMemo.delete(npxDir); }
+      const act = install.state === 'broken' ? activity(npxDir) : { busy: false, changedAt: 0 };
+      return { install, busy: act.busy, changedAt: act.changedAt };
+    };
+    let { install, busy, changedAt } = inspect();
+
+    // Third-party npx server: start it once (opt-in) to time the MCP handshake.
+    if (!canon && l.npx) {
+      const neverStart = l.cliArgs[0] === 'mcp-operate' || runsAutodev(e.command, e.args);
+      if (probeThirdParty && npxPath && !insideDir(npxPath, root) && !neverStart) {
+        // A first download gets a generous budget and a clean stop (SIGTERM, then a grace period).
+        const t = budget(ctx, existedBefore ? ctx.timeoutMs : Math.max(ctx.timeoutMs, 180_000));
+        if (t) {
+          const id = 'autodev-doctor';
+          const init = JSON.stringify({ jsonrpc: '2.0', id, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'autodev-mcp-doctor', version: CLI_VERSION } } });
+          const r = await runProbe([...l.wrapper, l.runner, ...l.runnerArgs], { cwd: ctx.neutral, env: probeEnv, timeoutMs: t, platform: ctx.platform, stdinLine: init, answerId: id, graceMs: 5_000 });
+          const answered = r.answered as { result?: unknown; error?: { message?: unknown } } | undefined;
+          out.start = { probe: 'initialize', ms: answered ? r.ms : null, result: answered?.result ? 'ok' : r.timedOut ? 'timeout' : 'failed' };
+          if (npxDir) { activityMemo.delete(npxDir); }
+          ({ install, busy, changedAt } = inspect());
+          if (!existedBefore && install?.state === 'broken') { busy = true; } // our own probe's download, cut short
+          if (r.timedOut) {
+            out.findings.push(existedBefore
+              ? { status: 'error', reason: `It didn't answer the MCP handshake within ${secs(t)}.`, fix: claudeTimeoutFix(timeout, spec) }
+              : { status: 'warn', reason: `npx was still downloading ${pkgName ?? 'it'} when the check stopped after ${secs(t)}; a first start on this network is slow.`, fix: claudeTimeoutFix(timeout, spec) });
+          } else if (!answered?.result) {
+            const why = answered?.error ? scrub(String(answered.error.message ?? 'error'), secrets).slice(0, 200) : failureText(r, secrets);
+            out.findings.push({ status: 'error', reason: `It doesn't start: ${why}.` });
+          }
+        } else {
+          out.start = { probe: 'initialize', ms: null, result: 'skipped' };
+        }
+      } else {
+        out.start = { probe: 'initialize', ms: null, result: 'skipped' };
+      }
     }
 
-    // What it really runs (AutoDev): the launcher with --version.
-    let ran: string | null = null;
-    let versionResult: ProbeResult | null = null;
-    if (isAutodev) {
+    if (npxDir) {
+      out.npxCache = install
+        ? { dir: install.dir, state: install.state, version: install.version, missing: install.missing, repairable: !busy && !!npmCache && isRemovableAutodevInstall(install, npmCache, autodevHashes), inProgress: install.state === 'broken' && busy }
+        : { dir: npxDir, state: 'absent', version: null, missing: [], repairable: false, inProgress: false };
+    }
+
+    const what = install ? install.missing.slice(0, 3).join(', ') + (install.missing.length > 3 ? `, +${install.missing.length - 3} more` : '') : '';
+    if (install?.state === 'broken' && busy) {
+      out.findings.push({
+        status: 'warn',
+        reason: `npx is still writing its copy of ${pkgName} in ${rel(ctx, install.dir)}${changedAt ? ` (changed ${ago(Date.now() - changedAt)})` : ''}, so it may be slow to start until that finishes.`,
+        fix: 'Check again in a few minutes. If it is still incomplete then, the repair can delete it.',
+      });
+    } else if (install?.state === 'broken' && pkgName === 'autodev-cli' && canon) {
+      const fallback = global
+        ? `the autodev on PATH instead (autodev-cli ${global.version ?? '?'} at ${rel(ctx, global.path)})`
+        : 'nothing (there is no autodev on PATH), so the server fails to start';
+      out.findings.push({
+        status: 'error',
+        reason: `npx's copy of autodev-cli in ${rel(ctx, install.dir)} is incomplete (missing ${what}) — probably an interrupted first start. npx doesn't notice and runs ${fallback}.`,
+        fix: out.npxCache?.repairable ? 'Run the repair: it deletes only that folder, and npx downloads a fresh copy on the next start.' : 'Delete that folder; npx downloads a fresh copy on the next start.',
+        command: out.npxCache?.repairable ? `autodev mcp doctor --repair ${shellQuote(root, ctx.platform)}` : (ctx.platform === 'win32' ? `rmdir /s /q ${shellQuote(install.dir, ctx.platform)}` : `rm -rf ${shellQuote(install.dir, ctx.platform)}`),
+        repairable: out.npxCache?.repairable,
+      });
+    } else if (install?.state === 'broken') {
+      out.findings.push({
+        status: 'error',
+        reason: `npx's copy of ${pkgName} in ${rel(ctx, install.dir)} is incomplete (missing ${what}), so npx may fail to start it or run another copy.`,
+        fix: 'Delete that folder; npx downloads a fresh copy on the next start. (The repair only deletes autodev-cli folders.)',
+        command: ctx.platform === 'win32' ? `rmdir /s /q ${shellQuote(install.dir, ctx.platform)}` : `rm -rf ${shellQuote(install.dir, ctx.platform)}`,
+      });
+    }
+
+    if (canon) {
       const needs = requiredCliVersion(l.cliArgs);
       if (needs) {
         out.needs = needs;
         if (!maxNeeded || compareVersions(needs.version, maxNeeded) > 0) { maxNeeded = needs.version; }
       }
-      if (versionProbe && !(l.npx && !npxPath)) {
-        const key = JSON.stringify(l.versionArgv) + envKey;
-        versionResult = versionCache.get(key) ?? await runProbe(l.versionArgv, { cwd: root, env: probeEnv, timeoutMs: ctx.timeoutMs, platform: ctx.platform });
-        versionCache.set(key, versionResult);
-        ran = versionResult.code === 0 ? parseVersion(versionResult.stdout) : null;
-        out.start = { probe: 'version', ms: versionResult.timedOut ? null : versionResult.ms, result: versionResult.timedOut ? 'timeout' : ran ? 'ok' : 'failed' };
-      }
-    }
-
-    // npx's own install for this exact spec (read after the probe, which may have refreshed it).
-    let install: NpxInstall | null = null;
-    if (hash && npmCache && pkgName) {
-      const dir = path.join(npmCache, '_npx', hash);
-      if (fs.existsSync(dir)) { install = inspectNpxInstall(dir, pkgName, ctx.platform); }
-      out.npxCache = install
-        ? { dir: install.dir, state: install.state, version: install.version, missing: install.missing, repairable: isRemovableAutodevInstall(install, npmCache, autodevHashes) }
-        : { dir, state: 'absent', version: null, missing: [], repairable: false };
-    }
-
-    if (install?.state === 'broken') {
-      const what = install.missing.slice(0, 3).join(', ') + (install.missing.length > 3 ? `, +${install.missing.length - 3} more` : '');
-      if (pkgName === 'autodev-cli') {
-        const fallback = global
-          ? `the autodev on PATH instead (autodev-cli ${global.version ?? '?'} at ${rel(ctx, global.path)})`
-          : 'nothing (there is no autodev on PATH), so the server fails to start';
-        out.findings.push({
-          status: 'error',
-          reason: `npx's copy of autodev-cli in ${rel(ctx, install.dir)} is incomplete (missing ${what}) — probably an interrupted first start. npx doesn't notice and runs ${fallback}.`,
-          fix: out.npxCache?.repairable ? 'Run the repair: it deletes only that folder, and npx downloads a fresh copy on the next start.' : `Delete that folder; npx downloads a fresh copy on the next start.`,
-          command: out.npxCache?.repairable ? `autodev mcp doctor --repair ${JSON.stringify(root)}` : undefined,
-          repairable: out.npxCache?.repairable,
-        });
+      // What it runs, from the files first.
+      let ran: string | null = null;
+      let from: string | null = null;
+      let probeArgv: string[] | null = null;
+      if (canon.how === 'npx') {
+        if (install?.state === 'ok') {
+          ran = install.version; from = `npx cache ${rel(ctx, install.dir)}`;
+          const pj = readPkg(path.join(install.dir, 'node_modules', 'autodev-cli'));
+          const binRel = pj && typeof pj.bin === 'object' && pj.bin ? (pj.bin as Record<string, unknown>)['autodev'] : undefined;
+          if (typeof binRel === 'string' && probeNode) { probeArgv = [probeNode, path.join(install.dir, 'node_modules', 'autodev-cli', binRel), '--version']; }
+        } else if (install?.state === 'broken' && !busy) {
+          ran = global?.version ?? null; from = global ? rel(ctx, global.path) : 'nothing';
+          if (global && !insideDir(global.path, root)) { probeArgv = [global.path, '--version']; }
+        } else if (!install) {
+          from = 'not downloaded yet — npx fetches it on the first start';
+        }
+      } else if (canon.how === 'node') {
+        ran = readPkg(canon.pkgDir)?.version ?? null; from = rel(ctx, canon.script);
+        probeArgv = [canon.node, canon.script, '--version'];
       } else {
-        out.findings.push({
-          status: 'error',
-          reason: `npx's copy of ${pkgName} in ${rel(ctx, install.dir)} is incomplete (missing ${what}), so npx may fail to start it or run another copy.`,
-          fix: 'Delete that folder; npx downloads a fresh copy on the next start. (The repair only deletes autodev-cli folders.)',
-          command: ctx.platform === 'win32' ? `rmdir /s /q "${install.dir}"` : `rm -rf ${JSON.stringify(install.dir)}`,
-        });
+        const pkg = autodevPackageOf(canon.bin);
+        ran = pkg ? readPkg(pkg)?.version ?? null : null; from = rel(ctx, canon.bin);
+        probeArgv = [canon.bin, '--version'];
       }
-    }
-
-    if (isAutodev) {
-      const needs = out.needs;
-      if (versionResult) {
-        if (versionResult.timedOut) {
-          out.findings.push({
-            status: 'warn',
-            reason: `It didn't answer \`--version\` within ${secs(ctx.timeoutMs)}${l.npx ? ' (npx may still be downloading autodev-cli, or the network is slow)' : ''}.`,
-            fix: 'Run the command below in a terminal to see what it does.',
-            command: maskedCommandLine(l.versionArgv[0]!, l.versionArgv.slice(1)),
-          });
-        } else if (!ran) {
-          out.findings.push({
-            status: 'error',
-            reason: `It doesn't start: ${failureText(versionResult, secrets)}.`,
-            fix: l.npx ? 'Check node/npx below; if npx itself fails, run the command below in a terminal.' : 'Check that the command exists and runs.',
-            command: maskedCommandLine(l.versionArgv[0]!, l.versionArgv.slice(1)),
-          });
+      // Then run it, when allowed (AutoDev's own CLI only; nothing inside the workspace; never npx).
+      if (versionProbe && probeArgv) {
+        const t = budget(ctx, ctx.timeoutMs);
+        if (!t) {
+          out.start = { probe: 'version', ms: null, result: 'skipped' };
+        } else {
+          const key = JSON.stringify(probeArgv) + envKey;
+          const r = probeCache.get(key) ?? await runProbe(probeArgv, { cwd: ctx.neutral, env: probeEnv, timeoutMs: t, platform: ctx.platform });
+          probeCache.set(key, r);
+          const v = r.code === 0 ? parseVersion(r.stdout) : null;
+          out.start = { probe: 'version', ms: r.timedOut ? null : r.ms, result: r.timedOut ? 'timeout' : v ? 'ok' : 'failed' };
+          if (v) { ran = v; }
+          if (r.timedOut) {
+            out.findings.push({ status: 'warn', reason: `AutoDev's CLI didn't answer \`--version\` within ${secs(t)} (the machine may be very busy).` });
+          } else if (!v) {
+            out.findings.push({
+              status: 'error',
+              reason: `AutoDev's CLI here doesn't start: ${failureText(r, secrets)}.`,
+              fix: canon.how === 'npx' && install ? `Delete npx's copy (${rel(ctx, install.dir)}); npx downloads a fresh one on the next start.` : 'Reinstall autodev-cli (npm i -g autodev-cli@latest).',
+            });
+          }
         }
       }
-      let from: string | null = null;
-      if (ran) {
-        if (install?.state === 'ok' && install.version === ran) { from = `npx cache ${rel(ctx, install.dir)}`; }
-        else if (global && global.version === ran && (install?.state === 'broken' || !l.npx)) { from = rel(ctx, global.path); }
-        else if (!l.npx) { from = rel(ctx, whichOnPath(l.runner, env, ctx.platform) ?? l.runner); }
-      }
-      if (versionResult) { out.runs = { version: ran, from }; }
+      out.runs = { version: ran, from: from ? scrub(from, secrets) : null };
       if (ran && needs && compareVersions(ran, needs.version) < 0) {
-        const viaGlobal = !!global && global.version === ran && (!l.npx || install?.state !== 'ok');
-        const fix = install?.state === 'broken'
-          ? undefined // the broken-install finding above already says what to do
-          : viaGlobal ? globalFix(ctx, global!) : undefined;
+        const viaGlobal = !!global && global.version === ran && (canon.how !== 'npx' || install?.state === 'broken');
+        const fx = install?.state === 'broken' ? null : viaGlobal ? globalFix(ctx, global!) : null;
+        const range = canon.how === 'npx' ? npmSpecRange(canon.spec) : '';
         out.findings.push({
           status: 'error',
           reason: `It runs autodev-cli ${ran}${from ? ` (${from})` : ''}, but its arguments need ${needs.version} or newer (${needs.because.join(', ')}), so it stops with “unknown option”.`,
-          ...(fix ? { fix: fix.fix, command: fix.command || undefined } : {}),
-          ...(!fix && l.npx && install?.state !== 'broken' && spec && npmSpecRange(spec) && npmSpecRange(spec) !== 'latest'
-            ? { fix: `The entry pins ${spec}; change it to autodev-cli@latest.` } : {}),
-        });
-      } else if (!ran && install?.state === 'ok' && needs && install.version && compareVersions(install.version, needs.version) < 0) {
-        out.findings.push({
-          status: 'warn',
-          reason: `npx's cached copy is autodev-cli ${install.version}, older than the ${needs.version} this entry needs. npx updates it on the next start when it can reach the npm registry.`,
+          ...(fx ? { fix: fx.fix, command: fx.command || undefined } : {}),
+          ...(!fx && canon.how === 'npx' && install?.state === 'ok' && (range === '' || range === 'latest')
+            ? { fix: 'npx updates its copy on the next start when it can reach the npm registry; or run the repair after deleting the old copy.' } : {}),
+          ...(!fx && canon.how === 'npx' && range && range !== 'latest' ? { fix: `The entry pins ${scrub(canon.spec, secrets)}; change it to autodev-cli@latest.` } : {}),
         });
       }
-    } else if (startProbe && l.npx && npxPath) {
-      // Generic npx server: time the MCP initialize handshake.
-      const id = 'autodev-doctor';
-      const init = JSON.stringify({ jsonrpc: '2.0', id, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'autodev-mcp-doctor', version: CLI_VERSION } } });
-      const r = await runProbe([...l.wrapper, l.runner, ...l.runnerArgs], { cwd: root, env: probeEnv, timeoutMs: ctx.timeoutMs, platform: ctx.platform, stdinLine: init, answerId: id });
-      const answered = r.answered as { result?: unknown; error?: { message?: unknown } } | undefined;
-      out.start = { probe: 'initialize', ms: answered ? r.ms : null, result: answered?.result ? 'ok' : r.timedOut ? 'timeout' : 'failed' };
-      if (r.timedOut) {
-        out.findings.push({ status: 'error', reason: `It didn't answer the MCP handshake within ${secs(ctx.timeoutMs)}.`, fix: claudeTimeoutFix(timeout, spec) });
-      } else if (!answered?.result) {
-        const why = answered?.error ? scrub(String(answered.error.message ?? 'error'), secrets).slice(0, 200) : failureText(r, secrets);
-        out.findings.push({ status: 'error', reason: `It doesn't start: ${why}.` });
+      if (canon.how === 'npx' && localPkg?.version && needs && compareVersions(localPkg.version, needs.version) < 0) {
+        out.findings.push({
+          status: 'warn',
+          reason: `This folder has its own node_modules/autodev-cli ${localPkg.version}; npx started from this folder can use it instead of its own copy, and it is too old (needs ${needs.version}).`,
+          fix: 'Update or remove that project dependency.',
+        });
       }
     }
 
@@ -648,7 +892,7 @@ export async function runMcpDoctor(workspace: string, opts: DoctorOptions = {}):
     if (out.start?.result === 'ok' && out.start.ms !== null && out.start.ms > timeout.effectiveMs / 2) {
       out.findings.push({
         status: 'warn',
-        reason: `It took ${secs(out.start.ms)} to start${out.start.probe === 'version' ? ' (npx resolving and launching autodev-cli)' : ''}; Claude Code gives MCP servers ${secs(timeout.effectiveMs)}.`,
+        reason: `It took ${secs(out.start.ms)} to start${out.start.probe === 'version' ? ' (AutoDev\'s CLI printing its version)' : ''}; Claude Code gives MCP servers ${secs(timeout.effectiveMs)}.`,
         fix: claudeTimeoutFix(timeout, spec),
       });
     }
@@ -657,27 +901,34 @@ export async function runMcpDoctor(workspace: string, opts: DoctorOptions = {}):
       if (f) { out.findings.push(f); }
     }
     out.status = worst(out.findings.map((f) => f.status));
-    entries.push(out);
+    entries.push(scrubDeep(out, secrets));
   }
 
   // Every autodev-cli install in the npx cache (others than the entries' own, too).
   const npxInstalls = npmCache
-    ? listNpxInstalls(npmCache, 'autodev-cli', autodevHashes, ctx.platform).map((i) => ({
-      ...i,
-      repairable: isRemovableAutodevInstall(i, npmCache, autodevHashes),
-      stale: !!(i.version && maxNeeded && compareVersions(i.version, maxNeeded) < 0),
-    }))
+    ? listNpxInstalls(npmCache, 'autodev-cli', autodevHashes, ctx.platform).map((i) => {
+      const act = i.state === 'broken' ? activity(i.dir) : { busy: false };
+      return {
+        ...i,
+        dependencies: i.dependencies ? Object.fromEntries(Object.entries(i.dependencies).map(([k, v]) => [k, scrub(v, allSecrets)])) : null,
+        repairable: !act.busy && isRemovableAutodevInstall(i, npmCache, autodevHashes),
+        stale: !!(i.version && maxNeeded && compareVersions(i.version, maxNeeded) < 0),
+        inProgress: i.state === 'broken' && act.busy,
+      };
+    })
     : [];
   const entryDirs = new Set(entries.map((x) => x.npxCache?.dir).filter(Boolean));
   for (const i of npxInstalls) {
     if (i.state !== 'broken' || entryDirs.has(i.dir)) { continue; }
-    findings.push({
-      status: 'warn',
-      reason: `The npx cache holds an incomplete autodev-cli install in ${rel(ctx, i.dir)} (missing ${i.missing.slice(0, 3).join(', ')}). Any \`npx autodev-cli…\` that maps to it runs the autodev on PATH instead.`,
-      fix: i.repairable ? 'Run the repair: it deletes only that folder.' : 'Delete that folder.',
-      command: i.repairable ? `autodev mcp doctor --repair ${JSON.stringify(root)}` : undefined,
-      repairable: i.repairable,
-    });
+    findings.push(i.inProgress
+      ? { status: 'warn', reason: `npx is still writing an autodev-cli install in ${rel(ctx, i.dir)}.`, fix: 'Check again in a few minutes.' }
+      : {
+        status: 'warn',
+        reason: `The npx cache holds an incomplete autodev-cli install in ${rel(ctx, i.dir)} (missing ${i.missing.slice(0, 3).join(', ')}). Any \`npx autodev-cli…\` that maps to it runs the autodev on PATH instead.`,
+        fix: i.repairable ? 'Run the repair: it deletes only that folder.' : 'Delete that folder.',
+        command: i.repairable ? `autodev mcp doctor --repair ${shellQuote(root, ctx.platform)}` : undefined,
+        repairable: i.repairable,
+      });
   }
 
   if (global && maxNeeded && global.version && compareVersions(global.version, maxNeeded) < 0) {
@@ -687,6 +938,9 @@ export async function runMcpDoctor(workspace: string, opts: DoctorOptions = {}):
       reason: `An older autodev-cli ${global.version} is on PATH at ${rel(ctx, global.path)}. npx falls back to it when its own copy is broken, and it is too old for these entries (they need ${maxNeeded}).`,
       fix: fx.fix, command: fx.command || undefined,
     });
+  }
+  if (global && insideDir(global.path, root)) {
+    findings.push({ status: 'warn', reason: `The \`autodev\` on PATH is inside this folder (${global.path}); the check didn't run it.` });
   }
 
   for (const ig of timeout.ignored) {
@@ -704,9 +958,12 @@ export async function runMcpDoctor(workspace: string, opts: DoctorOptions = {}):
   for (const u of loaded.unreadable) {
     findings.push({ status: 'warn', reason: `${u.rel} is not valid JSON, so its MCP entries were not checked (and the editor can't read them either).` });
   }
+  if (ctx.deadlineHit) {
+    findings.push({ status: 'warn', reason: 'The check hit its time limit, so some probes were skipped.', fix: 'Run it again, or with a longer --deadline.' });
+  }
 
   const status = worst([...entries.map((x) => x.status), ...findings.map((f) => f.status)]);
-  return {
+  return scrubDeep({
     api: MCP_DOCTOR_API,
     doctorVersion: CLI_VERSION,
     workspace: root,
@@ -720,28 +977,44 @@ export async function runMcpDoctor(workspace: string, opts: DoctorOptions = {}):
     claude: { timeout, logs },
     entries,
     findings,
-    skipped: { remote: loaded.remote, other, unreadable: loaded.unreadable },
-  };
+    skipped: { remote: loaded.remote, other, notOurs, unreadable: loaded.unreadable },
+    ...(ctx.deadlineHit ? { deadlineHit: true } : {}),
+  }, allSecrets);
 }
 
 /**
  * Delete every incomplete autodev-cli install in the user's npx cache that the
  * check marks repairable (see isRemovableAutodevInstall), then run the check
- * again. Global installs and MCP configs are never changed.
+ * again. A folder npx may still be writing (changed in the last 10 minutes, or in
+ * use by a live process) is left alone and listed in `repairSkipped`. The folder
+ * is renamed first, so a concurrent npx never sees it half-deleted. Global
+ * installs and MCP configs are never changed.
  */
 export async function repairMcpDoctor(workspace: string, opts: DoctorOptions = {}): Promise<DoctorReport & { repaired: string[] }> {
-  const first = await runMcpDoctor(workspace, { ...opts, versionProbe: false, startProbe: false });
+  const platform = opts.platform ?? process.platform;
+  const first = await runMcpDoctor(workspace, { ...opts, versionProbe: false, probeThirdParty: false });
   const repaired: string[] = [];
-  const known = first.entries.map((e) => e.npxCache?.dir).filter((d): d is string => !!d).map((d) => path.basename(d));
+  const repairSkipped: Array<{ dir: string; reason: string }> = [];
+  const known = first.entries.filter((e) => e.launcher === 'npx' && e.npxCache).map((e) => path.basename(e.npxCache!.dir));
   for (const i of first.npxInstalls) {
-    if (!i.repairable || !first.npmCache) { continue; }
-    // Re-check right before deleting: same folder, still incomplete, still ours.
-    const again = inspectNpxInstall(i.dir, 'autodev-cli', opts.platform ?? process.platform);
+    if (i.state !== 'broken' || !first.npmCache) { continue; }
+    if (i.inProgress) { repairSkipped.push({ dir: i.dir, reason: 'npx is still writing it; try again in a few minutes' }); continue; }
+    if (!i.repairable) { continue; }
+    // Re-check right before deleting: same folder, still incomplete, still ours, still idle.
+    const again = inspectNpxInstall(i.dir, 'autodev-cli', platform);
     if (!isRemovableAutodevInstall(again, first.npmCache, known)) { continue; }
-    try { fs.rmSync(i.dir, { recursive: true, force: true }); repaired.push(i.dir); } catch { /* reported by the re-check */ }
+    const act = installActivity(i.dir, Date.now(), platform);
+    if (act.busy) {
+      repairSkipped.push({ dir: i.dir, reason: act.pids.length ? `in use by process ${act.pids.join(', ')}; try again later` : 'it changed in the last 10 minutes; try again later' });
+      continue;
+    }
+    const trash = path.join(path.dirname(i.dir), `.autodev-doctor-trash-${path.basename(i.dir)}-${crypto.randomBytes(4).toString('hex')}`);
+    try { fs.renameSync(i.dir, trash); } catch { repairSkipped.push({ dir: i.dir, reason: 'it could not be moved aside; try again later' }); continue; }
+    try { fs.rmSync(trash, { recursive: true, force: true }); } catch { /* left as a trash folder npx never uses */ }
+    repaired.push(i.dir);
   }
   const after = await runMcpDoctor(workspace, opts);
-  return { ...after, repaired };
+  return { ...after, repaired, ...(repairSkipped.length ? { repairSkipped } : {}) };
 }
 
 // ── text output ────────────────────────────────────────────────────────────
@@ -760,8 +1033,9 @@ export function formatMcpDoctorReport(r: DoctorReport): string {
   lines.push(`  Claude Code MCP start timeout: ${secs(t.effectiveMs)} (${t.source === 'default' ? 'default' : t.source === 'user-settings' ? short(t.where ?? '') : 'MCP_TIMEOUT in this environment'})`);
   if (r.repaired) {
     lines.push('');
-    lines.push(r.repaired.length ? `Repaired — deleted ${r.repaired.length} incomplete npx install${r.repaired.length === 1 ? '' : 's'}:` : 'Repair: nothing to delete.');
+    lines.push(r.repaired.length ? `Repaired — deleted ${r.repaired.length} incomplete npx install${r.repaired.length === 1 ? '' : 's'}:` : 'Repair: nothing deleted.');
     for (const d of r.repaired) { lines.push(`  ${short(d)}`); }
+    for (const s of r.repairSkipped ?? []) { lines.push(`  left alone: ${short(s.dir)} — ${s.reason}`); }
   }
   lines.push('');
   if (!r.entries.length) { lines.push('  No AutoDev or npx MCP entries in this workspace.'); }
@@ -773,18 +1047,20 @@ export function formatMcpDoctorReport(r: DoctorReport): string {
   for (const e of r.entries) {
     lines.push(`${MARK[e.status]} ${e.name} — ${e.files.join(', ')}`);
     lines.push(`    runs  ${e.command}`);
-    if (e.runs) { lines.push(`    got   ${e.runs.version ? `autodev-cli ${e.runs.version}` : 'no version'}${e.needs ? ` (needs ${e.needs.version}+ for ${e.needs.because.join(', ')})` : ''}`); }
+    if (e.runs) { lines.push(`    got   ${e.runs.version ? `autodev-cli ${e.runs.version}` : 'no version'}${e.runs.from && !e.runs.version ? ` (${e.runs.from})` : ''}${e.needs ? ` (needs ${e.needs.version}+ for ${e.needs.because.join(', ')})` : ''}`); }
     if (e.start && e.start.result !== 'skipped') {
       lines.push(`    start ${e.start.ms !== null ? secs(e.start.ms) : e.start.result}${e.start.probe === 'version' ? ' (--version)' : ''}`);
     }
     for (const f of e.findings) { finding(f, '    '); }
   }
   if (r.findings.length) { lines.push(''); for (const f of r.findings) { finding(f, ''); } }
-  const errors = [...r.entries.flatMap((e) => e.findings), ...r.findings].filter((f) => f.status === 'error').length;
-  const warns = [...r.entries.flatMap((e) => e.findings), ...r.findings].filter((f) => f.status === 'warn').length;
-  const repairable = [...r.entries.flatMap((e) => e.findings), ...r.findings].some((f) => f.repairable);
+  const all = [...r.entries.flatMap((e) => e.findings), ...r.findings];
+  const errors = all.filter((f) => f.status === 'error').length;
+  const warns = all.filter((f) => f.status === 'warn').length;
+  const repairable = all.some((f) => f.repairable);
+  const skipped = r.skipped.remote + r.skipped.other + r.skipped.notOurs;
   lines.push('');
-  lines.push(`Result: ${r.status}${errors || warns ? ` — ${errors} problem${errors === 1 ? '' : 's'}, ${warns} warning${warns === 1 ? '' : 's'}` : ''}${r.skipped.remote || r.skipped.other ? ` (${r.skipped.remote} remote and ${r.skipped.other} other entries not checked)` : ''}.`);
+  lines.push(`Result: ${r.status}${errors || warns ? ` — ${errors} problem${errors === 1 ? '' : 's'}, ${warns} warning${warns === 1 ? '' : 's'}` : ''}${skipped ? ` (${skipped} other entr${skipped === 1 ? 'y' : 'ies'} not checked)` : ''}.`);
   if (repairable && !r.repaired) { lines.push('Run `autodev mcp doctor --repair` to fix the ones it can.'); }
   return lines.join('\n') + '\n';
 }

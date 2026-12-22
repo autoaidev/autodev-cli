@@ -137,8 +137,8 @@ ok('autodev-cli/mcp-doctor: public entry resolves and checks a workspace', () =>
   try {
     const r = spawnSync(process.execPath, ['-e', `
       const m = require(${JSON.stringify(pkg.name + '/mcp-doctor')});
-      m.runMcpDoctor(process.env.T_WS, { versionProbe: false, startProbe: false, npmCache: process.env.T_WS }).then((rep) => {
-        console.log(JSON.stringify({ api: m.MCP_DOCTOR_API, status: rep.status, entries: rep.entries.length, fns: [typeof m.repairMcpDoctor, typeof m.formatMcpDoctorReport], p: require.resolve(${JSON.stringify(pkg.name + '/mcp-doctor')}) }));
+      m.runMcpDoctor(process.env.T_WS, { versionProbe: false, probeThirdParty: false, npmCache: process.env.T_WS }).then((rep) => {
+        console.log(JSON.stringify({ api: m.MCP_DOCTOR_API, status: rep.status, entries: rep.entries.length, fns: [typeof m.repairMcpDoctor, typeof m.formatMcpDoctorReport, typeof m.killMcpDoctorProbes], p: require.resolve(${JSON.stringify(pkg.name + '/mcp-doctor')}) }));
       });`], {
       cwd: PKG_ROOT, encoding: 'utf8', timeout: 20_000,
       env: { ...process.env, NO_COLOR: '1', HOME: tmp, USERPROFILE: tmp, T_WS: tmp, XDG_CACHE_HOME: tmp },
@@ -148,7 +148,7 @@ ok('autodev-cli/mcp-doctor: public entry resolves and checks a workspace', () =>
     assert.equal(o.api, 1);
     assert.equal(o.p, path.join(PKG_ROOT, 'out', 'mcpDoctor.js'));
     assert.equal(o.entries, 0);
-    assert.deepEqual(o.fns, ['function', 'function']);
+    assert.deepEqual(o.fns, ['function', 'function', 'function']);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 

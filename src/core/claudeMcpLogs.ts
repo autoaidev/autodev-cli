@@ -70,18 +70,18 @@ export interface ClaudeMcpLogSummary {
   lastError: string | null;
 }
 
-function tailText(file: string, maxBytes: number): string {
-  let fd: number | null = null;
+async function tailText(file: string, maxBytes: number): Promise<string> {
+  let fh: fs.promises.FileHandle | null = null;
   try {
-    fd = fs.openSync(file, 'r');
-    const size = fs.fstatSync(fd).size;
+    fh = await fs.promises.open(file, 'r');
+    const size = (await fh.stat()).size;
     const len = Math.min(size, maxBytes);
     const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, size - len);
+    await fh.read(buf, 0, len, size - len);
     let s = buf.toString('utf8');
     if (len < size) { s = s.slice(s.indexOf('\n') + 1); }
     return s;
-  } catch { return ''; } finally { if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } } }
+  } catch { return ''; } finally { if (fh) { try { await fh.close(); } catch { /* ignore */ } } }
 }
 
 /** Fold one log file's lines into attempts (oldest first). */
@@ -117,41 +117,50 @@ export function parseClaudeMcpLog(text: string): Array<{ at: string | null; resu
 export interface ReadClaudeLogsOptions extends ClaudePaths {
   /** Only files newer than this (ms since epoch). Default: 7 days ago. */
   sinceMs?: number;
-  /** Newest files read per server. Default 10. */
+  /** Newest files read per server. Default 5. */
   maxFiles?: number;
+  /** Servers read at most. Default 40. */
+  maxServers?: number;
+  /** Bytes read from the end of each file. Default 128 KiB. */
+  maxBytes?: number;
   now?: number;
 }
 
-/** Summaries of Claude Code's MCP connect attempts for sessions started in `workspace`. */
-export function readClaudeMcpLogs(workspace: string, o: ReadClaudeLogsOptions = {}): ClaudeMcpLogSummary[] {
+/**
+ * Summaries of Claude Code's MCP connect attempts for sessions started in
+ * `workspace`. Bounded (servers × newest files × tail bytes) and asynchronous,
+ * so an extension host can call it in-process.
+ */
+export async function readClaudeMcpLogs(workspace: string, o: ReadClaudeLogsOptions = {}): Promise<ClaudeMcpLogSummary[]> {
   const root = claudeCacheRoot(o);
   const now = o.now ?? Date.now();
   const since = o.sinceMs ?? now - 7 * 24 * 3600_000;
-  const maxFiles = o.maxFiles ?? 10;
+  const maxFiles = o.maxFiles ?? 5;
+  const maxServers = o.maxServers ?? 40;
+  const maxBytes = o.maxBytes ?? 128 * 1024;
   const keys = new Set<string>([claudePathKey(path.resolve(workspace))]);
-  try { keys.add(claudePathKey(fs.realpathSync(workspace))); } catch { /* keep the given path */ }
+  try { keys.add(claudePathKey(await fs.promises.realpath(workspace))); } catch { /* keep the given path */ }
   const byServer = new Map<string, ClaudeMcpLogSummary>();
   for (const key of keys) {
     const projDir = path.join(root, key);
     let dirs: string[] = [];
-    try { dirs = fs.readdirSync(projDir).filter((d) => d.startsWith('mcp-logs-')); } catch { continue; }
+    try { dirs = (await fs.promises.readdir(projDir)).filter((d) => d.startsWith('mcp-logs-')).sort().slice(0, maxServers); } catch { continue; }
     for (const d of dirs) {
       const server = d.slice('mcp-logs-'.length);
       const dir = path.join(projDir, d);
-      let files: Array<{ f: string; m: number }> = [];
-      try {
-        files = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl') || f.endsWith('.txt'))
-          .map((f) => { let m = 0; try { m = fs.statSync(path.join(dir, f)).mtimeMs; } catch { /* 0 */ } return { f, m }; })
-          .filter((x) => x.m >= since)
-          .sort((a, b) => a.m - b.m || a.f.localeCompare(b.f))
-          .slice(-maxFiles);
-      } catch { continue; }
+      // File names are timestamps: take the newest by name, then check their age.
+      let names: string[] = [];
+      try { names = (await fs.promises.readdir(dir)).filter((f) => f.endsWith('.jsonl') || f.endsWith('.txt')).sort().slice(-maxFiles); } catch { continue; }
+      const files: string[] = [];
+      for (const f of names) {
+        try { if ((await fs.promises.stat(path.join(dir, f))).mtimeMs >= since) { files.push(f); } } catch { /* gone */ }
+      }
       if (!files.length) { continue; }
       const sum: ClaudeMcpLogSummary = byServer.get(server) ?? {
         server, attempts: 0, timeouts: 0, last: 'unknown', lastAt: null, lastTimeoutAt: null, timeoutMs: null, lastConnectMs: null, lastError: null,
       };
-      for (const { f } of files) {
-        for (const a of parseClaudeMcpLog(tailText(path.join(dir, f), 256 * 1024))) {
+      for (const f of files) {
+        for (const a of parseClaudeMcpLog(await tailText(path.join(dir, f), maxBytes))) {
           sum.attempts++;
           if (!sum.lastAt || (a.at ?? '') >= sum.lastAt) { sum.last = a.result; sum.lastAt = a.at; }
           if (a.result === 'timeout') {

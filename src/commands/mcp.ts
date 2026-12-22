@@ -20,7 +20,7 @@ import {
 import { writeFileSecure } from '../core/secureFile';
 import { maskSettings, maskSettingValueRaw, redactUrl } from '../core/redactSecrets';
 import { installGimpPlugin, type GimpInstallResult } from '../core/gimpPluginInstall';
-import { runMcpDoctor, repairMcpDoctor, formatMcpDoctorReport, McpDoctorError, type DoctorReport } from '../mcpDoctor';
+import { runMcpDoctor, repairMcpDoctor, formatMcpDoctorReport, killMcpDoctorProbes, McpDoctorError, type DoctorReport } from '../mcpDoctor';
 
 // Names autodev treats as built-in MCP servers (toggled via disabledBuiltinMcp,
 // not via an enabled:false entry in .mcp.json).
@@ -752,30 +752,44 @@ export function mcpCommand(program: Command): void {
       log.gray(`  (or paste this key into the app/extension SyntheticMem field; register at ${remote.registerUrl} to keep memories permanently)`);
     });
 
-  // autodev mcp doctor [path] [--json] [--repair] [--timeout <sec>] [--no-start-probe]
+  // autodev mcp doctor [path] [--json] [--repair] [--timeout <sec>] [--deadline <sec>] [--no-version-probe] [--probe-third-party]
   cmd
     .command('doctor [path]')
-    .description('Check that this workspace\'s AutoDev and npx MCP entries will start: what npx really runs (an incomplete or stale npx copy, an old global autodev), the CLI version their arguments need, node/npx, how long each server takes to start, and Claude Code\'s own connect timeouts. Exit code 1 when something is broken')
+    .description('Check that this workspace\'s AutoDev and npx MCP entries will start: what npx really runs (an incomplete or stale npx copy, an old global autodev), the CLI version their arguments need, node/npx, and Claude Code\'s own connect timeouts. Runs only AutoDev\'s own CLI (with --version), never a command from the folder. Exit code 1 when something is broken')
     .option('--json', 'Output the report as JSON (secrets masked; the shape the app + extension consume)')
-    .option('--repair', 'Delete incomplete autodev-cli installs in your own npx cache (only those), then check again. Never touches global installs or MCP configs')
-    .option('--timeout <sec>', 'Per-probe timeout in seconds (default 60)')
-    .option('--no-start-probe', 'Skip timing how long each npx server takes to answer the MCP handshake')
-    .action(async (p: string | undefined, opts: { json?: boolean; repair?: boolean; timeout?: string; startProbe?: boolean }) => {
+    .option('--repair', 'Delete incomplete autodev-cli installs in your own npx cache (only those, and never one npx may still be writing), then check again. Never touches global installs or MCP configs')
+    .option('--timeout <sec>', 'Per-probe timeout in seconds (default 30)')
+    .option('--deadline <sec>', 'Time limit for the whole check in seconds (default 120)')
+    .option('--no-version-probe', 'Run nothing: read the npx cache, PATH and logs only')
+    .option('--probe-third-party', 'Also start each third-party npx server once to time its MCP handshake. This runs their code (and npm logs their arguments in its cache _logs)')
+    .action(async (p: string | undefined, opts: { json?: boolean; repair?: boolean; timeout?: string; deadline?: string; versionProbe?: boolean; probeThirdParty?: boolean }) => {
       const root = resolveRoot(p);
-      const sec = opts.timeout !== undefined ? Number(opts.timeout) : undefined;
-      if (sec !== undefined && !(Number.isFinite(sec) && sec > 0)) {
-        log.error(`--timeout expects a number of seconds (got "${opts.timeout}").`);
-        process.exit(1);
-      }
-      const o = { timeoutMs: sec ? Math.round(sec * 1000) : undefined, startProbe: opts.startProbe !== false };
+      const sec = (v: string | undefined, flag: string): number | undefined => {
+        if (v === undefined) { return undefined; }
+        const n = Number(v);
+        if (!(Number.isFinite(n) && n > 0)) { log.error(`${flag} expects a number of seconds (got "${v}").`); process.exit(1); }
+        return Math.round(n * 1000);
+      };
+      const o = {
+        timeoutMs: sec(opts.timeout, '--timeout'), deadlineMs: sec(opts.deadline, '--deadline'),
+        versionProbe: opts.versionProbe !== false, probeThirdParty: opts.probeThirdParty === true,
+      };
+      // Probes run in their own process groups: take them down with us.
+      const signals: NodeJS.Signals[] = process.platform === 'win32' ? ['SIGINT', 'SIGTERM'] : ['SIGINT', 'SIGTERM', 'SIGHUP'];
+      const codes: Record<string, number> = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
+      const onSignal = (sig: NodeJS.Signals): void => { killMcpDoctorProbes(); process.exit(codes[sig] ?? 1); };
+      for (const sig of signals) { process.on(sig, onSignal); }
       let report: DoctorReport;
       try {
         report = opts.repair ? await repairMcpDoctor(root, o) : await runMcpDoctor(root, o);
       } catch (e) {
+        killMcpDoctorProbes();
         const msg = e instanceof McpDoctorError ? e.message : `mcp doctor failed: ${(e as Error)?.message ?? e}`;
         if (opts.json) { process.stdout.write(JSON.stringify({ error: msg }) + '\n'); } else { log.error(msg); }
         process.exit(1);
         return;
+      } finally {
+        for (const sig of signals) { process.removeListener(sig, onSignal); }
       }
       process.stdout.write(opts.json ? JSON.stringify(report, null, 2) + '\n' : formatMcpDoctorReport(report));
       process.exitCode = report.status === 'error' ? 1 : 0;

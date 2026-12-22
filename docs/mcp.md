@@ -223,30 +223,32 @@ It writes no config; use `mcp add syntheticmem --demo-key` to fetch and store in
 ## Checking that the servers start: `autodev mcp doctor`
 
 ```bash
-autodev mcp doctor              # this folder
-autodev mcp doctor ~/code/app   # another folder
-autodev mcp doctor --json       # the report as JSON (what the app and the extension show)
-autodev mcp doctor --repair     # delete broken autodev-cli installs in your npx cache, then check again
+autodev mcp doctor                      # this folder
+autodev mcp doctor ~/code/app           # another folder
+autodev mcp doctor --json               # the report as JSON (what the app and the extension show)
+autodev mcp doctor --no-version-probe   # run nothing: read the npx cache, PATH and logs only
+autodev mcp doctor --repair             # delete broken autodev-cli installs in your npx cache, then check again
+autodev mcp doctor --probe-third-party  # also start each other npx server once (runs their code)
 ```
 
 It reads every stdio entry from the files the sync writes (`.mcp.json`, `.vscode/mcp.json`,
 `opencode.json`, `.autodev/copilot-mcp.json`, `.grok/config.toml`, in an attached folder
 `.autodev/office-mcp.json`, `.autodev/claude-mcp.json` and `.autodev/opencode/opencode.json`)
 plus `.cursor/mcp.json`, `mcp.servers` in `.vscode/settings.json` and
-`.github/copilot/settings*.json`. Entries that run AutoDev and entries started with `npx` are
-checked; an entry that appears in several files is listed once. For each it reports `ok`,
-`warn` or `error` with the reason and a fix:
+`.github/copilot/settings*.json`. An entry that appears in several files is listed once. For
+each AutoDev and npx entry it reports `ok`, `warn` or `error` with the reason and a fix:
 
 - **What `npx -y autodev-cli@<spec>` really runs.** npx installs into
   `<npm cache>/_npx/<hash>/` (`npm config get cache`, usually `~/.npm`). When that folder
   is a partial install, for example after an interrupted first start, npx doesn't notice:
   it runs whichever `autodev` is on PATH instead, often an old global install. The doctor
-  names the folder and what is missing.
+  reads the folder, names what is missing and what npx would run instead. A folder that
+  changed in the last 10 minutes, or that a live process uses, is one npx may still be
+  writing: that is a warning, not an error.
 - **An older `autodev` on PATH**, which npx falls back to, with its version and the exact
   command to update (`sudo npm i -g autodev-cli@latest` when the global folder isn't yours)
   or remove it (`npm rm -g autodev-cli`).
-- **The CLI version the entry's arguments need.** It runs the entry's launcher with
-  `--version` and compares:
+- **The CLI version the entry's `mcp-operate` arguments need:**
 
   | Argument | First published version |
   |---|---|
@@ -258,33 +260,64 @@ checked; an entry that appears in several files is listed once. For each it repo
 
   An older CLI stops with `error: unknown option '<arg>'`.
 - **`node` and `npx` on PATH** (Node.js 18 or newer).
-- **How long each npx server takes to start**: the time until it answers the MCP
-  `initialize` request (`--no-start-probe` skips this). The office bridge `mcp-operate` is
-  never started as a probe, because a second bridge takes the folder's office connection
-  over from the running one; its time is the `--version` start. A start that takes more
-  than half of Claude Code's limit is a warning.
 - **What Claude Code logged.** It reads Claude Code's MCP logs for sessions started in the
-  folder (`~/.cache/claude-cli-nodejs/<folder>/mcp-logs-<server>/`) from the last seven days
-  and reports `CONNECT_TIMEOUT`s from the last three, for example "Claude Code gave
-  “memory” 30s to start and it didn't answer in time … The machine was busy or npx was
-  slow."
+  folder (`~/.cache/claude-cli-nodejs/<folder>/mcp-logs-<server>/`, the newest few files
+  per server from the last seven days) and reports `CONNECT_TIMEOUT`s from the last three,
+  for example "Claude Code gave “memory” 30s to start and it didn't answer in time … The
+  machine was busy or npx was slow."
+
+### What it runs
+
+Nothing from the folder's config, except the launchers AutoDev itself writes, and never
+anything that resolves inside the folder:
+
+- AutoDev entries are only these forms: `npx [-y] autodev-cli[@<registry version, range or
+  tag>]` (also behind `cmd /c`), a bare `autodev` on PATH, the app's
+  `~/.autodev/bin/autodev`, an absolute `autodev` of an autodev-cli package, or
+  `node <autodev-cli>/….js`. An entry that only mentions AutoDev (`./x.sh autodev-cli`,
+  `npx some-pkg autodev-cli`, a git or tarball spec) is counted under `skipped.notOurs` /
+  treated as a third-party npx server, and never run.
+- By default (turn it off with `--no-version-probe`) it runs AutoDev's CLI with `--version`
+  to see it really starts, and times that. For an npx entry that is npx's installed copy,
+  run with `node` directly: the doctor never runs npx for an AutoDev entry, so it can't
+  start a download (or leave a half-finished one).
+- `--probe-third-party` also starts each other npx server once and times its MCP
+  `initialize`. That runs their code, and npm writes their arguments into its own logs
+  (`<npm cache>/_logs/`), as it does whenever an editor starts them. A first download gets
+  up to 3 minutes and is stopped with SIGTERM before SIGKILL; a folder left half-written by
+  the doctor's own probe is reported as "still downloading", not as broken. `mcp-operate` is
+  never started: a second office bridge takes the folder's office connection over from the
+  running one for good.
+
+Probes run from an empty temporary folder (so a `node_modules/autodev-cli` in the project
+can't answer for them; one older than the entry needs is reported separately), each with a
+timeout (`--timeout`, default 30 s) and the whole check with a deadline (`--deadline`,
+default 120 s). Every probe's process tree is killed when it ends, when the doctor exits or
+is interrupted (SIGINT/SIGTERM/SIGHUP), and by `killMcpDoctorProbes()` for library callers.
+
+### Repair
 
 `--repair` deletes only `_npx/<hash>` folders that are incomplete autodev-cli installs: real
-folders directly inside the npx cache whose `package.json` lists nothing but autodev-cli.
-npx downloads a fresh copy on the next start. It never touches a global install and never
-edits an MCP config.
+folders directly inside the npx cache whose `package.json` lists nothing but autodev-cli. It
+leaves alone any folder that changed in the last 10 minutes or that a live process uses
+(Linux: its cwd, arguments or open files), and lists those as "try again later". A folder is
+renamed aside before it is deleted, so a concurrent npx never sees it half-deleted. npx
+downloads a fresh copy on the next start. It never touches a global install and never edits
+an MCP config.
 
-Nothing secret is printed. Commands are shown with `--key ***`, env values are passed to
-the probes but never shown, and anything a probe prints is scrubbed. The doctor doesn't see
-the editor's environment: it uses the PATH of the shell that runs it, which can differ
-from the PATH VS Code starts servers with.
+Nothing secret is printed. Commands are shown with `--key ***`, package specs and every
+other string in the report have URL credentials and token shapes masked, env values are
+passed to the probes but never shown, and anything a probe prints is scrubbed. The doctor
+doesn't see the editor's environment: it uses the PATH of the shell that runs it, which can
+differ from the PATH VS Code starts servers with.
 
 Programs use the library entry:
 
 ```js
-const { runMcpDoctor, repairMcpDoctor, formatMcpDoctorReport } = require('autodev-cli/mcp-doctor');
-const report = await runMcpDoctor('/path/to/folder', { timeoutMs: 30_000, startProbe: false });
+const { runMcpDoctor, repairMcpDoctor, formatMcpDoctorReport, killMcpDoctorProbes } = require('autodev-cli/mcp-doctor');
+const report = await runMcpDoctor('/path/to/folder', { versionProbe: false }); // read-only
 // report.status: 'ok' | 'warn' | 'error'; report.entries[].findings[]: { status, reason, fix?, command?, repairable? }
+// on your own shutdown: killMcpDoctorProbes()
 ```
 
 `MCP_DOCTOR_API` (currently `1`) changes only on a breaking change to the exports or the

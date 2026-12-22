@@ -65,7 +65,7 @@ const PATTERNS: readonly RedactPattern[] = [
   // before the keyword (`API_KEY=…`, `TOKEN=…`, `PASSWORD=…`, `SECRET=…`).
   // The prefix is optional: an earlier form required one leading [A-Z], which
   // consumed the first letter of a bare keyword so `API_KEY=` never matched.
-  { name: 'env_var_secret', re: /((?:[A-Z][A-Z0-9_]*)?(?:TOKEN|SECRET|API[_-]?KEY|PASSWORD|PASSWD)[A-Z0-9_]*\s*[:=]\s*["']?)[A-Za-z0-9/_+.=-]{15,}/g, replacement: '$1REDACTED' },
+  { name: 'env_var_secret', re: /(?<![A-Z0-9_])((?:[A-Z][A-Z0-9_]*)?(?:TOKEN|SECRET|API[_-]?KEY|PASSWORD|PASSWD)[A-Z0-9_]*\s*[:=]\s*["']?)[A-Za-z0-9/_+.=-]{15,}/g, replacement: '$1REDACTED' },
   // ── Our own pixel-office agent credential shapes ────────────────────────────
   // These are the office agent api_keys (`agt_…`) and personal access tokens
   // (`pat_…`). They authenticate a character to the office and must NEVER show

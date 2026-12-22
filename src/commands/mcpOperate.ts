@@ -146,7 +146,7 @@ export function canRunAsTask(params: unknown): boolean {
 const RAW_ARGUMENT_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
   vault_set: new Set(['value']),
   write_file: new Set(['content']),
-  set_mcp_servers: new Set(['env', 'args', 'headers']),
+  set_mcp_servers: new Set(['env', 'args', 'headers', 'url']),
 };
 
 function rpcToolName(body: unknown): string | null {
@@ -182,6 +182,8 @@ function redactOfficeValue(value: unknown, rawKeys: ReadonlySet<string> | undefi
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       const nextInArgs = inArgs || k === 'arguments';
       if (nextInArgs && rawKeys && rawKeys.has(k)) { out[k] = copyRaw(v); continue; }
+      // set_mcp_servers also accepts `servers` as a JSON string; keep it byte-for-byte.
+      if (nextInArgs && k === 'servers' && typeof v === 'string' && rawKeys === RAW_ARGUMENT_KEYS['set_mcp_servers']) { out[k] = v; continue; }
       out[k] = redactOfficeValue(v, rawKeys, nextInArgs);
     }
     return out;

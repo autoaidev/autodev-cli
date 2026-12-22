@@ -134,12 +134,21 @@ export function canRunAsTask(params: unknown): boolean {
   return !!caps?.extensions?.['io.modelcontextprotocol/tasks'];
 }
 
+/**
+ * Office-bound JSON-RPC body. Every string is passed through `redactSecrets`
+ * (task `output` / `message` / failure text included). Keys, ids and non-secret
+ * strings stay. The bearer api key travels as a header, not in this body.
+ */
+export function redactOfficeRpc<T>(body: T): T {
+  return redactDeep(body);
+}
+
 /** POST a JSON-RPC message to the remote operator MCP; resolve its JSON reply. */
-function proxy(endpoint: string, key: string, body: unknown, extraHeaders: Record<string, string> = {}): Promise<Record<string, unknown>> {
+export function proxy(endpoint: string, key: string, body: unknown, extraHeaders: Record<string, string> = {}): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const u = new URL(endpoint);
     const lib = u.protocol === 'https:' ? https : http;
-    const data = Buffer.from(JSON.stringify(body), 'utf8');
+    const data = Buffer.from(JSON.stringify(redactOfficeRpc(body)), 'utf8');
     const req = lib.request(u, {
       method: 'POST',
       headers: {
@@ -595,7 +604,7 @@ export function mcpOperateCommand(program: Command): void {
               resolve(resp);
             }
           });
-          socket!.sendFrame({ type: 'operator_request', id, method: body.method, params: body.params ?? {} });
+          socket!.sendFrame(redactOfficeRpc({ type: 'operator_request', id, method: body.method, params: body.params ?? {} }));
         });
       // Prefer the socket when ready; fall back to HTTP otherwise (startup handshake,
       // brief post-connect window, or --no-socket).
@@ -1612,7 +1621,7 @@ const off = workerOff();
           if (removed) { return null; } // nothing to forward to — the agent is gone
           if (typeof req.method === 'string' && req.method.startsWith('notifications/')) {
             // Fire-and-forget over the socket when ready, else HTTP.
-            if (wsReady()) { socket!.sendFrame({ type: 'operator_request', method: req.method, params: req.params ?? {} }); }
+            if (wsReady()) { socket!.sendFrame(redactOfficeRpc({ type: 'operator_request', method: req.method, params: req.params ?? {} })); }
             else { proxy(endpoint, key, req).catch(() => { /* best effort */ }); }
           }
           return null;

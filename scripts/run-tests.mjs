@@ -38,6 +38,7 @@ export const TESTS = [
   "test/presenceGuard.smoke.mjs",
   "test/cliExitHardFail.smoke.mjs",
   "test/redactSecrets.smoke.mjs",
+  "test/outboundRedact.smoke.mjs",
   "test/claudeUsage.smoke.mjs",
   "test/claudeTranscriptUsage.smoke.mjs",
   "test/graphStore.smoke.mjs",

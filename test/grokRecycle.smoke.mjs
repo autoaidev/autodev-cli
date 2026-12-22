@@ -350,7 +350,14 @@ if (process.platform !== 'win32') {
     const dt = Date.now() - t0;
     assert.ok(dt >= 450 && dt < 4000, `escalated after the grace (${dt} ms)`);
     assert.ok(esc && esc.length === 2, `both escalated: ${JSON.stringify(esc)}`);
-    assert.equal(alive(kids[0]), false, 'child gone too');
+    // terminateProcessTree treats a zombie as already dead. kill(pid, 0) stays
+    // true until the parent (or init) reaps it, which loses the race when the
+    // suite is busy. Yield so the SIGCHLD is handled, then wait until the pid
+    // is gone — a child that is still running fails this.
+    if (c.exitCode === null && c.signalCode === null) {
+      await Promise.race([new Promise((r) => c.once('exit', r)), sleep(2000)]);
+    }
+    assert.ok(await waitFor(() => !alive(kids[0]), 2000), 'child gone too');
   });
   ok('grokKillGraceMs: default 8000; env override; 0 allowed', () => {
     assert.equal(K.grokKillGraceMs({}), 8000);

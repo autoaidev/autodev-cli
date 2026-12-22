@@ -117,7 +117,7 @@ function wireClone(work, repo) {
 }
 
 const { validateGitSpec, parseGitSpec, githubRepoFromUrl, preparePrBranch, resumePrBranch, publishPr, loadPrState, prStatePath,
-  saveTaskGitSpec, loadTaskGitEntry, defaultBranchName, scrub, readPrMd } = await import('../out/git/prFlow.js');
+  saveTaskGitSpec, loadTaskGitEntry, defaultBranchName, scrub, readPrMd, rewrittenSection } = await import('../out/git/prFlow.js');
 
 let pass = 0;
 const ok = async (name, fn) => { await fn(); console.log('  ✓', name); pass++; };
@@ -330,7 +330,9 @@ try {
     assert.equal(git(R.bare, 'show', 'refs/heads/feature/docs:docs.md'), 'v2 on main');
     const c1 = ghState().comments.at(-1).body;
     assert.match(c1, /Rewritten commits/, 'the PR comment lists the rebased commit');
-    assert.match(c1, /→ [0-9a-f]{7} docs$/m, 'old → new sha + subject');
+    assert.match(c1, /→ [0-9a-f]{7} `docs`$/m, 'old → new sha + subject (in a code span)');
+    const sec = rewrittenSection([{ old: 'a'.repeat(40), new: 'b'.repeat(40), subject: 'fix for @alice, closes #123 and org/repo#9 `x`' }]);
+    assert.match(sec, /^- aaaaaaa → bbbbbbb `fix for @alice, closes #123 and org\/repo#9 'x'`$/m, '@mentions / #refs neutralised inside a code span');
     // second run: a REVIEWER commits on the PR head before prepare; the agent rewrites history → must not drop it
     git(R.seed, 'fetch', '-q', R.bare, 'feature/docs'); git(R.seed, 'checkout', '-q', '-B', 'feature/docs', 'FETCH_HEAD');
     fs.writeFileSync(path.join(R.seed, 'review.md'), 'reviewer note\n');
@@ -415,7 +417,7 @@ try {
     fs.writeFileSync(path.join(R.work, 'a.md'), 'a\n');
     assert.equal((await publishPr(R.work, spec(R, { prNumber: 31 }), { taskId: 'q1', taskTitle: 'a' })).prError, undefined);
     const qc = ghState().comments.at(-1).body;
-    assert.match(qc, /Rewritten commits/); assert.match(qc, / reviewer$/m, "the reviewer's rebased commit is listed");
+    assert.match(qc, /Rewritten commits/); assert.match(qc, / `reviewer`$/m, "the reviewer's rebased commit is listed");
     const st = loadPrState(R.work, 'q1');
     const revPrime = git(R.work, 'log', '--format=%H', '--author=rev@example.com', '-n', '1', 'refs/heads/feature/r');
     assert.ok(!(st.ownShas ?? []).includes(revPrime), "R' is not recorded as this run's own");
@@ -571,7 +573,7 @@ try {
   });
 
   await ok('fresh clone: CLI ignore entries go to .git/info/exclude; the tracked .gitignore is untouched', async () => {
-    const { ensureProjectIgnore, PROJECT_GITIGNORE_ENTRIES } = await import('../out/core/projectGitignore.js');
+    const { ensureProjectIgnore, projectIgnoreTarget, PROJECT_GITIGNORE_ENTRIES } = await import('../out/core/projectGitignore.js');
     const X = mkRepo();
     fs.writeFileSync(path.join(X.seed, '.gitignore'), 'node_modules/\n');
     git(X.seed, 'add', '-A'); git(X.seed, ...ID, 'commit', '-q', '-m', 'ignore');
@@ -579,6 +581,7 @@ try {
     git(X.work, 'fetch', '-q', 'origin'); git(X.work, 'reset', '-q', '--hard', 'origin/main');
     fs.mkdirSync(path.join(X.work, '.autodev'), { recursive: true });
     fs.writeFileSync(path.join(X.work, '.autodev', 'fresh-clone'), '');
+    assert.equal(projectIgnoreTarget(X.work, 'gitignore'), 'exclude', 'init logs .git/info/exclude here');
     const added = ensureProjectIgnore(X.work, 'gitignore');
     assert.ok(added.length >= PROJECT_GITIGNORE_ENTRIES.length - 1, 'entries added');
     assert.equal(fs.readFileSync(path.join(X.work, '.gitignore'), 'utf8'), 'node_modules/\n', 'tracked .gitignore untouched');
@@ -600,7 +603,12 @@ try {
     assert.deepEqual(git(X.work, 'show', '--name-only', '--format=', 'HEAD').split('\n'), ['x.txt']);
     // a non-fresh repo keeps the historic .gitignore behaviour
     const Y = mkRepo();
+    assert.equal(projectIgnoreTarget(Y.work, 'gitignore'), 'gitignore');
     ensureProjectIgnore(Y.work, 'gitignore');
+    // a fresh-clone marker outside any git repo falls back to .gitignore (and init says so)
+    const Z = fs.mkdtempSync(path.join(TMP, 'nogit-'));
+    fs.mkdirSync(path.join(Z, '.autodev')); fs.writeFileSync(path.join(Z, '.autodev', 'fresh-clone'), '');
+    assert.equal(projectIgnoreTarget(Z, 'gitignore'), 'gitignore');
     assert.match(fs.readFileSync(path.join(Y.work, '.gitignore'), 'utf8'), /^\.mcp\.json$/m);
   });
 

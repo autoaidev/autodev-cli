@@ -347,8 +347,16 @@ export function isFreshCloneRoot(root: string): boolean {
  * checkouts / rebases and must never reach a PR).
  */
 export function ensureProjectIgnore(root: string, mode: GitIgnoreMode): string[] {
-  if (mode === 'off') { return []; }
+  const target = projectIgnoreTarget(root, mode);
+  if (target === 'off') { return []; }
   if (mode === 'exclude') { return ensureGitExclude(root); }
-  if (isFreshCloneRoot(root) && gitExcludeTarget(root)) { return ensureGitExclude(root, PROJECT_GITIGNORE_ENTRIES); }
+  if (target === 'exclude') { return ensureGitExclude(root, PROJECT_GITIGNORE_ENTRIES); }
   return ensureProjectGitignore(root);
+}
+
+/** Which file ensureProjectIgnore writes for `root` / `mode` (for log lines). */
+export function projectIgnoreTarget(root: string, mode: GitIgnoreMode): 'gitignore' | 'exclude' | 'off' {
+  if (mode === 'off') { return 'off'; }
+  if (mode === 'exclude') { return 'exclude'; }
+  return isFreshCloneRoot(root) && gitExcludeTarget(root) ? 'exclude' : 'gitignore';
 }

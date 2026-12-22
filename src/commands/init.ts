@@ -4,7 +4,7 @@ import { Command } from 'commander';
 import { log } from '../logger';
 import { SETTINGS_DEFAULTS, omitDefaultedKeys } from '../core/settingsLoader';
 import { writeFileSecure } from '../core/secureFile';
-import { ensureProjectIgnore, isFreshCloneRoot } from '../core/projectGitignore';
+import { ensureProjectIgnore, projectIgnoreTarget } from '../core/projectGitignore';
 import { installHooks, areHooksInstalled } from '../hooksManager';
 import {
   IdeId,
@@ -152,7 +152,7 @@ export function runInit(workspacePath: string | undefined, opts: InitOpts): void
   // config out of git.
   // A deployer fresh clone keeps them in .git/info/exclude (the repo's tracked
   // .gitignore is never edited there — see ensureProjectIgnore).
-  const toExclude = isFreshCloneRoot(cwd);
+  const toExclude = projectIgnoreTarget(cwd, 'gitignore') === 'exclude';
   const added = ensureProjectIgnore(cwd, 'gitignore');
   if (added.length > 0) {
     log.success(`Added ${added.length} entr${added.length === 1 ? 'y' : 'ies'} to ${toExclude ? '.git/info/exclude' : '.gitignore'} (${added.join(', ')})`);

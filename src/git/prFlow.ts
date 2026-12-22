@@ -835,7 +835,9 @@ export function readPrMd(root: string): { title: string; body: string } | null {
 /** PR-comment section listing others' commits a rebase replaced ('' when none). */
 export function rewrittenSection(list: readonly RewrittenCommit[]): string {
   if (!list.length) { return ''; }
-  const shown = list.slice(0, 20).map((r) => `- ${r.old.slice(0, 7)} → ${r.new.slice(0, 7)} ${truncate(r.subject.replace(/[\r\n]+/g, ' ').replace(/`/g, "'"), 120)}`);
+  // Other people's subjects go in a code span: an `@name` or `#123` there must
+  // not ping anyone or cross-link an issue from the CLI's comment.
+  const shown = list.slice(0, 20).map((r) => `- ${r.old.slice(0, 7)} → ${r.new.slice(0, 7)} \`${truncate(r.subject.replace(/[\r\n]+/g, ' ').replace(/`/g, "'"), 120)}\``);
   const more = list.length > shown.length ? `\n- … and ${list.length - shown.length} more` : '';
   return `**Rewritten commits** — this push rebased ${list.length} commit(s) that were already on the PR head and not made by this run (same author, date and subject; new SHA). Please check them:\n${shown.join('\n')}${more}\n\n`;
 }

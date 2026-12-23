@@ -93,8 +93,22 @@ The office can give a character MCP servers (an `mcp_update`), for example its m
 | Pushed entry | Accepted |
 |---|---|
 | plain `http`/`sse` | Always. It starts no program here. Your own entry of the same name stays as it is. |
-| runs a `command`, or contains something a client fills in from this computer (`${VAR}`, `$(…)`, `{env:…}`, `{file:…}`) | Only after `autodev config set mcpUpdateEnabled true`. The pushed set then replaces all your user entries. |
+| `enabled: false` | Not written. If AutoDev previously wrote that server for the office, it is removed from `.mcp.json` and from every provider config the sync writes. A server you added yourself is left as it is. |
+| runs a `command`, or contains something a client fills in from this computer (`${VAR}`, `$(…)`, `{env:…}`, `{file:…}`) | Only after `autodev config set mcpUpdateEnabled true`. Without an explicit name list (below), the pushed set then replaces all your user entries. |
 | has a `headersHelper`, uses a shell, or runs AutoDev itself (except the office's own Jira bridge) | Never |
+
+A push may include `names`, the full list of servers the office is responsible for. A name
+that is no longer on that list, or an entry sent with `enabled: false`, is removed from the
+configs AutoDev writes. A name that stays on the list but has no new entry — or whose new
+entry this CLI refuses — keeps the server already written. An empty `names` list means the
+office currently pushes no servers, so every server AutoDev wrote for it is removed. Servers
+you added are kept. The names AutoDev wrote are recorded in `.autodev/pushed-mcp.json`
+(names only). A push with no `names` list —
+what an older office sends — does not treat an empty server map as a removal: that push
+changes nothing, as before.
+
+Turning a pushed server off and later sending it again without `enabled: false` writes it
+once more. A server you switched off yourself stays off until you enable it.
 
 In an attached folder (your own project) they go to `.autodev/mcp-remote.json` for the AutoDev
 loop only; `.mcp.json` is never changed. `mcp-operate` writes `.mcp.json` only in a workspace

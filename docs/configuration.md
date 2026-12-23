@@ -439,6 +439,7 @@ Under `.autodev/`:
 | `copilot-mcp.json` | Per-workspace Copilot MCP config |
 | `opencode-acp.json` | Merged opencode config for ACP |
 | `synced-skills.json` | Skills synced from the office into `.claude/skills/` |
+| `pushed-mcp.json` | Names of MCP servers written by an office push (no urls or credentials); removed when empty |
 | `PROGRAM.md`, `profile/` | Agent profile sent to the provider |
 | `MESSAGE.md`, `messages/` | Per-turn message files and attachments |
 | `output/<provider>/` | Captured provider stdout (last 100 per provider); see `tail-output` |

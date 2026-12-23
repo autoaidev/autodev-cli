@@ -1230,7 +1230,7 @@ export class TaskLoopRunner implements LoopControl {
       this._webhookPoller.setOnSteer((text, onDelivered, id, messageId) => void this._onOfficeSteer(text, onDelivered, id, messageId));
       this._webhookPoller.setOnSteerWithdrawn((messageId) => { this._withdrawSteer(messageId); });
       this._webhookPoller.setOnCommand((cmd) => this._handleCommand(cmd));
-      this._webhookPoller.setOnMcpUpdate((entries) => this._handleMcpUpdate(entries));
+      this._webhookPoller.setOnMcpUpdate((entries, names) => this._handleMcpUpdate(entries, names));
       this._webhookPoller.setOnSkillUpdate((skills) => this._handleSkillUpdate(skills));
       this._webhookPoller.setOnSettingsUpdate((s) => this._handleSettingsUpdate(s));
       const loginPoller = this._webhookPoller;
@@ -1585,13 +1585,15 @@ export class TaskLoopRunner implements LoopControl {
     await this.start(savedCb);
   }
 
-  /** Handle mcp_update pushed from pixel-office: write .mcp.json, sync all providers, restart loop. */
-  private _handleMcpUpdate(entries: Record<string, unknown>): void {
+  /** Handle mcp_update: write config, sync providers, restart the loop when it changed. */
+  private _handleMcpUpdate(entries: Record<string, unknown>, names?: string[]): void {
     const root = this._workspaceRoot;
     if (!root) return;
     try {
-      // Nothing new (the office sends the same servers on every connect): keep running.
-      if (!applyPushedMcp(root, entries, this._settings?.mcpUpdateEnabled === true, (m) => this._cb?.log(m))) { return; }
+      // Nothing new (the same servers are sent on every connect): keep running.
+      // `names`, when present, is the sender's full list — an empty list removes
+      // servers this office wrote earlier.
+      if (!applyPushedMcp(root, entries, this._settings?.mcpUpdateEnabled === true, (m) => this._cb?.log(m), false, names)) { return; }
     } catch (err) {
       this._cb?.log(`⚠️ MCP update failed: ${err instanceof Error ? err.message : String(err)}`);
       return;

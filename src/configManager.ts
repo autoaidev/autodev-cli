@@ -5,7 +5,7 @@ import { McpServerManager, DEFAULT_MCP_SERVERS, CORE_BUILTIN_NAMES, McpServerEnt
 import { loadSettingsForRoot } from './core/settingsLoader';
 import { resolveMcpStartupTimeoutSec } from './core/mcpStartupTimeout';
 import { writeFileSecure } from './core/secureFile';
-import { loadProjectUserMcp, loadProjectAllMcp, saveProjectUserMcp, replaceProjectBuiltinMcp, ensureProjectMcpServersPresent, isRemoteMcp, projectMcpUnparseable, loadAttachedRemoteMcp, type McpJsonEntry, type McpJsonEntries } from './core/projectMcp';
+import { loadProjectUserMcp, loadProjectAllMcp, saveProjectUserMcp, replaceProjectBuiltinMcp, ensureProjectMcpServersPresent, isRemoteMcp, projectMcpUnparseable, loadAttachedRemoteMcp, loadPushedMcpNames, type McpJsonEntry, type McpJsonEntries } from './core/projectMcp';
 import { readJsonConfig, updateJsonConfig } from './core/jsoncFile';
 import { recordWarning } from './core/warnings';
 import { attachedPaths, autodevLauncher, isAttachedRoot, isOfficeMcpName } from './core/attachedFolder';
@@ -551,6 +551,11 @@ export class ConfigManager {
       ...Object.keys(loadProjectAllMcp(root)),
       ...baseServers.map(s => s.name),
       'pixel-office',
+      // Office-pushed names, including one just removed from .mcp.json. The push
+      // path widens this list before syncing and shrinks it after, so the loops
+      // below delete it from every provider file and a server the user added
+      // (never on the list) is left alone.
+      ...loadPushedMcpNames(root),
     ]);
 
     // Grant Claude permission + enable loading for EVERY enabled server (built-ins

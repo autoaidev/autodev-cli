@@ -220,6 +220,47 @@ function _readAll(root: string): McpJsonEntries {
 /** Path of the side store holding disabled MCP entries (relative to the workspace root). */
 export const DISABLED_MCP_FILE = DISABLED_FILE;
 
+// Names this workspace received from an office push. Provider sync uses the list
+// to prune a server that was just removed from .mcp.json — once it is gone, the
+// file no longer tells the sync which names AutoDev used to own. Only names, never
+// urls or credentials. Deleted when empty.
+const PUSHED_MCP_FILE = path.join('.autodev', 'pushed-mcp.json');
+
+function _pushedMcpFile(root: string): string { return path.join(root, PUSHED_MCP_FILE); }
+
+/** Server names last written by an office push, or [] when none have been. */
+export function loadPushedMcpNames(root: string): string[] {
+  try {
+    const raw = JSON.parse(fs.readFileSync(_pushedMcpFile(root), 'utf8'));
+    const arr = Array.isArray(raw) ? raw : (raw && typeof raw === 'object' && Array.isArray((raw as { names?: unknown }).names) ? (raw as { names: unknown[] }).names : []);
+    return arr.filter((n: unknown): n is string => typeof n === 'string' && n.length > 0);
+  } catch { return []; }
+}
+
+/** Replace the office-push name list. An empty list deletes the file. */
+export function savePushedMcpNames(root: string, names: readonly string[]): void {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const n of names) {
+    // Keep ordinary server names, including ones a stdio push used. Reject
+    // anything that could be a path or a prototype key.
+    if (typeof n !== 'string' || n.length < 1 || n.length > 128) continue;
+    if (/[\0\\/\p{Cc}]/u.test(n)) continue;
+    if (n === '__proto__' || n === 'constructor' || n === 'prototype') continue;
+    if (seen.has(n)) continue;
+    seen.add(n);
+    unique.push(n);
+  }
+  unique.sort();
+  const f = _pushedMcpFile(root);
+  if (unique.length === 0) {
+    try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch { /* ignore */ }
+    return;
+  }
+  if (!fs.existsSync(path.dirname(f))) fs.mkdirSync(path.dirname(f), { recursive: true });
+  writeFileSecure(f, JSON.stringify(unique, null, 2) + '\n');
+}
+
 /** Disabled MCP entries only (from the side store and any legacy enabled:false rows). */
 export function loadProjectDisabledMcp(root: string): McpJsonEntries {
   const out: McpJsonEntries = {};
@@ -323,18 +364,29 @@ export function saveProjectUserMcp(root: string, userEntries: McpJsonEntries): v
 }
 
 /**
- * Put office-pushed http entries among the user's own: earlier pushed ones (`_meta.from`)
+ * Put office-pushed entries among the user's own: earlier pushed ones (`_meta.from`)
  * are replaced or go, everything else stays. One the user switched off stays off.
+ * A pushed entry with `enabled: false` is not written — an earlier office copy of
+ * that name is removed, a server the user added is left as it is.
+ *
+ * By default only remote office entries are replaced (an older push of http servers).
+ * `allTransports` also replaces stdio entries this office wrote, used when the push
+ * is an authoritative list.
+ *
  * Returns the names not taken because the user has an entry of that name.
  */
-export function mergePushedMcp(root: string, pushed: McpJsonEntries): string[] {
-  const fromOffice = (e?: McpJsonEntry): boolean => e?._meta?.from === 'office' && isRemoteMcp(e);
+export function mergePushedMcp(root: string, pushed: McpJsonEntries, opts?: { allTransports?: boolean }): string[] {
+  const fromOffice = (e?: McpJsonEntry): boolean =>
+    !!e && e._meta?.from === 'office' && (opts?.allTransports === true || isRemoteMcp(e));
   const all = _readAll(root);
   const kept = Object.keys(pushed).filter((n) => Object.prototype.hasOwnProperty.call(all, n) && !fromOffice(all[n]));
   const off = new Set(Object.keys(all).filter((n) => all[n].enabled === false));
   for (const name of Object.keys(all)) { if (fromOffice(all[name])) { delete all[name]; } }
   for (const [name, e] of Object.entries(pushed)) {
     if (kept.includes(name)) { continue; }
+    // Turned off by the push. Already dropped above when we wrote it before;
+    // never store it again as an enabled server.
+    if (e.enabled === false) { continue; }
     all[name] = { ..._normalizeMcp(e), alwaysLoad: true, ...(off.has(name) ? { enabled: false } : {}), _meta: { from: 'office', managedBy: 'autoaidev', name, kind: 'user' } };
   }
   _writeAll(root, all);
@@ -439,7 +491,10 @@ export function saveAttachedRemoteMcp(root: string, entries: McpJsonEntries): vo
   fs.mkdirSync(path.dirname(f), { recursive: true });
   const clean: McpJsonEntries = {};
   for (const [name, raw] of Object.entries(entries)) {
-    if (!raw || (typeof raw.command !== 'string' && !isRemoteMcp(raw))) { continue; }
+    // `enabled: false` must not land here as a loadable server. Clients that
+    // read the loop's per-process config do not all honour the flag.
+    if (!raw || raw.enabled === false) { continue; }
+    if (typeof raw.command !== 'string' && !isRemoteMcp(raw)) { continue; }
     clean[name] = _normalizeMcp(raw);
   }
   writeFileSecure(f, JSON.stringify({ mcpServers: clean }, null, 2) + '\n');

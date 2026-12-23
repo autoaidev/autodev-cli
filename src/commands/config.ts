@@ -106,6 +106,10 @@ const CONSENT_SAYS: Record<ConsentKey, { on: string; off: string }> = {
     on: 'On: a separate claude with permissions bypassed does office tasks here while mcp-operate runs. Takes effect when mcp-operate next starts.',
     off: 'Off: office tasks wait for your session.',
   },
+  fileBrowserSecrets: {
+    on: 'On: the office file browser may open and download this folder\'s key files (.autodev/settings.json, .env, files holding the agent key). Anyone the office lets browse files can then read the agent key.',
+    off: 'Off: the office file browser does not serve files that hold the agent key or .env secrets.',
+  },
 };
 
 export function configCommand(program: Command): void {

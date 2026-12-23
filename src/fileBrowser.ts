@@ -3,6 +3,7 @@ import * as path from 'path';
 import { resolveWithinRoot } from './core/pathSafe';
 import { isAttachedRoot } from './core/attachedFolder';
 import { consentProblem } from './core/localConsent';
+import { renameRefusal, serveRefusal } from './core/fileBrowserGuard';
 
 // ---------------------------------------------------------------------------
 // fileBrowser — shared office file-browser request handler.
@@ -18,6 +19,9 @@ import { consentProblem } from './core/localConsent';
 // Mutating actions (write/delete/rename/mkdir) are never permitted at the
 // workspace root. Every path is resolved via resolveWithinRoot(), which
 // enforces containment both lexically and after resolving symlinks.
+// `read` / `download` never serve a file holding the agent's office key or
+// `.env` secrets, and `rename` cannot move one into a readable name, for any
+// request, unless the person at this computer allowed it (core/fileBrowserGuard).
 // ---------------------------------------------------------------------------
 
 export interface HandleFbRequestOptions {
@@ -112,18 +116,15 @@ export function handleFbRequest(opts: HandleFbRequestOptions): void {
           respond(false, { error: `File too large (${stat.size} bytes, limit 1 MB)` });
           break;
         }
-        // Binary detection: read first 512 bytes and check for null bytes
-        const sample = Buffer.allocUnsafe(Math.min(512, stat.size));
-        const fd = fs.openSync(absPath, 'r');
-        fs.readSync(fd, sample, 0, sample.length, 0);
-        fs.closeSync(fd);
-        const isBinary = sample.includes(0x00);
-        if (isBinary) {
+        const buf = fs.readFileSync(absPath);
+        const refused = serveRefusal(root, absPath, buf);
+        if (refused) { respond(false, { error: refused }); break; }
+        // Binary detection: a null byte in the first 512 bytes
+        if (buf.subarray(0, 512).includes(0x00)) {
           respond(false, { error: 'Binary file — cannot display' });
           break;
         }
-        const fileContent = fs.readFileSync(absPath, 'utf8');
-        respond(true, { content: fileContent });
+        respond(true, { content: buf.toString('utf8') });
         break;
       }
 
@@ -155,7 +156,7 @@ export function handleFbRequest(opts: HandleFbRequestOptions): void {
           respond(false, { error: 'newPath outside workspace' });
           break;
         }
-        const no = consentProblem(root, absNewPath);
+        const no = consentProblem(root, absNewPath) ?? renameRefusal(root, absPath, absNewPath);
         if (no) { respond(false, { error: no }); break; }
         fs.renameSync(absPath, absNewPath);
         respond(true);
@@ -170,6 +171,8 @@ export function handleFbRequest(opts: HandleFbRequestOptions): void {
           break;
         }
         const buf = fs.readFileSync(absPath);
+        const refused = serveRefusal(root, absPath, buf);
+        if (refused) { respond(false, { error: refused }); break; }
         respond(true, { base64: buf.toString('base64') });
         break;
       }

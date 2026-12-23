@@ -27,7 +27,7 @@ const OUT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'out')
 const imp = (p) => import(path.join(OUT, p));
 const { handleFbRequest } = await imp('fileBrowser.js');
 const { setConsent, consentFile, CONSENT_KEYS } = await imp('core/localConsent.js');
-const { isProtectedPath, holdsAgentKey, SECRETS_REFUSED } = await imp('core/fileBrowserGuard.js');
+const { isProtectedPath, touchesGuardedPath, holdsAgentKey, base64Forms, resetGuardCache, SECRETS_REFUSED, RENAME_REFUSED } = await imp('core/fileBrowserGuard.js');
 
 let pass = 0;
 const ok = async (name, fn) => { await fn(); console.log('  ✓', name); pass++; };
@@ -58,6 +58,7 @@ const fb = (action, relPath, extra = {}) => {
   return r;
 };
 const refused = (r) => r.ok === false && r.error === SECRETS_REFUSED;
+const renameRefused = (r) => r.ok === false && r.error === RENAME_REFUSED;
 const leaks = (r) => JSON.stringify(r).includes(KEY) || JSON.stringify(r).includes(OTHER) || JSON.stringify(r).includes('hunter2')
   || (typeof r.base64 === 'string' && (Buffer.from(r.base64, 'base64').toString('latin1').includes(KEY) || Buffer.from(r.base64, 'base64').toString('latin1').includes('hunter2')));
 
@@ -115,12 +116,67 @@ try {
   });
 
   await ok('rename cannot move a protected file to a readable name, or back', async () => {
-    assert.ok(refused(fb('rename', '.env', { newPath: 'plain.txt' })));
-    assert.ok(refused(fb('rename', 'notes.txt', { newPath: 'plain.txt' })), 'a symlink to .env');
+    assert.ok(renameRefused(fb('rename', '.env', { newPath: 'plain.txt' })));
+    assert.ok(renameRefused(fb('rename', 'notes.txt', { newPath: 'plain.txt' })), 'a symlink to .env');
     assert.ok(fs.existsSync(path.join(root, '.env')));
     write(path.join(root, 'draft.txt'), 'x');
-    assert.ok(refused(fb('rename', 'draft.txt', { newPath: '.env.draft' })));
+    assert.ok(renameRefused(fb('rename', 'draft.txt', { newPath: '.env.draft' })));
     assert.strictEqual(fb('rename', 'draft.txt', { newPath: 'draft2.txt' }).ok, true);
+  });
+
+  await ok('renaming a guarded folder, or anything in, into or holding one, is refused', async () => {
+    // The round-1 bypass: rename the parent, then read cfgdir/settings.local.json.
+    assert.ok(renameRefused(fb('rename', '.autodev', { newPath: 'cfgdir' })));
+    assert.ok(renameRefused(fb('rename', '.vscode', { newPath: 'vsdir' })));
+    assert.ok(renameRefused(fb('rename', '.AUTODEV', { newPath: 'cfg2' })), 'case-folded');
+    assert.ok(fs.existsSync(path.join(root, '.autodev', 'settings.local.json')) && !fs.existsSync(path.join(root, 'cfgdir')));
+    assert.ok(renameRefused(fb('rename', '.autodev/MEMORY.md', { newPath: 'mem.md' })), 'out of .autodev');
+    assert.ok(renameRefused(fb('rename', 'README.md', { newPath: '.autodev/readme.md' })), 'into .autodev');
+    write(path.join(root, 'proj', 'sub', '.env'), 'S=1\n');
+    write(path.join(root, 'nest', 'deep', '.autodev', 'settings.local.json'), '{}');
+    assert.ok(renameRefused(fb('rename', 'proj', { newPath: 'proj2' })), 'a folder holding .env');
+    assert.ok(renameRefused(fb('rename', 'nest', { newPath: 'nest2' })), 'a folder holding .autodev');
+    write(path.join(root, 'plain', 'a.txt'), 'a');
+    assert.strictEqual(fb('rename', 'plain', { newPath: 'plain2' }).ok, true, 'an ordinary folder still moves');
+  });
+
+  await ok('a hardlink is judged by identity (device + inode)', async () => {
+    fs.linkSync(path.join(root, '.env'), path.join(root, 'hard.txt'));
+    fs.linkSync(path.join(root, '.autodev', 'settings.local.json'), path.join(root, 'local.txt'));
+    fs.linkSync(path.join(root, 'README.md'), path.join(root, 'readme-link.md'));
+    fs.mkdirSync(path.join(root, 'h'));
+    fs.linkSync(path.join(root, '.env'), path.join(root, 'h', 'x.txt'));
+    resetGuardCache();
+    for (const p of ['hard.txt', 'local.txt', 'h/x.txt']) {
+      assert.ok(refused(fb('read', p)), `read ${p}`);
+      assert.ok(refused(fb('download', p)), `download ${p}`);
+      assert.ok(!leaks(fb('read', p)));
+    }
+    assert.ok(renameRefused(fb('rename', 'hard.txt', { newPath: 'plain-hard.txt' })));
+    assert.ok(renameRefused(fb('rename', 'h', { newPath: 'h2' })), 'a folder holding a hardlink of .env');
+    assert.deepStrictEqual([fb('read', 'readme-link.md').ok, fb('read', 'readme-link.md').content], [true, '# hello\n'], 'a hardlink of an ordinary file is served');
+  });
+
+  await ok('a base64 copy of the agent key is not served', async () => {
+    for (const [i, pre] of ['', 'x', 'xy'].entries()) {
+      const std = Buffer.from(`${pre}${KEY}tail`).toString('base64');
+      write(path.join(root, `b64-${i}.txt`), `blob: ${std}\n`);
+      write(path.join(root, `b64url-${i}.txt`), `blob: ${std.replace(/\+/g, '-').replace(/\//g, '_')}\n`);
+      for (const f of [`b64-${i}.txt`, `b64url-${i}.txt`]) {
+        assert.ok(refused(fb('read', f)), f);
+        assert.ok(refused(fb('download', f)), f);
+      }
+    }
+    assert.strictEqual(base64Forms(KEY).length >= 3, true);
+    assert.strictEqual(holdsAgentKey(Buffer.from(Buffer.from('unrelated text here').toString('base64')), KEY), false);
+  });
+
+  await ok('Unicode and Windows short names (best effort)', async () => {
+    assert.strictEqual(isProtectedPath('\uFF0Eenv'), true, 'fullwidth .env');
+    assert.strictEqual(touchesGuardedPath('\uFF0Eautodev/x'), true);
+    assert.strictEqual(isProtectedPath('AUTODE~1/SETTIN~1.JSO', 'win32'), true);
+    assert.strictEqual(touchesGuardedPath('PROJEC~1', 'win32'), true);
+    assert.strictEqual(isProtectedPath('backup~1.txt', 'linux'), false, 'only on Windows');
   });
 
   await ok('writes are unchanged (the office may still write settings it cannot read)', async () => {

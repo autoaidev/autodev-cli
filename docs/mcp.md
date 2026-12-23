@@ -93,12 +93,29 @@ The office can give a character MCP servers (an `mcp_update`), for example its m
 | Pushed entry | Accepted |
 |---|---|
 | plain `http`/`sse` | Always. It starts no program here. Your own entry of the same name stays as it is. |
-| runs a `command`, or contains something a client fills in from this computer (`${VAR}`, `$(…)`, `{env:…}`, `{file:…}`) | Only after `autodev config set mcpUpdateEnabled true`. The pushed set then replaces all your user entries. |
+| `enabled: false` (also `"false"` or `0`) | Not written, and its key is not stored. If AutoDev previously wrote that server for the office, it is removed from `.mcp.json` and from every provider config the sync writes. A server you added yourself is left as it is. |
+| runs a `command`, or contains something a client fills in from this computer (`${VAR}`, `$(…)`, `{env:…}`, `{file:…}`) | Only after `autodev config set mcpUpdateEnabled true`. An older push with that opt-in replaces your user entries. A push that includes `removed` does not: it only adds, updates, and unloads the names it lists. |
 | has a `headersHelper`, uses a shell, or runs AutoDev itself (except the office's own Jira bridge) | Never |
 
+A push may include `removed`, the office servers to unload. Servers in `mcpServers` are
+added or updated. A server the push does not mention stays, including one whose new body
+this CLI refuses. An empty `mcpServers` together with `removed` unloads those names; it
+is not "no change". Only a server AutoDev wrote for the office is removed (the names are
+recorded in `.autodev/pushed-mcp.json`, names only). A server you added under the same
+name is left as it is, in `.mcp.json` and in every other provider file. A push that
+includes `removed` never replaces your own servers, even when `mcpUpdateEnabled` is on.
+
+A push with no `removed` list — what an older office sends — does not treat an empty
+server map as a removal: that push changes nothing, as before. A non-empty push from
+that older sender still replaces the previous remote office set.
+
+Turning a pushed server off and later sending it again without `enabled: false` writes it
+once more. A server you switched off yourself stays off until you enable it.
+
 In an attached folder (your own project) they go to `.autodev/mcp-remote.json` for the AutoDev
-loop only; `.mcp.json` is never changed. `mcp-operate` writes `.mcp.json` only in a workspace
-AutoDev is bound to, and not when git tracks that file, unless `mcpUpdateEnabled` is on.
+loop only; `.mcp.json` is never changed. `mcp-operate` adds servers to `.mcp.json` only in a
+workspace AutoDev is bound to, and not when git tracks that file, unless `mcpUpdateEnabled`
+is on. It can still remove a server it already wrote.
 
 ## The sync (fan-out)
 

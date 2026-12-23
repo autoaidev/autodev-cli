@@ -205,7 +205,7 @@ export class WebhookPoller {
     }
   }
 
-  setOnMcpUpdate(cb: (entries: Record<string, unknown>) => void): void {
+  setOnMcpUpdate(cb: (entries: Record<string, unknown>, removed?: string[]) => void): void {
     if (this._impl instanceof WebSocketPoller) {
       this._impl.setOnMcpUpdate(cb);
     }

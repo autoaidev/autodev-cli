@@ -16,6 +16,7 @@ import { handleGitRequest } from './git/gitRequest';
 import { buildWsUpgradeRequest } from './wsHandshake';
 import { applyPersonaToSoul, type AgentPersona } from './connect';
 import { matchAgentRemovedFrame, type AgentRemovedInfo } from './core/agentRemoved';
+import { readMcpUpdateFrame } from './core/pushedMcp';
 
 // ---------------------------------------------------------------------------
 // WebSocketPoller — persistent WS connection for ws:// / wss:// endpoints
@@ -53,7 +54,7 @@ export class WebSocketPoller {
   private _onSteer: ((text: string, onDelivered: () => void, id?: string, messageId?: string) => void) | null = null;
   private _onSteerWithdrawn: ((messageId: string) => void) | null = null;
   private _onCommand: ((cmd: string) => void) | null = null;
-  private _onMcpUpdate: ((entries: Record<string, unknown>) => void) | null = null;
+  private _onMcpUpdate: ((entries: Record<string, unknown>, removed?: string[]) => void) | null = null;
   private _onSkillUpdate: ((skills: unknown[]) => void) | null = null;
   private _onSettingsUpdate: ((settings: Record<string, unknown>) => void) | null = null;
   private _onProviderLogin: ((msg: Record<string, unknown>) => void) | null = null;
@@ -149,8 +150,8 @@ export class WebSocketPoller {
   /** Called when a slash command (e.g. /restart) is received via WS push. */
   setOnCommand(cb: (cmd: string) => void): void { this._onCommand = cb; }
 
-  /** Called when a mcp_update frame arrives — receives the new mcpServers map. */
-  setOnMcpUpdate(cb: (entries: Record<string, unknown>) => void): void { this._onMcpUpdate = cb; }
+  /** Called when a mcp_update frame arrives — the server map, plus `removed` when the sender sent that list. */
+  setOnMcpUpdate(cb: (entries: Record<string, unknown>, removed?: string[]) => void): void { this._onMcpUpdate = cb; }
 
   /** Called when a skill_update frame arrives — receives the agent's full effective skill set. */
   setOnSkillUpdate(cb: (skills: unknown[]) => void): void { this._onSkillUpdate = cb; }
@@ -648,10 +649,8 @@ export class WebSocketPoller {
     // ── MCP update from pixel-office ─────────────────────────────────────────
 
     if (msgType === 'mcp_update') {
-      const entries = msg['mcpServers'] as Record<string, unknown> | undefined;
-      if (entries && typeof entries === 'object') {
-        this._onMcpUpdate?.(entries);
-      }
+      const frame = readMcpUpdateFrame(msg);
+      if (frame) { this._onMcpUpdate?.(frame.entries, frame.removed); }
       return;
     }
 

@@ -114,13 +114,14 @@ Written by `connect`, `office`, or the top-level `--connect`/`--setup-url`.
 The office can change only `skillUpdateEnabled`, and turn `mcpUpdateEnabled` off, remotely
 (via a `settings_update` frame).
 
-Two more are not in this file. `autodev config set` keeps them in `~/.autodev/consent.json`,
+Three more are not in this file. `autodev config set` keeps them in `~/.autodev/consent.json`,
 by folder, because no file in a folder may decide them; here they have no effect:
 
 | Key | Default | Meaning |
 |---|---|---|
 | `sessionWake` | on once you connect your own session, else `false` | Office messages may start turns in your own session using `mcp-operate`; see [office.md](office.md#hearing-from-the-office-in-an-idle-session) |
 | `officeWorker` | `false` | `mcp-operate` runs a separate headless `claude`, permissions bypassed, for office tasks; see [office.md](office.md#the-office-worker) |
+| `fileBrowserSecrets` | `false` | The office file browser may read and download files that hold the agent's office key or environment secrets: `.autodev/settings*.json`, `.vscode/autodev.json`, `.env*`, and any file containing the agent key. Off, it refuses them to every request, and `rename` cannot move them to another name. Anyone allowed to browse files can read the agent key once this is on |
 
 ### Notifications and MCP
 

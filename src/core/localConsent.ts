@@ -5,12 +5,15 @@ import { parseJsonConfigText, readJsonConfig } from './jsoncFile';
 import { writeFileSecure } from './secureFile';
 
 // ---------------------------------------------------------------------------
-// localConsent — two switches only the person at THIS computer may turn on, because they
-// let people in the office make something run here:
+// localConsent — switches only the person at THIS computer may turn on, because they
+// let people in the office make something run here, or read what only this computer
+// should hold:
 //
-//   sessionWake   office messages may start turns in the user's own session;
-//   officeWorker  `mcp-operate` may run a separate headless claude, with permissions
-//                 bypassed, for office tasks and messages.
+//   sessionWake         office messages may start turns in the user's own session;
+//   officeWorker        `mcp-operate` may run a separate headless claude, with
+//                       permissions bypassed, for office tasks and messages;
+//   fileBrowserSecrets  the office file browser may serve files that hold the agent's
+//                       office key or `.env` secrets (core/fileBrowserGuard).
 //
 // They are kept per folder in `~/.autodev/consent.json`, NOT in the folder. Whatever a
 // folder contains may have been put there by somebody else: a commit, a symlink or
@@ -39,9 +42,9 @@ import { writeFileSecure } from './secureFile';
 // goes for a session that may run commands without asking: it can run `autodev config set`.
 // ---------------------------------------------------------------------------
 
-export type ConsentKey = 'sessionWake' | 'officeWorker';
+export type ConsentKey = 'sessionWake' | 'officeWorker' | 'fileBrowserSecrets';
 
-export const CONSENT_KEYS: readonly ConsentKey[] = ['sessionWake', 'officeWorker'];
+export const CONSENT_KEYS: readonly ConsentKey[] = ['sessionWake', 'officeWorker', 'fileBrowserSecrets'];
 
 /** The same switch for a plain http MCP entry, in the user's own Claude config. */
 export const WAKE_HEADER = 'X-Autodev-Wake';

@@ -103,6 +103,14 @@ await ok("where the user's own session runs, .mcp.json is never changed", () => 
   const git = (...a) => execFileSync('git', ['-c', 'user.email=a@b', '-c', 'user.name=t', ...a], { cwd: tracked, stdio: 'ignore' });
   git('init'); git('add', '.mcp.json'); git('commit', '-m', 'x');
   assert.strictEqual(unchanged(tracked, true), false, 'a file git tracks');
+  // The loop already wrote a server into that tracked file. The bridge may unload
+  // it, and still may not add another.
+  assert.strictEqual(applyPushedMcp(tracked, { syntheticmem: MEM }, false, () => {}, false), true);
+  assert.ok(names(tracked).includes('syntheticmem'));
+  assert.strictEqual(applyPushedMcp(tracked, {}, false, () => {}, true, ['syntheticmem']), true);
+  assert.ok(!names(tracked).includes('syntheticmem'), 'bridge unloaded the office server');
+  assert.ok(names(tracked).includes('db'), 'the user server stays');
+  assert.strictEqual(applyPushedMcp(tracked, { extra: MEM }, false, () => {}, true), false, 'bridge still refuses a new server');
   const workspace = folder(BOUND);
   applyPushedMcp(workspace, { syntheticmem: MEM }, false, () => {}, true);
   assert.deepStrictEqual(names(workspace), ['syntheticmem'], 'in an AutoDev workspace the bridge does write it');

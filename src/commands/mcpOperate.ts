@@ -758,14 +758,14 @@ export function mcpOperateCommand(program: Command): void {
       // it syncs the config to disk (pushedMcp.ts) and logs that a
       // relaunch is needed to spawn any newly-added stdio MCP servers. It also
       // refreshes the bridge's own feature gates from disk (fileBrowser/git/…).
-      const handleMcpUpdate = (entries: Record<string, unknown>, names?: string[]): void => {
+      const handleMcpUpdate = (entries: Record<string, unknown>, removed?: string[]): void => {
         // Refresh feature gates from disk first — mirrors the loop re-reading
         // settings on restart (a settings edit often accompanies an mcp_update).
         reloadBridgeSettings();
         try {
           // Serves the user's own session, perhaps in their own project: there it never
           // writes .mcp.json.
-          if (applyPushedMcp(cwd, entries, mcpUpdateEnabled, logErr, true, names)) { logErr('🔧 mcp_update: relaunch `autodev mcp-operate` to use the changed MCP servers.'); }
+          if (applyPushedMcp(cwd, entries, mcpUpdateEnabled, logErr, true, removed)) { logErr('🔧 mcp_update: relaunch `autodev mcp-operate` to use the changed MCP servers.'); }
         } catch (err) {
           logErr(`⚠️ MCP update failed: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -978,7 +978,7 @@ export function mcpOperateCommand(program: Command): void {
             // Live MCP-config reload frame from the office.
             if (msgType === 'mcp_update') {
               const frame = readMcpUpdateFrame(msg);
-              if (frame) { handleMcpUpdate(frame.entries, frame.names); }
+              if (frame) { handleMcpUpdate(frame.entries, frame.removed); }
               return;
             }
 

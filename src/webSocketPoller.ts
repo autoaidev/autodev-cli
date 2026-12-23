@@ -54,7 +54,7 @@ export class WebSocketPoller {
   private _onSteer: ((text: string, onDelivered: () => void, id?: string, messageId?: string) => void) | null = null;
   private _onSteerWithdrawn: ((messageId: string) => void) | null = null;
   private _onCommand: ((cmd: string) => void) | null = null;
-  private _onMcpUpdate: ((entries: Record<string, unknown>, names?: string[]) => void) | null = null;
+  private _onMcpUpdate: ((entries: Record<string, unknown>, removed?: string[]) => void) | null = null;
   private _onSkillUpdate: ((skills: unknown[]) => void) | null = null;
   private _onSettingsUpdate: ((settings: Record<string, unknown>) => void) | null = null;
   private _onProviderLogin: ((msg: Record<string, unknown>) => void) | null = null;
@@ -150,8 +150,8 @@ export class WebSocketPoller {
   /** Called when a slash command (e.g. /restart) is received via WS push. */
   setOnCommand(cb: (cmd: string) => void): void { this._onCommand = cb; }
 
-  /** Called when a mcp_update frame arrives — the server map, plus `names` when the sender sent that list. */
-  setOnMcpUpdate(cb: (entries: Record<string, unknown>, names?: string[]) => void): void { this._onMcpUpdate = cb; }
+  /** Called when a mcp_update frame arrives — the server map, plus `removed` when the sender sent that list. */
+  setOnMcpUpdate(cb: (entries: Record<string, unknown>, removed?: string[]) => void): void { this._onMcpUpdate = cb; }
 
   /** Called when a skill_update frame arrives — receives the agent's full effective skill set. */
   setOnSkillUpdate(cb: (skills: unknown[]) => void): void { this._onSkillUpdate = cb; }
@@ -650,7 +650,7 @@ export class WebSocketPoller {
 
     if (msgType === 'mcp_update') {
       const frame = readMcpUpdateFrame(msg);
-      if (frame) { this._onMcpUpdate?.(frame.entries, frame.names); }
+      if (frame) { this._onMcpUpdate?.(frame.entries, frame.removed); }
       return;
     }
 

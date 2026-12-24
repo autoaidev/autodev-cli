@@ -296,13 +296,14 @@ function urlTokenRe(): RegExp {
   // them out of the match keeps the closer when the URL itself is replaced.
   // `)` / `]` stay inside the match (they occur in real paths) and peelTrail
   // puts a trailing one back.
-  return /(?:https?|wss?):\/\/(?:(?!(?:https?|wss?):\/\/)[^\s<>"'`])+/gi;
+  // A markdown link `[text](url)` ends its text at `](`: stop there too.
+  return /(?:https?|wss?):\/\/(?:(?!(?:https?|wss?):\/\/|\]\()[^\s<>"'`])+/gi;
 }
 
 function peelTrail(raw: string): { url: string; trail: string } {
   let url = raw;
   let trail = '';
-  while (url.length > 0 && /[)\]}"'`.,;:!?]$/.test(url)) {
+  while (url.length > 0 && /[)\]}"'`.,;:!?*_~]$/.test(url)) {
     trail = url.slice(-1) + trail;
     url = url.slice(0, -1);
   }
@@ -394,7 +395,7 @@ function stripSchemeLessOfficeLinks(text: string, set: Set<string>): string {
   if (!hosts.length) { return text; }
   const alt = hosts.map((h) => h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
   const re = new RegExp(
-    `(^|[\\s(\\[<'"\`=])((?://)?(?:[^\\s@/<>'"\`]+@)?(?:[a-z0-9-]+\\.)*(?:${alt}))(?::\\d+)?([/?][^\\s]*)`,
+    `(^|[\\s(\\[<'"\`=*_~])((?://)?(?:[^\\s@/<>'"\`]+@)?(?:[a-z0-9-]+\\.)*(?:${alt}))(?::\\d+)?([/?](?:(?!\\]\\()[^\\s])*)`,
     'gi',
   );
   return text.replace(re, (full, pre: string, hostpart: string, tail: string) => {

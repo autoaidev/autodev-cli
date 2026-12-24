@@ -40,7 +40,7 @@ export function prCommand(program: Command): void {
   pr.command('prepare [path]')
     .description('Check out the task branch (new work from origin/<base>, or an open PR\'s head with --pr)')
     .requiredOption('--base <branch>', 'Base branch the PR targets')
-    .option('--branch <name>', 'New branch name (must start with autodev/; default autodev/<task-id>-<slug>, or autodev/<suffix>-<title> on a public repo)')
+    .option('--branch <name>', 'New branch name (must start with autodev/; default autodev/<12 hex>-<title-slug>; a supplied name is kept as given)')
     .option('--pr <number>', 'Edit mode: check out this open, same-repo PR\'s head branch')
     .option('--push', 'Push the branch right away (e.g. a leader feature branch)')
     .option('--repo <owner/name>', 'GitHub repo (default: from origin)')

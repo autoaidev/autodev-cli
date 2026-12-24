@@ -202,6 +202,9 @@ try {
     assert.equal(scrub('keep office.example in prose', ['office.example']), 'keep office.example in prose');
     assert.equal(scrub('https://notoffice.example/a', ['office.example']), 'https://notoffice.example/a');
     assert.equal(scrub('https://office.example.evil/a', ['office.example']), 'https://office.example.evil/a');
+    assert.equal(scrub('see [https://office.example/a](https://github.com/o/r/pull/1) end', ['office.example']), 'see [[redacted]](https://github.com/o/r/pull/1) end');
+    assert.equal(scrub('see [office.example/a](https://github.com/o/r) end', ['office.example']), 'see [[redacted]](https://github.com/o/r) end');
+    assert.equal(scrub('**office.example/x** and _https://office.example/y_', ['office.example']), '**[redacted]** and _[redacted]_');
   });
 
   // ── prepare ─────────────────────────────────────────────────────────────────

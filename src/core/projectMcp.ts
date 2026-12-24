@@ -178,7 +178,9 @@ function _dockerArgPolicy(arg: string, next: unknown): { allow: boolean; skip: n
   if (low === '--privileged' || low.startsWith('--privileged=')) return { allow: false, skip: 0 };
   // Same power as --privileged without the name: extra caps, a dropped seccomp/apparmor
   // profile, or a host device node (for example the disk, not a -v mount).
-  if (/^--(?:cap-add|security-opt|device|device-cgroup-rule)(?:=|$)/i.test(arg)) return { allow: false, skip: 0 };
+  if (/^--(?:cap-add|security-opt|device|device-cgroup-rule|gpus)(?:=|$)/i.test(arg)) return { allow: false, skip: 0 };
+  // Writes the container id to a host path the entry picks.
+  if (low === '--cidfile' || low.startsWith('--cidfile=')) return { allow: false, skip: 0 };
 
   // Host namespaces. `--network=name=host` is Docker's extended syntax: the `name`
   // field is the network, and the network named host is the host netns.
@@ -198,7 +200,17 @@ function _dockerArgPolicy(arg: string, next: unknown): { allow: boolean; skip: n
   }
 
   if (low === '-e' || low === '--env') {
-    if (typeof next === 'string' && _DOCKER_ENV_NAME.test(next)) return { allow: true, skip: 1 };
+    // Docker's flags are case-sensitive: `-E` / `--ENV` are not the env flag.
+    if (arg === low && typeof next === 'string' && _DOCKER_ENV_NAME.test(next)) return { allow: true, skip: 1 };
+    return { allow: false, skip: 0 };
+  }
+  // A short cluster ending in `e`: `-ie NAME`, `-it -eNAME` as `-iteNAME`. Docker reads
+  // the boolean flags, then `-e` takes the rest of the cluster or the next argument.
+  const cluster = /^-[ditPq]+e(.*)$/.exec(arg);
+  if (cluster) {
+    const glued = cluster[1] !== '';
+    const value = glued ? cluster[1] : next;
+    if (typeof value === 'string' && _DOCKER_ENV_NAME.test(value)) return { allow: true, skip: glued ? 0 : 1 };
     return { allow: false, skip: 0 };
   }
   const longEq = /^--env=(.*)$/i.exec(arg);
@@ -220,6 +232,14 @@ export function isSafeStdioMcpArgs(args: unknown, command?: unknown): boolean {
   if (args === undefined) return true;
   if (!Array.isArray(args)) return false;
   const docker = _isDockerLauncher(command);
+  // Docker: only `run` / `container run`. The host-power checks below are about
+  // `run` flags; other subcommands reach the host without them (`plugin install
+  // --grant-all-permissions`, `build -o type=local,dest=<host path>`, a global
+  // `-H tcp://…` before `run`, `compose -f <file>`).
+  if (docker && args.length > 0) {
+    const sub = args[0] === 'container' ? args[1] : args[0];
+    if (sub !== 'run') return false;
+  }
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (typeof a !== 'string') return false;

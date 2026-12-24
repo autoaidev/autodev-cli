@@ -16,16 +16,22 @@
 //   - never push to `base`; force only an edit-mode rebase, leased and losing no PR commit; new branches must start with
 //     `autodev/`, PR edit only on an OPEN same-repo PR; one `pull --rebase` retry
 //     on a non-fast-forward push, then fail;
-//   - a dirty tree (non-scaffold) refuses prepare; we never stash or reset.
+//   - a dirty tree (non-scaffold) refuses prepare; we never stash or reset;
+//   - a public repository, or one whose visibility cannot be confirmed, gets
+//     no task trailer, no agent footer and a branch name with no task id.
+//     Private repositories keep them. `prPublicOnly` forces the public rules.
 // ---------------------------------------------------------------------------
 
 import { execFile } from 'child_process';
+import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { redactSecrets } from '../core/redactSecrets';
 import { writeFileSecure } from '../core/secureFile';
 import { FRESH_CLONE_MARKER_REL } from '../core/projectGitignore';
+import { loadSettingsForRoot } from '../core/settingsLoader';
+import { loadUserConfig } from '../core/userConfig';
 
 /** Task git spec delivered by the office (contract 5.1). */
 export interface GitSpec {
@@ -65,6 +71,12 @@ export interface PrRecord {
   commits: number;
 }
 
+/**
+ * `public` means "do not publish task identifiers". Only an explicit private
+ * signal produces `private`; everything else stays `public`.
+ */
+export type RepoExposure = 'public' | 'private';
+
 /** What prepare recorded in `.autodev/pr/state-<taskId>.json`. */
 export interface PrState {
   taskId: string;
@@ -91,6 +103,12 @@ export interface PrState {
   /** Filled after a successful publish. */
   pr?: PrRecord;
   publishedAt?: string;
+  /**
+   * Visibility decided once for this task (prepare) and reused on publish.
+   * `public` includes "not confirmed private" — unknown hosts and failed
+   * lookups stay on the public side.
+   */
+  repoExposure?: RepoExposure;
 }
 
 export interface PublishResult { pr?: PrRecord; prError?: string }
@@ -194,11 +212,73 @@ export function parseGitSpec(raw: unknown): { spec?: GitSpec; error?: string } {
   try { return { spec: validateGitSpec(raw) }; } catch (e) { return { error: (e as Error).message }; }
 }
 
-/** `autodev/<taskId>-<slug≤40>` (the office normally sends its own D3 name). */
+function titleSlug(title: string, max = 40): string {
+  return String(title || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, max).replace(/-+$/g, '');
+}
+
+/** Task id as it would appear in {@link defaultBranchName}. */
+function taskIdToken(taskId: string): string {
+  return String(taskId || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+}
+
+/** Ids to look for: the branch-safe form, and the raw id when it uses `_` or `.`. */
+function idNeedles(taskId: string): string[] {
+  const norm = taskIdToken(taskId);
+  const raw = String(taskId || '').toLowerCase().trim().slice(0, 80);
+  const out: string[] = [];
+  for (const id of [norm, raw]) {
+    if (id.length >= 2 && !out.includes(id)) { out.push(id); }
+  }
+  return out;
+}
+
+/** True when `text` contains the task id as its own token (not inside a longer word). */
+function containsIdToken(text: string, taskId: string): boolean {
+  const hay = String(text || '');
+  for (const id of idNeedles(taskId)) {
+    const esc = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(?:^|[^a-z0-9])${esc}(?![a-z0-9])`, 'i').test(hay)) { return true; }
+  }
+  return false;
+}
+
+/** `autodev/<taskId>-<slug≤40>` (private repos; the caller normally sends its own name). */
 export function defaultBranchName(taskId: string, title: string): string {
-  const slug = String(title || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/g, '');
-  const id = String(taskId || 'task').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'task';
+  const slug = titleSlug(title);
+  const id = taskIdToken(taskId) || 'task';
   return `${NEW_BRANCH_PREFIX}${id}${slug ? `-${slug}` : ''}`;
+}
+
+/**
+ * Public repositories: `autodev/<8 hex>-<title slug>`. The suffix is random
+ * (not derived from a task id). A long task id is removed from the title slug.
+ */
+export function publicBranchName(title: string, taskId = ''): string {
+  const banned = taskIdToken(taskId);
+  let slug = titleSlug(title);
+  if (containsIdToken(slug, taskId)) {
+    const esc = banned.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    slug = slug.replace(new RegExp(`(?:^|-)${esc}(?=-|$)`, 'ig'), '-').replace(/-{2,}/g, '-').replace(/^-+|-+$/g, '');
+  }
+  let tail = randomBytes(4).toString('hex');
+  for (let i = 0; i < 6 && banned.length >= 4 && tail.includes(banned); i++) {
+    tail = randomBytes(4).toString('hex');
+  }
+  let name = `${NEW_BRANCH_PREFIX}${tail}${slug ? `-${slug}` : ''}`;
+  if (name.length > 200) { name = name.slice(0, 200).replace(/[./-]+$/g, ''); }
+  return name;
+}
+
+/**
+ * A supplied branch leaks when it has an extra path segment (the usual
+ * `<prefix>/<slug>/<id>-<title>` shape) or it contains the task id as its own
+ * token. A single segment such as `autodev/fix-login` does not.
+ */
+export function branchLeaksIdentity(branch: string, taskId: string): boolean {
+  if (!branch.startsWith(NEW_BRANCH_PREFIX)) { return true; }
+  const rest = branch.slice(NEW_BRANCH_PREFIX.length);
+  if (rest.includes('/')) { return true; }
+  return containsIdToken(rest, taskId);
 }
 
 /** Parse a github.com remote URL → `owner/name` (lowercased), or null. */
@@ -208,9 +288,142 @@ export function githubRepoFromUrl(url: string): string | null {
   return m ? `${m[1]}/${m[2]}`.toLowerCase() : null;
 }
 
-/** Strip credentials from URLs and redact secrets from text that may reach logs / the office. */
-export function scrub(text: string): string {
-  return redactSecrets(String(text ?? '').replace(/(https?:\/\/)[^\s/@]+@/gi, '$1***@'));
+function urlTokenRe(): RegExp {
+  return /(?:https?|wss?):\/\/(?:(?!(?:https?|wss?):\/\/)[^\s<>"'])+/gi;
+}
+
+function peelTrail(raw: string): { url: string; trail: string } {
+  let url = raw;
+  let trail = '';
+  while (url.length > 0 && /[)\].,;:!?]$/.test(url)) {
+    trail = url.slice(-1) + trail;
+    url = url.slice(0, -1);
+  }
+  return { url, trail };
+}
+
+/** Hostname of a URL token. A slash inside userinfo makes `new URL` throw; recover the host after the last `@`. */
+function hostnameOfUrl(url: string): string {
+  try { return new URL(url).hostname.toLowerCase(); } catch { /* loose parse */ }
+  let rest = url.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+  const at = rest.lastIndexOf('@');
+  if (at >= 0) { rest = rest.slice(at + 1); }
+  const cut = rest.search(/[/?#]/);
+  let host = (cut === -1 ? rest : rest.slice(0, cut)).replace(/:\d+$/, '');
+  if (host.startsWith('[') && host.endsWith(']')) { host = host.slice(1, -1); }
+  host = host.toLowerCase();
+  if (!host || !/^[a-z0-9.-]+$/.test(host)) { return ''; }
+  return host;
+}
+
+/** Replace `scheme://user:password@host` with `scheme://***@host`. Valid URLs use the parser so an `@` in the path is left alone. */
+function maskUrlUserinfo(text: string): string {
+  return text.replace(urlTokenRe(), (raw) => {
+    const { url, trail } = peelTrail(raw);
+    try {
+      const u = new URL(url);
+      if (!u.username && !u.password) { return raw; }
+      const pathAndMore = `${u.pathname}${u.search}${u.hash}`;
+      const tail = pathAndMore === '/' && !/[/?#]$/.test(url) ? '' : pathAndMore;
+      return `${u.protocol}//***@${u.host}${tail}${trail}`;
+    } catch { /* not a URL the parser accepts */ }
+    const m = url.match(/^([a-z][a-z0-9+.-]*:\/\/)([\s\S]+)$/i);
+    if (!m) { return raw; }
+    const at = m[2].lastIndexOf('@');
+    if (at <= 0) { return raw; }
+    const after = m[2].slice(at + 1);
+    const host = hostnameOfUrl(`${m[1]}${after}`);
+    if (!host || !host.includes('.')) { return raw; }
+    return `${m[1]}***@${after}${trail}`;
+  });
+}
+
+/** Strip credentials from URLs and redact secrets from text that may reach logs or a pull request. */
+export function scrub(text: string, officeHosts?: readonly string[]): string {
+  // Userinfo is masked first so a later host match still sees `https://***@host/...`.
+  const base = redactSecrets(maskUrlUserinfo(String(text ?? '')));
+  return officeHosts?.length ? stripOfficeHostUrls(base, officeHosts) : base;
+}
+
+/** Drop http(s) and ws(s) URLs whose hostname is a configured office host. */
+function stripOfficeHostUrls(text: string, hosts: readonly string[]): string {
+  const set = new Set(hosts.map((h) => h.toLowerCase()).filter(Boolean));
+  if (!set.size) { return text; }
+  return text.replace(urlTokenRe(), (raw) => {
+    const { url, trail } = peelTrail(raw);
+    const host = hostnameOfUrl(url);
+    if (!host || !set.has(host)) { return raw; }
+    return '[redacted]' + trail;
+  });
+}
+
+const GITHUB_HOSTS = new Set(['github.com', 'www.github.com', 'gist.github.com']);
+
+function hostnameOf(raw: string | undefined): string {
+  const s = String(raw || '').trim();
+  if (!s) { return ''; }
+  try {
+    const u = new URL(s);
+    if (!/^(https?|wss?):$/.test(u.protocol)) { return ''; }
+    return u.hostname.toLowerCase();
+  } catch { return ''; }
+}
+
+/**
+ * Hosts whose URLs must not appear in a public pull request: the workspace
+ * binding, the user login URL, and this task's own link. GitHub hosts are
+ * never treated as one of these — stripping them would eat ordinary PR links.
+ */
+export function officeHostsFor(cwd: string, officeTaskUrl?: string): string[] {
+  const out = new Set<string>();
+  const add = (raw: string | undefined): void => {
+    const host = hostnameOf(raw);
+    if (!host || GITHUB_HOSTS.has(host)) { return; }
+    out.add(host);
+  };
+  try { add(loadSettingsForRoot(cwd).serverBaseUrl); } catch { /* unreadable settings */ }
+  try { add(loadUserConfig().baseUrl); } catch { /* no user config */ }
+  add(officeTaskUrl);
+  return [...out];
+}
+
+const PR_PUBLIC_ENV = 'AUTODEV_PR_PUBLIC';
+
+/** True when public-repository rules are forced for every target. */
+export function prPublicOnlyEnabled(cwd: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = String(env[PR_PUBLIC_ENV] ?? '').trim().toLowerCase();
+  if (v === '1' || v === 'true' || v === 'yes' || v === 'on') { return true; }
+  try { return loadSettingsForRoot(cwd).prPublicOnly === true; } catch { return false; }
+}
+
+/**
+ * Fail safe. Private only when the payload says so, for GitHub or any other host.
+ * `visibility` of `public` or `internal` is public even when `private` is true —
+ * GitHub sets that flag on internal repositories, which a whole enterprise can
+ * read. A failed lookup, an empty body, or an unknown host with no private
+ * signal is public.
+ */
+export function repoExposureFrom(host: string, payloadText: string, ok: boolean): RepoExposure {
+  void host;
+  if (!ok || !explicitPrivate(payloadText)) { return 'public'; }
+  return 'private';
+}
+
+function explicitPrivate(payloadText: string): boolean {
+  const text = String(payloadText || '').trim();
+  if (!text) { return false; }
+  if (text.startsWith('{') || text.startsWith('[')) {
+    try {
+      const o = JSON.parse(text) as Record<string, unknown>;
+      if (!o || typeof o !== 'object' || Array.isArray(o)) { return false; }
+      const vis = typeof o['visibility'] === 'string' ? o['visibility'].toLowerCase() : '';
+      if (vis === 'public' || vis === 'internal') { return false; }
+      if (vis === 'private') { return true; }
+      return o['private'] === true;
+    } catch { return false; }
+  }
+  const bare = text.replace(/^"+|"+$/g, '').trim().toLowerCase();
+  return bare === 'private' || bare === 'true';
 }
 
 // ── process helpers ─────────────────────────────────────────────────────────
@@ -239,6 +452,8 @@ class Ctx {
   readonly timeoutMs: number;
   /** Explicit https URL of the spec repo — every fetch / push goes here, never via `origin` config. */
   remote = '';
+  /** Visibility for this call. Prepare stores it; publish reuses the saved value. */
+  exposure: RepoExposure | undefined;
   constructor(readonly cwd: string, opts: PrFlowOptions = {}) {
     this.log = opts.log ?? (() => {});
     this.gh = opts.ghBin || process.env['AUTODEV_GH_BIN'] || 'gh';
@@ -577,6 +792,52 @@ function parseJson<T>(s: string, what: string): T {
   try { return JSON.parse(s) as T; } catch { throw new PrFlowError(`${what}: unexpected output from gh`); }
 }
 
+/**
+ * One visibility decision per task. The switch wins over a saved value. A saved
+ * value wins over a second API call. Otherwise ask GitHub once; any failure is public.
+ */
+async function resolveRepoExposure(c: Ctx, spec: GitSpec, prior: PrState | null): Promise<RepoExposure> {
+  if (prPublicOnlyEnabled(c.cwd)) { c.exposure = 'public'; return 'public'; }
+  if (c.exposure) { return c.exposure; }
+  if (prior?.repoExposure === 'public' || prior?.repoExposure === 'private') {
+    c.exposure = prior.repoExposure;
+    return c.exposure;
+  }
+  const decided = await queryGithubExposure(c, spec);
+  c.exposure = decided;
+  return decided;
+}
+
+/** `gh api repos/{owner}/{repo}` — `visibility` or the REST `private` flag. Not GitHub, or a failed call: public. */
+async function queryGithubExposure(c: Ctx, spec: GitSpec): Promise<RepoExposure> {
+  let host = 'github.com';
+  try {
+    const u = new URL(c.remote);
+    if (u.hostname) { host = u.hostname.toLowerCase(); }
+  } catch { /* the explicit github URL is set after the origin check */ }
+  if (!GITHUB_HOSTS.has(host)) { return repoExposureFrom(host, '', false); }
+  const r = await c.ghRun(['api', `repos/${spec.repo}`, '--jq', '{visibility:.visibility,private:.private}']);
+  if (r.code !== 0) {
+    c.log('ℹ repository visibility unknown — treating as public');
+    return repoExposureFrom(host, '', false);
+  }
+  return repoExposureFrom(host, r.stdout, true);
+}
+
+function chooseNewBranch(spec: GitSpec, taskId: string, taskTitle: string | undefined, exposure: RepoExposure, prior: PrState | null): string {
+  if (exposure !== 'public') {
+    return spec.branch || defaultBranchName(taskId, spec.title || taskTitle || '');
+  }
+  // Continue the branch this task already opened. Do not mint a second one on retry,
+  // and do not keep a name that still carries a task id.
+  if (prior?.repoExposure === 'public' && prior.branch && isSafeBranchName(prior.branch)
+    && !branchLeaksIdentity(prior.branch, taskId)) {
+    return prior.branch;
+  }
+  if (spec.branch && !branchLeaksIdentity(spec.branch, taskId)) { return spec.branch; }
+  return publicBranchName(spec.title || taskTitle || '', taskId);
+}
+
 // ── prepare ─────────────────────────────────────────────────────────────────
 
 /**
@@ -605,6 +866,9 @@ export async function preparePrBranch(
   // A stale PR.md from an earlier task must not title this one.
   try { fs.rmSync(path.join(cwd, PR_MD), { force: true }); } catch { /* ignore */ }
 
+  const prior = loadPrState(cwd, opts.taskId);
+  const exposure = await resolveRepoExposure(c, spec, prior);
+
   let mode: 'new' | 'edit' = 'new';
   let branch: string;
   let base = spec.base;
@@ -628,7 +892,7 @@ export async function preparePrBranch(
     if (!(await fetchBranch(c, branch))) { throw new PrFlowError(`could not fetch the PR head branch "${branch}" from origin`); }
     await checkoutBranch(c, branch, `refs/remotes/origin/${branch}`, true, skipped);
   } else {
-    branch = spec.branch || defaultBranchName(opts.taskId, spec.title || opts.taskTitle || '');
+    branch = chooseNewBranch(spec, opts.taskId, opts.taskTitle, exposure, prior);
     if (!branch.startsWith(NEW_BRANCH_PREFIX)) { throw new PrFlowError(`new branches must start with "${NEW_BRANCH_PREFIX}"`); }
     await checkRefFormat(c, branch);
     if (branch === base) { throw new PrFlowError('branch must differ from base'); }
@@ -654,6 +918,7 @@ export async function preparePrBranch(
     taskId: opts.taskId, spec, mode, branch, base, baseSha: startSha || head, ...(mode === 'edit' ? { leaseSha: head } : {}),
     startedAt: new Date().toISOString(), prNumber: spec.prNumber ?? null,
     prevBranch: prevBranch && prevBranch !== branch ? prevBranch : null, fresh, skipWorktree: skipped,
+    repoExposure: exposure,
   };
   if (spec.pushOnPrepare) {
     if (branch === base) { throw new PrFlowError('refusing to push the base branch'); }
@@ -924,12 +1189,25 @@ async function publishPrOrThrow(cwd: string, specIn: GitSpec, ctx: PublishContex
   const { skipped } = await hideScaffold(c, false);
   if (st && skipped.length) { savePrState(cwd, { ...st, skipWorktree: [...new Set([...(st.skipWorktree ?? []), ...skipped])] }); }
   const md = readPrMd(cwd);
-  const title = truncate(scrub(ctx.title || md?.title || spec.title || firstLine(ctx.taskTitle) || 'AutoDev changes'), TITLE_MAX).replace(/[\r\n]+/g, ' ');
+  const exposure = await resolveRepoExposure(c, spec, st);
+  if (st && st.repoExposure !== exposure) {
+    const cur = loadPrState(cwd, ctx.taskId);
+    if (cur) { savePrState(cwd, { ...cur, repoExposure: exposure }); }
+  }
+  const redactOffice = exposure === 'public';
+  const hosts = redactOffice ? officeHostsFor(cwd, spec.officeTaskUrl) : [];
+  const clean = (s: string): string => {
+    const out = scrub(s, hosts);
+    return redactOffice ? out.replace(/^[ \t]*Office-Task:[^\n]*(?:\n|$)/gim, '') : out;
+  };
+  const title = truncate(clean(ctx.title || md?.title || spec.title || firstLine(ctx.taskTitle) || 'AutoDev changes'), TITLE_MAX).replace(/[\r\n]+/g, ' ').trim() || 'AutoDev changes';
   await c.gitOk(['add', '-A'], 'git add');
   const staged = await c.git(['diff', '--cached', '--quiet']);
   if (staged.code === 1) {
-    const msg = `${title}\n\n${truncate(scrub(md?.body || ctx.finalOutput || ''), 1500)}\n\nOffice-Task: ${ctx.taskId}\n`.replace(/\n{3,}/g, '\n\n');
-    const t = tmpFile(msg);
+    const committed = truncate(clean(md?.body || ctx.finalOutput || ''), 1500);
+    const trailer = redactOffice ? '' : `\n\nOffice-Task: ${ctx.taskId}\n`;
+    const msg = `${title}\n\n${committed}${trailer}`.replace(/\n{3,}/g, '\n\n');
+    const t = tmpFile(msg.endsWith('\n') ? msg : `${msg}\n`);
     try { await c.gitOk(['commit', '--quiet', '--no-verify', '-F', t.file], 'git commit'); } finally { t.cleanup(); }
   } else if (staged.code !== 0) {
     throw new PrFlowError(`git diff --cached failed: ${scrub(staged.stderr.trim()).slice(0, 400)}`);
@@ -953,16 +1231,19 @@ async function publishPrOrThrow(cwd: string, specIn: GitSpec, ctx: PublishContex
     if (cur) { savePrState(cwd, { ...cur, leaseSha: headSha, ownShas: [...new Set([...(cur.ownShas ?? []), ...pushed.own])].slice(-500) }); }
   }
 
-  const footer = `---\nOpened by AutoDev agent ${ctx.agentName ? scrub(ctx.agentName) : 'agent'} for office task ${spec.officeTaskUrl || ctx.taskId}`;
+  // Private repositories keep the footer. Public and unknown ones omit it entirely.
+  const footer = redactOffice
+    ? ''
+    : `---\nOpened by AutoDev agent ${ctx.agentName ? scrub(ctx.agentName) : 'agent'} for office task ${spec.officeTaskUrl || ctx.taskId}`;
   let created = false;
   let updated = false;
   let ref: string;
   if (mode === 'edit') {
     const n = st?.prNumber ?? spec.prNumber;
     if (!n) { throw new PrFlowError('edit mode without a PR number'); }
-    const summary = truncate(scrub(ctx.body || md?.body || md?.title || ctx.finalOutput || ''), BODY_MAX);
-    const comment = `**Follow-up: ${title}**\n\n${summary || '(no summary)'}\n\nPushed ${commits} commit(s) to \`${branch}\` (now at ${headSha.slice(0, 7)}).\n\n${rewrittenSection(pushed.rewritten)}${footer}\n`;
-    const t = tmpFile(scrub(comment));
+    const summary = truncate(clean(ctx.body || md?.body || md?.title || ctx.finalOutput || ''), BODY_MAX);
+    const comment = `**Follow-up: ${title}**\n\n${summary || '(no summary)'}\n\nPushed ${commits} commit(s) to \`${branch}\` (now at ${headSha.slice(0, 7)}).\n\n${rewrittenSection(pushed.rewritten)}${footer ? `${footer}\n` : ''}`;
+    const t = tmpFile(clean(comment));
     try { await c.ghOk(['pr', 'comment', String(n), '--repo', spec.repo, '--body-file', t.file], `gh pr comment ${n}`); } finally { t.cleanup(); }
     updated = true;
     ref = String(n);
@@ -973,8 +1254,11 @@ async function publishPrOrThrow(cwd: string, specIn: GitSpec, ctx: PublishContex
       updated = true;
       ref = String(existing[0].number);
     } else {
-      const body = `${truncate(scrub(ctx.body || md?.body || ctx.finalOutput || ''), BODY_MAX) || '_No description._'}\n\n${footer}\n`;
-      const t = tmpFile(scrub(body));
+      const summary = truncate(clean(ctx.body || md?.body || ctx.finalOutput || ''), BODY_MAX);
+      const body = footer
+        ? `${summary || '_No description._'}\n\n${footer}\n`
+        : `${summary || '_No description._'}\n`;
+      const t = tmpFile(clean(body));
       const args = ['pr', 'create', '--repo', spec.repo, '--base', base, '--head', branch, '--title', title, '--body-file', t.file];
       if (spec.draft) { args.push('--draft'); }
       let out = '';
@@ -1015,7 +1299,7 @@ export async function originRepo(cwd: string): Promise<string | null> {
 }
 
 /** The PR-mode block folded into each turn prompt of a git-spec task. */
-export function prModePromptBlock(st: Pick<PrState, 'branch' | 'base' | 'mode' | 'prNumber'>): string {
+export function prModePromptBlock(st: Pick<PrState, 'branch' | 'base' | 'mode' | 'prNumber' | 'repoExposure'>): string {
   const edit = st.mode === 'edit';
   return [
     '## PR mode (this task is delivered as a GitHub pull request)',
@@ -1023,6 +1307,7 @@ export function prModePromptBlock(st: Pick<PrState, 'branch' | 'base' | 'mode' |
     '- Do NOT `git push`, create branches, or open/edit PRs yourself — the harness commits, pushes and opens the PR when you mark the task done. Commit messages are optional.',
     `- Before finishing, write \`${PR_MD.replace(/\\/g, '/')}\`: first line = PR title, the rest = a markdown body (what changed, why, how to test).`,
     edit ? '- This is a follow-up on an existing PR: summarize what changed in THIS follow-up in that file (it becomes a PR comment).' : '',
+    st.repoExposure === 'public' ? '- This repository is public. Do not put task links or internal URLs in the PR title or body.' : '',
     '- Do not commit secrets, `.autodev/`, `TODO.md` or other scaffold files.',
     '- Keep QA output (screenshots, review notes, test logs) out of the repo: write it under `.autodev/` (e.g. `.autodev/qa/`), which is ignored. Never commit ad-hoc `docs/` (or other) folders of screenshots.',
   ].filter(Boolean).join('\n');

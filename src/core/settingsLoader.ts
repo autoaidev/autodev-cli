@@ -338,6 +338,14 @@ export interface AutodevSettings {
    * `autodev config set cozempicAutoInit true`.
    */
   cozempicAutoInit: boolean;
+  /**
+   * When true, PR mode uses the public-repository rules for every target:
+   * no task trailer, no agent/task footer, and branch names that do not carry
+   * a task id. Default false — private repositories keep those. The environment
+   * variable `AUTODEV_PR_PUBLIC` (`1` / `true` / `yes` / `on`) forces the same
+   * behaviour for every workspace.
+   */
+  prPublicOnly: boolean;
 }
 
 export const SETTINGS_DEFAULTS: AutodevSettings = {
@@ -416,6 +424,7 @@ export const SETTINGS_DEFAULTS: AutodevSettings = {
   agentId: '',
   mcpStartupTimeoutSec: 90,
   cozempicAutoInit: false,
+  prPublicOnly: false,
 };
 
 /**

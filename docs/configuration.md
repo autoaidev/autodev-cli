@@ -105,6 +105,7 @@ Written by `connect`, `office`, or the top-level `--connect`/`--setup-url`.
 | `hooksEnabled` | `false` | Forward hook events (`init` and `connect` set `true`) |
 | `enableFileBrowser` | `false` | Office file-browser panel |
 | `gitEnabled` | `false` | Office git panel and auto-commit |
+| `prPublicOnly` | `false` | PR mode treats every target as public: no task trailer, no agent footer, branch names carry no task id. `AUTODEV_PR_PUBLIC=1` forces the same for every workspace. See [pr-mode.md](pr-mode.md#public-repositories) |
 | `mcpUpdateEnabled` | `false` | Accept office-pushed MCP servers that run a program. Pushed `http` servers don't need it; see [mcp.md](mcp.md#servers-the-office-pushes) |
 | `skillUpdateEnabled` | `false` | Accept office-pushed skills (`skill_update`) |
 | `vncEnabled`, `vncHost`, `vncPort`, `vncPassword` | `false`, `""`, `5900`, `""` | VNC remote desktop (`vncPassword` is a secret) |

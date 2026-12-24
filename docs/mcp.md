@@ -112,6 +112,24 @@ that older sender still replaces the previous remote office set.
 Turning a pushed server off and later sending it again without `enabled: false` writes it
 once more. A server you switched off yourself stays off until you enable it.
 
+A pushed value may be a credential reference instead of the secret: an object
+`{"$cred":"<id>"}` used as an entire env value, an entire header value, or one
+`args` element. An optional `"$template"` string contains `{value}` once, for
+example `"Bearer {value}"`. A reference has to sit on a field the config writer
+keeps: a header on a remote server, or an env value or args element on a stdio
+server. Anything else is refused and nothing is written. This CLI resolves a
+kept reference only when it was built with
+that support and the office sends a grant and a resolve URL with the push (or
+asks the CLI to fetch a grant). The CLI does not create or sign the grant. The
+secret is written only into the MCP config files this CLI already writes, with
+the same permissions as any other pushed server, and is registered for redaction
+so logs, hook events and the MCP report do not repeat it. If the office does
+not send a grant, or resolution fails, that push is not written: the placeholder
+is never stored as text, the named servers are not started, and the report
+carries the status code only. `removed` on a push that contains a placeholder
+is applied in that same write, and only after resolution succeeds. A push that
+does not use `$cred` is unchanged, including `removed` and `enabled: false`.
+
 In an attached folder (your own project) they go to `.autodev/mcp-remote.json` for the AutoDev
 loop only; `.mcp.json` is never changed. `mcp-operate` adds servers to `.mcp.json` only in a
 workspace AutoDev is bound to, and not when git tracks that file, unless `mcpUpdateEnabled`

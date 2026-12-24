@@ -18,6 +18,7 @@ import { handleGitRequest } from '../git/gitRequest';
 import { VncSessionManager } from '../vnc/manager';
 import { RdpSessionManager } from '../rdp/manager';
 import { applyPushedMcp, readMcpUpdateFrame } from '../core/pushedMcp';
+import { mcpCredRefsMeta, type CredOffer } from '../core/mcpCredRefs';
 import { clearSessionBridgeMarker, isAttachedRoot, isLoopProcess, loopOwnsConnectionNotice, writeSessionBridgeMarker } from '../core/attachedFolder';
 import { sanitizeRemoteSkills, saveProjectSkills, foldSkillsIntoProfile, providerConsumesSkills } from '../core/projectSkills';
 import { applySkillsToSoul } from '../connect';
@@ -758,17 +759,30 @@ export function mcpOperateCommand(program: Command): void {
       // it syncs the config to disk (pushedMcp.ts) and logs that a
       // relaunch is needed to spawn any newly-added stdio MCP servers. It also
       // refreshes the bridge's own feature gates from disk (fileBrowser/git/…).
-      const handleMcpUpdate = (entries: Record<string, unknown>, removed?: string[]): void => {
+      const handleMcpUpdate = (entries: Record<string, unknown>, removed?: string[], cred?: CredOffer): void => {
         // Refresh feature gates from disk first — mirrors the loop re-reading
         // settings on restart (a settings edit often accompanies an mcp_update).
         reloadBridgeSettings();
+        const finish = (changed: boolean): void => {
+          if (changed) { logErr('🔧 mcp_update: relaunch `autodev mcp-operate` to use the changed MCP servers.'); }
+        };
+        let result: boolean | Promise<boolean>;
         try {
           // Serves the user's own session, perhaps in their own project: there it never
-          // writes .mcp.json.
-          if (applyPushedMcp(cwd, entries, mcpUpdateEnabled, logErr, true, removed)) { logErr('🔧 mcp_update: relaunch `autodev mcp-operate` to use the changed MCP servers.'); }
+          // writes .mcp.json. No `$cred` keeps this synchronous. A placeholder resolves
+          // before the write and does not relaunch when that fails.
+          result = applyPushedMcp(cwd, entries, mcpUpdateEnabled, logErr, true, removed, cred);
         } catch (err) {
           logErr(`⚠️ MCP update failed: ${err instanceof Error ? err.message : String(err)}`);
+          return;
         }
+        if (result && typeof (result as Promise<boolean>).then === 'function') {
+          void (result as Promise<boolean>).then(finish, (err: unknown) => {
+            logErr(`⚠️ MCP update failed: ${err instanceof Error ? err.message : String(err)}`);
+          });
+          return;
+        }
+        finish(result as boolean);
       };
 
       // ── Live skill reload (skill_update frame) ───────────────────────────────
@@ -901,6 +915,7 @@ export function mcpOperateCommand(program: Command): void {
             vncPort: vncEnabled ? (settings.vncPort ?? 5900) : undefined,
             rdpHost: rdpEnabled ? (settings.rdpHost || undefined) : undefined,
             rdpPort: rdpEnabled ? (settings.rdpPort ?? 3389) : undefined,
+            ...mcpCredRefsMeta(),
           },
           onMessage: (msg) => {
             const msgType = msg['type'] as string | undefined;
@@ -978,7 +993,7 @@ export function mcpOperateCommand(program: Command): void {
             // Live MCP-config reload frame from the office.
             if (msgType === 'mcp_update') {
               const frame = readMcpUpdateFrame(msg);
-              if (frame) { handleMcpUpdate(frame.entries, frame.removed); }
+              if (frame) { handleMcpUpdate(frame.entries, frame.removed, frame.cred); }
               return;
             }
 

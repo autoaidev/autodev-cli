@@ -1,7 +1,9 @@
-import { ConfigManager } from '../configManager';
+import { ConfigManager, type McpReportNote } from '../configManager';
 import { isAttachedRoot, isOfficeMcpName } from './attachedFolder';
+import { credPlaceholderScan, parseCredOffer, prepareCredEntries, type CredOffer } from './mcpCredRefs';
 import { gitTrackedUnder } from './projectGitignore';
 import { entryIsOff, isRemoteMcp, loadAttachedRemoteMcp, loadProjectAllMcp, loadProjectUserMcp, loadPushedMcpNames, mergePushedMcp, saveAttachedRemoteMcp, saveProjectUserMcp, savePushedMcpNames, sanitizeRemoteMcpEntries, type McpJsonEntries, type McpJsonEntry } from './projectMcp';
+import { redactSecrets } from './redactSecrets';
 import { readRawSettings } from './settingsLoader';
 
 // ---------------------------------------------------------------------------
@@ -78,13 +80,14 @@ export function explicitRemovedNames(msg: Record<string, unknown>): string[] | u
  * real update: unload those servers. An empty map with no `removed` is an older
  * sender and changes nothing once applied.
  */
-export function readMcpUpdateFrame(msg: Record<string, unknown>): { entries: Record<string, unknown>; removed?: string[] } | null {
+export function readMcpUpdateFrame(msg: Record<string, unknown>): { entries: Record<string, unknown>; removed?: string[]; cred?: CredOffer } | null {
   const raw = msg['mcpServers'];
   const entries = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
   const hasRemoved = Array.isArray(msg['removed']);
   const removed = explicitRemovedNames(msg);
   if (!entries && !hasRemoved) { return null; }
-  return { entries: entries ?? {}, ...(hasRemoved ? { removed: removed ?? [] } : {}) };
+  const cred = parseCredOffer(msg);
+  return { entries: entries ?? {}, ...(hasRemoved ? { removed: removed ?? [] } : {}), ...(cred ? { cred } : {}) };
 }
 
 /** Names this office wrote here: the sidecar, plus entries still tagged on disk. */
@@ -116,9 +119,77 @@ function officeEntries(root: string, attached: boolean): McpJsonEntries {
  *                  Omit it for an older sender (an empty push then changes nothing).
  *                  A frame that carries it is a merge: add or update `entries`, unload
  *                  the listed names this CLI wrote, and never replace user servers.
- * @returns whether the character's servers changed (a running loop then has to restart)
+ * @param offer    grant, resolve URL and expiry sent with the frame. Ignored when
+ *                  the map has no `$cred` placeholder (that path stays synchronous).
+ * @returns whether the character's servers changed (a running loop then has to restart).
+ *          A map with a `$cred` placeholder returns a Promise; any other map returns
+ *          a boolean, so existing callers can keep comparing the result to `true`.
  */
 export function applyPushedMcp(
+  root: string,
+  entries: Record<string, unknown>,
+  programs: boolean,
+  log: (m: string) => void,
+  bridge = false,
+  removed?: readonly string[],
+  offer?: CredOffer,
+): boolean | Promise<boolean> {
+  const scan = credPlaceholderScan(entries);
+  if (!scan.present) {
+    return applyPushedMcpNow(root, entries, programs, log, bridge, removed);
+  }
+  return applyResolvedCreds(root, entries, programs, log, bridge, removed, offer, scan);
+}
+
+async function applyResolvedCreds(
+  root: string,
+  entries: Record<string, unknown>,
+  programs: boolean,
+  log: (m: string) => void,
+  bridge: boolean,
+  removed: readonly string[] | undefined,
+  offer: CredOffer | undefined,
+  scan: ReturnType<typeof credPlaceholderScan>,
+): Promise<boolean> {
+  // Redact after resolution has registered values. The code-only line below
+  // has no secret in it; this still covers anything the writer logs later.
+  const safeLog = (m: string): void => { log(redactSecrets(m)); };
+  try {
+    const prepared = await prepareCredEntries(root, entries, offer, scan);
+    if (prepared.action === 'abort') {
+      safeLog(`mcp_update: not started (${prepared.code})`);
+      const notes: McpReportNote[] = prepared.servers.map((name) => {
+        const kind = reportKind(entries[name]);
+        return {
+          name,
+          builtin: false,
+          enabled: false,
+          detail: prepared.code,
+          ...(kind ? { kind } : {}),
+        };
+      });
+      await ConfigManager.reportProjectMcp(root, safeLog, notes);
+      return false;
+    }
+    return applyPushedMcpNow(root, prepared.entries, programs, safeLog, bridge, removed);
+  } catch {
+    safeLog('mcp_update: not started (grant_unavailable)');
+    await ConfigManager.reportProjectMcp(root, safeLog, scan.servers.map((name) => ({
+      name, builtin: false, enabled: false, detail: 'grant_unavailable',
+    })));
+    return false;
+  }
+}
+
+function reportKind(raw: unknown): 'stdio' | 'remote' | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { return undefined; }
+  const e = raw as Record<string, unknown>;
+  if (typeof e['url'] === 'string') { return 'remote'; }
+  if (typeof e['command'] === 'string') { return 'stdio'; }
+  return undefined;
+}
+
+function applyPushedMcpNow(
   root: string,
   entries: Record<string, unknown>,
   programs: boolean,

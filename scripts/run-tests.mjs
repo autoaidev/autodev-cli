@@ -30,6 +30,7 @@ export const TESTS = [
   "test/settingsUpdate.smoke.mjs",
   "test/pushedMcp.smoke.mjs",
   "test/pushedMcpEnabled.smoke.mjs",
+  "test/mcpCredRefs.smoke.mjs",
   "test/setupWritesOfficeMcp.smoke.mjs",
   "test/provisionNoGlobalMcp.smoke.mjs",
   "test/deprovisionCleans.smoke.mjs",

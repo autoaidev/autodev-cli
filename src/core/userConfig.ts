@@ -54,6 +54,11 @@ export interface UserConfig {
    * single limit. Read there, not here.
    */
   grokRecycle?: { enabled?: boolean; maxRssMb?: number; maxAgeHours?: number; maxTurns?: number };
+  /**
+   * When true, PR mode uses the public-repository rules for every workspace.
+   * `autodev config set --user prPublicOnly true`. `AUTODEV_PR_PUBLIC` still wins.
+   */
+  prPublicOnly?: boolean;
 }
 
 /** Absolute path to the user login config (~/.autodev/config.json). */
@@ -83,6 +88,7 @@ export function loadUserConfig(): UserConfig {
           ? obj.hookEvents : undefined,
         grokRecycle: obj.grokRecycle && typeof obj.grokRecycle === 'object' && !Array.isArray(obj.grokRecycle)
           ? obj.grokRecycle : undefined,
+        prPublicOnly: typeof obj.prPublicOnly === 'boolean' ? obj.prPublicOnly : undefined,
       };
     }
   } catch { /* missing / unreadable / bad JSON → treat as unconfigured */ }

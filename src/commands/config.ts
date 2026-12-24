@@ -63,6 +63,8 @@ const USER_SET_KEYS: Record<string, unknown> = {
   opencodeTelemetry: false,
   // Days an agent's own claude transcripts are kept (core/providerDiskPrune.ts); 0 = never removed.
   claudeTranscriptDays: CLAUDE_TRANSCRIPT_DAYS,
+  // PR mode: treat every repository as public (no task trailer, no agent footer).
+  prPublicOnly: false,
 };
 
 function setUserKey(key: string, value: string): void {

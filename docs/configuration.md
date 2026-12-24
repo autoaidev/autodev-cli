@@ -105,7 +105,7 @@ Written by `connect`, `office`, or the top-level `--connect`/`--setup-url`.
 | `hooksEnabled` | `false` | Forward hook events (`init` and `connect` set `true`) |
 | `enableFileBrowser` | `false` | Office file-browser panel |
 | `gitEnabled` | `false` | Office git panel and auto-commit |
-| `prPublicOnly` | `false` | PR mode treats every target as public: no task trailer, no agent footer, branch names carry no task id. `AUTODEV_PR_PUBLIC=1` forces the same for every workspace. See [pr-mode.md](pr-mode.md#public-repositories) |
+| `prPublicOnly` | `false` | PR mode treats every target of this workspace as public: no task trailer, no agent footer. A supplied branch name is kept. `autodev config set --user prPublicOnly true` sets the same for every workspace. `AUTODEV_PR_PUBLIC=1` forces it for the process (it wins over both keys). See [pr-mode.md](pr-mode.md#public-repositories) |
 | `mcpUpdateEnabled` | `false` | Accept office-pushed MCP servers that run a program. Pushed `http` servers don't need it; see [mcp.md](mcp.md#servers-the-office-pushes) |
 | `skillUpdateEnabled` | `false` | Accept office-pushed skills (`skill_update`) |
 | `vncEnabled`, `vncHost`, `vncPort`, `vncPassword` | `false`, `""`, `5900`, `""` | VNC remote desktop (`vncPassword` is a secret) |
@@ -159,6 +159,7 @@ no allowed senders, nothing is accepted.
 | `claudeTelemetry` | `config set --user`, by hand | `true` lets Claude Code send error reports, feedback and surveys. Default `false` (see [Provider telemetry](#provider-telemetry)) |
 | `opencodeTelemetry` | `config set --user`, by hand | `true` lets opencode share sessions. Default `false` (see [Provider telemetry](#provider-telemetry)) |
 | `claudeTranscriptDays` | `config set --user`, by hand | Days an agent's own Claude transcripts are kept. Default `30`; `0` = AutoDev removes and trims nothing (see [Provider files on disk](#provider-files-on-disk)) |
+| `prPublicOnly` | `config set --user` | `true` makes PR mode treat every repository as public, in every workspace. The workspace key of the same name covers one workspace. `AUTODEV_PR_PUBLIC=1` wins over both. See [pr-mode.md](pr-mode.md#public-repositories) |
 
 The CLI reads `workspaceRoot` and `workspaceLegacyRoots` but never writes them. `login`
 and `defaults` keep keys they don't own. `autodev config --user` prints this file with

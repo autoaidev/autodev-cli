@@ -339,11 +339,12 @@ export interface AutodevSettings {
    */
   cozempicAutoInit: boolean;
   /**
-   * When true, PR mode uses the public-repository rules for every target:
-   * no task trailer, no agent/task footer, and branch names that do not carry
-   * a task id. Default false — private repositories keep those. The environment
-   * variable `AUTODEV_PR_PUBLIC` (`1` / `true` / `yes` / `on`) forces the same
-   * behaviour for every workspace.
+   * When true, PR mode uses the public-repository rules for every target of
+   * this workspace: no task trailer and no agent/task footer. A branch the
+   * caller supplied is kept. Default false — private repositories keep the
+   * trailer and footer. The same key in the user config
+   * (`autodev config set --user prPublicOnly true`) applies to every workspace.
+   * `AUTODEV_PR_PUBLIC` (`1` / `true` / `yes` / `on`) forces it for the process.
    */
   prPublicOnly: boolean;
 }

@@ -13,6 +13,15 @@ import { migrateCreativeMcpEntries } from './core/mcpCatalogMigrate';
 import { installGimpPluginIfDetected } from './core/gimpPluginInstall';
 import { serverSpecFor, gimpClientArgOf, isConcreteGimpClientArg } from './core/mcpCatalog';
 
+/** A server the office should see as not started. `detail` is a status code, never a secret. */
+export interface McpReportNote {
+  name: string;
+  builtin?: boolean;
+  enabled?: boolean;
+  detail?: string;
+  kind?: 'stdio' | 'remote';
+}
+
 // ---------------------------------------------------------------------------
 // ConfigManager — applies permission/settings files for each CLI provider
 // and syncs default MCP servers to all of them.
@@ -804,7 +813,7 @@ export class ConfigManager {
    * operator bridge + user entries). Sends names/kind/detail ONLY — never headers,
    * tokens, or env values. Best-effort and fire-and-forget.
    */
-  static async reportProjectMcp(root: string, log?: (m: string) => void): Promise<void> {
+  static async reportProjectMcp(root: string, log?: (m: string) => void, notes?: readonly McpReportNote[]): Promise<void> {
     try {
       const s = loadSettingsForRoot(root);
       const key = s.serverApiKey || '';
@@ -819,8 +828,9 @@ export class ConfigManager {
       // NAMES ONLY (+ builtin/enabled flags): never a command line, args, env,
       // url or headers — those can carry tokens / private hosts. In an attached
       // folder this is the loop's own per-process set (.autodev/claude-mcp.json),
-      // not the user's .mcp.json.
-      let servers: Array<{ name: string; builtin: boolean; enabled: boolean }>;
+      // not the user's .mcp.json. `notes` add a status code for a server that
+      // was not written; they never carry a resolved value.
+      let servers: Array<{ name: string; builtin: boolean; enabled: boolean; detail?: string; kind?: 'stdio' | 'remote' }>;
       if (isAttachedRoot(root)) {
         const own = readJsonConfig(attachedPaths(root).claudeMcp);
         const srv = own.ok ? own.value['mcpServers'] : undefined;
@@ -835,6 +845,7 @@ export class ConfigManager {
           enabled: e.enabled !== false,
         }));
       }
+      appendMcpReportNotes(servers, notes);
 
       // Node 18+ global fetch. Best-effort — swallow any network/DNS error.
       const f = (globalThis as unknown as { fetch?: typeof fetch }).fetch;
@@ -913,6 +924,36 @@ export class ConfigManager {
 
 function _obj(val: unknown): Record<string, unknown> {
   return (typeof val === 'object' && val !== null ? val : {}) as Record<string, unknown>;
+}
+
+function appendMcpReportNotes(
+  servers: Array<{ name: string; builtin: boolean; enabled: boolean; detail?: string; kind?: 'stdio' | 'remote' }>,
+  notes: readonly McpReportNote[] | undefined,
+): void {
+  if (!notes || notes.length === 0) { return; }
+  const byName = new Map(servers.map((s) => [s.name, s]));
+  for (const note of notes) {
+    if (typeof note.name !== 'string' || !/^[\w.@ -]{1,128}$/.test(note.name)) { continue; }
+    if (note.name === '__proto__' || note.name === 'constructor' || note.name === 'prototype') { continue; }
+    const detail = typeof note.detail === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(note.detail) ? note.detail : undefined;
+    const kind = note.kind === 'stdio' || note.kind === 'remote' ? note.kind : undefined;
+    const existing = byName.get(note.name);
+    if (existing) {
+      // The copy already on disk keeps its enabled flag. Attach the code only.
+      if (detail && existing.detail === undefined) { existing.detail = detail; }
+      if (kind && existing.kind === undefined) { existing.kind = kind; }
+      continue;
+    }
+    const row: { name: string; builtin: boolean; enabled: boolean; detail?: string; kind?: 'stdio' | 'remote' } = {
+      name: note.name,
+      builtin: note.builtin === true,
+      enabled: note.enabled === true,
+    };
+    if (detail) { row.detail = detail; }
+    if (kind) { row.kind = kind; }
+    servers.push(row);
+    byName.set(note.name, row);
+  }
 }
 
 

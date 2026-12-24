@@ -33,6 +33,32 @@ interface RedactPattern {
 // appear in the office UI (character owners, teammates), and redacting them
 // would mangle normal content. So no email pattern is included.
 
+// Exact secret values learned at runtime (resolved MCP credentials). Patterns
+// cannot know these shapes. Longer values are replaced first so a shorter
+// secret that is a substring of a longer one cannot leave a tail behind.
+// Values shorter than 4 characters are not registered: replacing them would
+// eat ordinary words. Callers still must not log those.
+const runtimeSecrets: string[] = [];
+const runtimeSeen = new Set<string>();
+
+/** Remember a secret so later redaction removes it from hooks, traces and reports. */
+export function rememberSecret(value: string): void {
+  if (typeof value !== 'string' || value.length < 4) { return; }
+  if (runtimeSeen.has(value)) { return; }
+  runtimeSeen.add(value);
+  runtimeSecrets.push(value);
+  runtimeSecrets.sort((a, b) => b.length - a.length);
+}
+
+function applyRuntimeSecrets(text: string): string {
+  if (runtimeSecrets.length === 0 || !text) { return text; }
+  let out = text;
+  for (const secret of runtimeSecrets) {
+    if (out.includes(secret)) { out = out.split(secret).join('[REDACTED]'); }
+  }
+  return out;
+}
+
 const PATTERNS: readonly RedactPattern[] = [
   // Anthropic API keys — must run BEFORE the generic `sk-` rule.
   { name: 'anthropic_key', re: /sk-ant-[A-Za-z0-9_-]{15,}/g, replacement: 'sk-ant-REDACTED' },
@@ -84,7 +110,7 @@ const PATTERNS: readonly RedactPattern[] = [
  */
 export function redactSecrets(text: string): string {
   if (!text) { return text; }
-  let out = text;
+  let out = applyRuntimeSecrets(text);
   for (const p of PATTERNS) {
     // `re` is a shared module-level RegExp with the global flag. String.replace
     // does not rely on / advance its lastIndex, so reuse is safe and allocation-

@@ -57,6 +57,15 @@ export interface AutodevSettings {
    */
   mcpUpdateEnabled: boolean;
   /**
+   * Extra hosts allowed to receive a credential-resolve POST for `{"$cred"}`
+   * placeholders. Empty (the default) means only the office origin in
+   * `serverBaseUrl`. A hosted office resolves on a different host than the
+   * websocket; add that host here. Each entry is a hostname, `host:port`, or
+   * an origin. The resolve URL still has to be `https` unless the host is
+   * loopback. A remote `settings_update` cannot change this list.
+   */
+  mcpCredResolveHosts: string[];
+  /**
    * Opt-in: honor `skill_update` frames pushed over the WS channel. When false
    * (default), inbound skill_update frames are ignored. Writing remote-supplied
    * skills drops instruction files into `.claude/skills/` that a running Claude
@@ -380,6 +389,7 @@ export const SETTINGS_DEFAULTS: AutodevSettings = {
   enableFileBrowser: false,
   gitEnabled: false,
   mcpUpdateEnabled: false,
+  mcpCredResolveHosts: [],
   skillUpdateEnabled: false,
   hooksEnabled: false,
   hooksScope: 'project',

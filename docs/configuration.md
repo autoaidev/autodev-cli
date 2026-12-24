@@ -107,6 +107,7 @@ Written by `connect`, `office`, or the top-level `--connect`/`--setup-url`.
 | `gitEnabled` | `false` | Office git panel and auto-commit |
 | `prPublicOnly` | `false` | PR mode treats every target of this workspace as public: no task trailer, no agent footer. A supplied branch name is kept. `autodev config set --user prPublicOnly true` sets the same for every workspace. `AUTODEV_PR_PUBLIC=1` forces it for the process (it wins over both keys). See [pr-mode.md](pr-mode.md#public-repositories) |
 | `mcpUpdateEnabled` | `false` | Accept office-pushed MCP servers that run a program. Pushed `http` servers don't need it; see [mcp.md](mcp.md#servers-the-office-pushes) |
+| `mcpCredResolveHosts` | `[]` | Extra hosts that may resolve `{"$cred"}` placeholders. Empty means only this workspace's office origin, and only over `https` unless the host is loopback. See [mcp.md](mcp.md#servers-the-office-pushes) |
 | `skillUpdateEnabled` | `false` | Accept office-pushed skills (`skill_update`) |
 | `vncEnabled`, `vncHost`, `vncPort`, `vncPassword` | `false`, `""`, `5900`, `""` | VNC remote desktop (`vncPassword` is a secret) |
 | `rdpEnabled`, `rdpHost`, `rdpPort`, `rdpUsername`, `rdpPassword`, `rdpDomain`, `rdpGuacWsUrl` | `false`, `""`, `3389`, … | RDP via a Guacamole WebSocket; empty `rdpGuacWsUrl` = `ws://<rdpHost>:4567` |

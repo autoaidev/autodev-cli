@@ -53,6 +53,7 @@ import { resolveConfiguredModel } from './core/modelInfo';
 import { applyRuntimeModel } from './core/runnerDefaults';
 import { loadProjectUserMcp } from './core/projectMcp';
 import { applyPushedMcp } from './core/pushedMcp';
+import { mcpCredRefsMeta, type CredOffer } from './core/mcpCredRefs';
 import { sanitizeRemoteSkills, saveProjectSkills, foldSkillsIntoProfile, providerConsumesSkills } from './core/projectSkills';
 import { applySkillsToSoul } from './connect';
 import { isAttachedRoot, resolveTodoPath, autodevNotesDir } from './core/attachedFolder';
@@ -1184,6 +1185,7 @@ export class TaskLoopRunner implements LoopControl {
           rdpPort:            this._settings?.rdpEnabled ? (this._settings?.rdpPort ?? 3389) : undefined,
           fileBrowserEnabled: this._settings?.enableFileBrowser ?? false,
           gitEnabled:         this._settings?.gitEnabled ?? false,
+          ...mcpCredRefsMeta(),
         });
         // Re-sync working state if the WS dropped mid-task — but while waiting
         // out a provider outage, re-assert THAT (task_start would read WORKING).
@@ -1231,7 +1233,7 @@ export class TaskLoopRunner implements LoopControl {
       this._webhookPoller.setOnSteer((text, onDelivered, id, messageId) => void this._onOfficeSteer(text, onDelivered, id, messageId));
       this._webhookPoller.setOnSteerWithdrawn((messageId) => { this._withdrawSteer(messageId); });
       this._webhookPoller.setOnCommand((cmd) => this._handleCommand(cmd));
-      this._webhookPoller.setOnMcpUpdate((entries, removed) => this._handleMcpUpdate(entries, removed));
+      this._webhookPoller.setOnMcpUpdate((entries, removed, cred) => this._handleMcpUpdate(entries, removed, cred));
       this._webhookPoller.setOnSkillUpdate((skills) => this._handleSkillUpdate(skills));
       this._webhookPoller.setOnSettingsUpdate((s) => this._handleSettingsUpdate(s));
       const loginPoller = this._webhookPoller;
@@ -1335,6 +1337,7 @@ export class TaskLoopRunner implements LoopControl {
       rdpPort:            settings.rdpEnabled ? (settings.rdpPort ?? 3389) : undefined,
       fileBrowserEnabled: settings.enableFileBrowser ?? false,
       gitEnabled:         settings.gitEnabled ?? false,
+      ...mcpCredRefsMeta(),
     });
     this._notifyDiscord('🚀 AutoDev task loop started');
 
@@ -1587,20 +1590,36 @@ export class TaskLoopRunner implements LoopControl {
   }
 
   /** Handle mcp_update: write config, sync providers, restart the loop when it changed. */
-  private _handleMcpUpdate(entries: Record<string, unknown>, removed?: string[]): void {
+  private _handleMcpUpdate(entries: Record<string, unknown>, removed?: string[], cred?: CredOffer): void {
     const root = this._workspaceRoot;
     if (!root) return;
+    const log = (m: string): void => { this._cb?.log(m); };
+    const finish = (changed: boolean): void => {
+      if (!changed) { return; }
+      this._cb?.log('🔧 mcp_update: the MCP servers changed — restarting loop…');
+      void this.restart();
+    };
+    let result: boolean | Promise<boolean>;
     try {
       // Nothing new (the same servers are sent on every connect): keep running.
       // `removed`, when present, unloads those office servers. An empty map with
-      // no `removed` list is an older sender and changes nothing.
-      if (!applyPushedMcp(root, entries, this._settings?.mcpUpdateEnabled === true, (m) => this._cb?.log(m), false, removed)) { return; }
+      // no `removed` list is an older sender and changes nothing. A map with no
+      // `$cred` placeholder stays synchronous when nothing else is applying.
+      // A placeholder resolves first; failure leaves the files alone and does
+      // not restart. Applies for one workspace run one at a time, and a result
+      // superseded by a newer push is not written.
+      result = applyPushedMcp(root, entries, this._settings?.mcpUpdateEnabled === true, log, false, removed, cred);
     } catch (err) {
-      this._cb?.log(`⚠️ MCP update failed: ${err instanceof Error ? err.message : String(err)}`);
+      log(`⚠️ MCP update failed: ${err instanceof Error ? err.message : String(err)}`);
       return;
     }
-    this._cb?.log('🔧 mcp_update: the MCP servers changed — restarting loop…');
-    void this.restart();
+    if (result && typeof (result as Promise<boolean>).then === 'function') {
+      void (result as Promise<boolean>).then(finish, (err: unknown) => {
+        log(`⚠️ MCP update failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+      return;
+    }
+    finish(result as boolean);
   }
 
   /**

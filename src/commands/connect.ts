@@ -15,6 +15,8 @@ interface ConnectOpts {
   fileBrowser?: boolean;
   mcpOnly?: boolean;
   sessionWake?: boolean;
+  /** Commander sets this true unless `--no-resolve-host` was passed. */
+  resolveHost?: boolean;
 }
 
 export function connectCommand(program: Command): void {
@@ -28,11 +30,16 @@ export function connectCommand(program: Command): void {
     .option('--mcp-only', 'MCP-only agent (no autodev loop): wire the office OPERATOR MCP (autodev mcp-operate) into the provider config so a pure-MCP client — e.g. opencode/Kimi — is a first-class online office agent with tasks + A2A')
     .option('--session-wake', 'Office messages may start turns in your own session in this folder. With --mcp-only in a terminal this is on unless you turned it off before')
     .option('--no-session-wake', 'Office messages wait until your session checks the office; remembered for this folder')
+    .option('--no-resolve-host', 'Do not add credentials.resolve_origin from the setup payload to the user allowlist')
     .action(async (workspacePath: string | undefined, opts: ConnectOpts) => {
       const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
+      // `--no-resolve-host` before the subcommand is parsed by the root program
+      // (`enablePositionalOptions`). Either place skips the allowlist write.
+      const skipResolveHost = opts.resolveHost === false
+        || (program.opts() as { resolveHost?: boolean }).resolveHost === false;
       try {
         if (opts.setupUrl) {
-          await applySetupUrl(cwd, opts.setupUrl, { reenableOfficeMcp: true });
+          await applySetupUrl(cwd, opts.setupUrl, { reenableOfficeMcp: true, resolveHost: !skipResolveHost });
         } else if (opts.url) {
           applyWsUrl(cwd, opts.url, { reenableOfficeMcp: true });
         } else {

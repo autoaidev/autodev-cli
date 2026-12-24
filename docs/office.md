@@ -87,7 +87,10 @@ autodev start ~/agents/alice
 
 - A **setup URL** is signed and short-lived. The CLI fetches the character's `wsUrl`, API
   key, slug, server URL and persona from it, and writes the persona into a marked block of
-  `SOUL.md`.
+  `SOUL.md`. If that payload includes `credentials.resolve_origin` (an `https` origin, or
+  `http` on loopback, with no path), the origin is added to your user-level
+  `mcpCredResolveHosts` list so `{"$cred"}` placeholders can be resolved there.
+  `--no-resolve-host` skips that. See [mcp.md](mcp.md#servers-the-office-pushes).
 - A **WebSocket URL** carries the key in `?token=` and the character slug in
   `?endpoint=`.
 

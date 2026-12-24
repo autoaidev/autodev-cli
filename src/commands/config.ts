@@ -8,7 +8,7 @@ import { writeFileSecure } from '../core/secureFile';
 import { maskSettingValue, maskSettings, formatSettingValue } from '../core/redactSecrets';
 import { coerceSettingValue } from '../core/settingsCoerce';
 import { PROVIDERS } from '../providers';
-import { loadUserConfig, updateUserConfig, userConfigPath } from '../core/userConfig';
+import { loadUserConfig, readUserMcpCredResolveHosts, updateUserConfig, userConfigPath } from '../core/userConfig';
 import { HOOK_EVENTS_DEFAULT_MAX_MB } from '../core/hookEventsPrune';
 import { CLAUDE_TRANSCRIPT_DAYS } from '../core/providerDiskPrune';
 import { RECYCLE_DEFAULTS } from '../providers/grok/recycle';
@@ -211,7 +211,16 @@ export function configCommand(program: Command): void {
     .command('get <key> [path]')
     .description('Get a config value (secrets masked unless --reveal)')
     .option('--reveal', 'Print secret values (tokens, keys, passwords, wsUrl token) unmasked')
-    .action((key: string, workspacePath: string | undefined, opts: { reveal?: boolean }) => {
+    .option('--user', 'Read the key from the user config (~/.autodev/config.json). mcpCredResolveHosts prints [] when unset')
+    .action((key: string, workspacePath: string | undefined, opts: { reveal?: boolean; user?: boolean }) => {
+      if (opts.user) {
+        const raw = loadUserConfigRaw();
+        const known = key === 'mcpCredResolveHosts' || Object.prototype.hasOwnProperty.call(raw, key);
+        if (!known) { log.error(`Unknown key "${key}"`); process.exit(1); return; }
+        const v = key === 'mcpCredResolveHosts' ? readUserMcpCredResolveHosts() : raw[key];
+        console.log(opts.reveal ? formatSettingValue(v) : maskSettingValue(key, v));
+        return;
+      }
       const cwd      = workspacePath ? path.resolve(workspacePath) : process.cwd();
       if (isConsentKey(key)) { const no = consentIgnored(); if (no) { process.stderr.write(`${no}\n`); } console.log(String(consentSince(cwd, key) !== null)); return; }
       const settings = loadSettingsForRoot(cwd);

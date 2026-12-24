@@ -40,6 +40,8 @@ interface RootOpts {
   extension?: boolean;
   connect?: string;
   setupUrl?: string;
+  /** Commander sets this true unless `--no-resolve-host` was passed. */
+  resolveHost?: boolean;
   git?: boolean;
   fileBrowser?: boolean;
   profile?: string;
@@ -64,6 +66,7 @@ const program = new Command()
   .option('--no-extension', 'Skip auto-installing the autoaidev extension (with --ide)')
   .option('--connect <wsurl>', 'Bind the workspace to a ws:// / wss:// URL with ?token=&endpoint=')
   .option('--setup-url <url>', 'Bind the workspace using a signed pixel-office setup URL')
+  .option('--no-resolve-host', 'With --setup-url, do not add credentials.resolve_origin to the user allowlist')
   .option('--git', 'Enable git auto-commit')
   .option('--file-browser', 'Enable file browser tab')
   .option('--profile <path>', 'Reference this profile file from PROGRAM.md (adds it to customProfileRefs)')
@@ -78,7 +81,7 @@ const program = new Command()
     // can auto-connect immediately. Otherwise the extension activates with
     // stale settings and the user has to reload the window.
     try {
-      if (opts.setupUrl) { await applySetupUrl(cwd, opts.setupUrl, { reenableOfficeMcp: true }); }
+      if (opts.setupUrl) { await applySetupUrl(cwd, opts.setupUrl, { reenableOfficeMcp: true, resolveHost: opts.resolveHost !== false }); }
       else if (opts.connect) { applyWsUrl(cwd, opts.connect, { reenableOfficeMcp: true }); }
     } catch (err) {
       log.error((err as Error).message);

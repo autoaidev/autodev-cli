@@ -59,6 +59,37 @@ export interface UserConfig {
    * `autodev config set --user prPublicOnly true`. `AUTODEV_PR_PUBLIC` still wins.
    */
   prPublicOnly?: boolean;
+  /**
+   * Hosts that may resolve `{"$cred"}` placeholders, for every workspace on
+   * this machine. `connect` appends a valid `credentials.resolve_origin` from
+   * a signed setup payload. A remote push cannot write this list. Entries are
+   * origins (`https://host:443`) or hostnames you added by hand.
+   */
+  mcpCredResolveHosts?: string[];
+}
+
+/** String entries of a user-level resolve-host list. Drops anything else. */
+export function mcpCredResolveHostsFrom(value: unknown): string[] {
+  if (!Array.isArray(value)) { return []; }
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') { continue; }
+    const t = item.trim();
+    if (!t || t.length > 2048 || t.includes('\0')) { continue; }
+    out.push(t);
+  }
+  return out;
+}
+
+/** User-level resolve-host list (`~/.autodev/config.json`). Empty when unset. */
+export function readUserMcpCredResolveHosts(): string[] {
+  try {
+    const raw = JSON.parse(fs.readFileSync(userConfigPath(), 'utf8')) as unknown;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { return []; }
+    return mcpCredResolveHostsFrom((raw as Record<string, unknown>).mcpCredResolveHosts);
+  } catch {
+    return [];
+  }
 }
 
 /** Absolute path to the user login config (~/.autodev/config.json). */
@@ -89,6 +120,10 @@ export function loadUserConfig(): UserConfig {
         grokRecycle: obj.grokRecycle && typeof obj.grokRecycle === 'object' && !Array.isArray(obj.grokRecycle)
           ? obj.grokRecycle : undefined,
         prPublicOnly: typeof obj.prPublicOnly === 'boolean' ? obj.prPublicOnly : undefined,
+        mcpCredResolveHosts: (() => {
+          const hosts = mcpCredResolveHostsFrom(obj.mcpCredResolveHosts);
+          return hosts.length ? hosts : undefined;
+        })(),
       };
     }
   } catch { /* missing / unreadable / bad JSON → treat as unconfigured */ }

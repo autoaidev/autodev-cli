@@ -107,7 +107,7 @@ Written by `connect`, `office`, or the top-level `--connect`/`--setup-url`.
 | `gitEnabled` | `false` | Office git panel and auto-commit |
 | `prPublicOnly` | `false` | PR mode treats every target of this workspace as public: no task trailer, no agent footer. A supplied branch name is kept. `autodev config set --user prPublicOnly true` sets the same for every workspace. `AUTODEV_PR_PUBLIC=1` forces it for the process (it wins over both keys). See [pr-mode.md](pr-mode.md#public-repositories) |
 | `mcpUpdateEnabled` | `false` | Accept office-pushed MCP servers that run a program. Pushed `http` servers don't need it; see [mcp.md](mcp.md#servers-the-office-pushes) |
-| `mcpCredResolveHosts` | `[]` | Extra hosts that may resolve `{"$cred"}` placeholders. Empty means only this workspace's office origin, and only over `https` unless the host is loopback. See [mcp.md](mcp.md#servers-the-office-pushes) |
+| `mcpCredResolveHosts` | `[]` | Extra hosts that may resolve `{"$cred"}` placeholders for this workspace. Empty means only this workspace's office origin, and only over `https` unless the host is loopback. `connect` does not write this key; it appends a setup origin to the user-level list of the same name. See [mcp.md](mcp.md#servers-the-office-pushes) |
 | `skillUpdateEnabled` | `false` | Accept office-pushed skills (`skill_update`) |
 | `vncEnabled`, `vncHost`, `vncPort`, `vncPassword` | `false`, `""`, `5900`, `""` | VNC remote desktop (`vncPassword` is a secret) |
 | `rdpEnabled`, `rdpHost`, `rdpPort`, `rdpUsername`, `rdpPassword`, `rdpDomain`, `rdpGuacWsUrl` | `false`, `""`, `3389`, … | RDP via a Guacamole WebSocket; empty `rdpGuacWsUrl` = `ws://<rdpHost>:4567` |
@@ -161,6 +161,7 @@ no allowed senders, nothing is accepted.
 | `opencodeTelemetry` | `config set --user`, by hand | `true` lets opencode share sessions. Default `false` (see [Provider telemetry](#provider-telemetry)) |
 | `claudeTranscriptDays` | `config set --user`, by hand | Days an agent's own Claude transcripts are kept. Default `30`; `0` = AutoDev removes and trims nothing (see [Provider files on disk](#provider-files-on-disk)) |
 | `prPublicOnly` | `config set --user` | `true` makes PR mode treat every repository as public, in every workspace. The workspace key of the same name covers one workspace. `AUTODEV_PR_PUBLIC=1` wins over both. See [pr-mode.md](pr-mode.md#public-repositories) |
+| `mcpCredResolveHosts` | `connect --setup-url`, by hand | Origins allowed to resolve `{"$cred"}` placeholders, for every workspace. A signed setup payload's `credentials.resolve_origin` is appended when it is `https`, or `http` on loopback, with no path. At most 32 entries. `autodev config get --user mcpCredResolveHosts` prints the list. See [mcp.md](mcp.md#servers-the-office-pushes) |
 
 The CLI reads `workspaceRoot` and `workspaceLegacyRoots` but never writes them. `login`
 and `defaults` keep keys they don't own. `autodev config --user` prints this file with

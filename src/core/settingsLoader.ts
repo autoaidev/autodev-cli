@@ -62,7 +62,9 @@ export interface AutodevSettings {
    * `serverBaseUrl`. A hosted office resolves on a different host than the
    * websocket; add that host here. Each entry is a hostname, `host:port`, or
    * an origin. The resolve URL still has to be `https` unless the host is
-   * loopback. A remote `settings_update` cannot change this list.
+   * loopback. A remote `settings_update` cannot change this list. `connect`
+   * does not write it either: a setup payload's resolve origin goes to the
+   * user-level list of the same name.
    */
   mcpCredResolveHosts: string[];
   /**

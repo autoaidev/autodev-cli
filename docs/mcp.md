@@ -112,6 +112,30 @@ that older sender still replaces the previous remote office set.
 Turning a pushed server off and later sending it again without `enabled: false` writes it
 once more. A server you switched off yourself stays off until you enable it.
 
+A pushed value may be a credential reference instead of the secret: an object
+`{"$cred":"<id>"}` used as an entire env value, an entire header value, or one
+`args` element. An optional `"$template"` string contains `{value}` once, for
+example `"Bearer {value}"`. A reference has to sit on a field the config writer
+keeps: a header on a remote server, or an env value or args element on a stdio
+server. Anything else is refused and nothing is written. This CLI resolves a
+kept reference only when it was built with
+that support and the office sends a grant and a resolve URL with the push (or
+asks the CLI to fetch a grant). The CLI does not create or sign the grant. The
+secret is written only into the MCP config files this CLI already writes, with
+the same permissions as any other pushed server, and is registered for redaction
+so logs, hook events and the MCP report do not repeat it. If the office does
+not send a grant, or resolution fails, that push is not written: the placeholder
+is never stored as text, the named servers are not started, and the report
+carries the status code only. `removed` on a push that contains a placeholder
+is applied in that same write, and only after resolution succeeds. A push that
+does not use `$cred` is unchanged, including `removed` and `enabled: false`.
+
+The resolve URL must be `https`, unless its host is loopback (`127.0.0.0/8`, `::1`, or `localhost`). It must also be the same origin as this workspace's office connection (`serverBaseUrl`, with `ws`/`wss` read as `http`/`https`), or a host in `mcpCredResolveHosts`. That list is empty until you set it, so the default is the office origin only. A hosted office resolves credentials on the deployer, which is not the office host: add the deployer with `autodev config set mcpCredResolveHosts deploy.example.com`. An entry is a hostname (`deploy.example.com`), a host and port (`deploy.example.com:8443`), or an origin (`https://deploy.example.com`). Several hosts are separated by commas. A hostname with no port allows any port; a port allows only that port. The list does not relax the `https` rule. A push cannot add a host — `settings_update` does not accept this key. A resolve URL that fails either check is not contacted, and that push is not written.
+
+Pushes for one workspace run one at a time, including a push with no placeholder. A push that is still resolving when a newer push for that workspace is accepted is not written.
+
+A placeholder is resolved only for a server this push will actually store. Servers that fail the safety checks, servers that run a program while `mcpUpdateEnabled` is off, and servers the bridge will not write, do not spend the grant. Those servers are not written, and the rest of the push is applied as usual.
+
 In an attached folder (your own project) they go to `.autodev/mcp-remote.json` for the AutoDev
 loop only; `.mcp.json` is never changed. `mcp-operate` adds servers to `.mcp.json` only in a
 workspace AutoDev is bound to, and not when git tracks that file, unless `mcpUpdateEnabled`

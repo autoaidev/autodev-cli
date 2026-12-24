@@ -5,7 +5,8 @@ import { McpServerManager, DEFAULT_MCP_SERVERS, CORE_BUILTIN_NAMES, McpServerEnt
 import { loadSettingsForRoot } from './core/settingsLoader';
 import { resolveMcpStartupTimeoutSec } from './core/mcpStartupTimeout';
 import { writeFileSecure } from './core/secureFile';
-import { loadProjectUserMcp, loadProjectAllMcp, saveProjectUserMcp, replaceProjectBuiltinMcp, ensureProjectMcpServersPresent, isRemoteMcp, projectMcpUnparseable, loadAttachedRemoteMcp, loadPushedMcpNames, type McpJsonEntry, type McpJsonEntries } from './core/projectMcp';
+import { loadProjectUserMcp, loadProjectAllMcp, saveProjectUserMcp, replaceProjectBuiltinMcp, ensureProjectMcpServersPresent, removeProjectUserMcp, isRemoteMcp, projectMcpUnparseable, loadAttachedRemoteMcp, loadPushedMcpNames, type McpJsonEntry, type McpJsonEntries } from './core/projectMcp';
+import { isReclaimableBareBridge, resolveOfficeBridgeLaunch, tomlBasicString } from './core/officeBridge';
 import { readJsonConfig, updateJsonConfig } from './core/jsoncFile';
 import { recordWarning } from './core/warnings';
 import { attachedPaths, autodevLauncher, isAttachedRoot, isOfficeMcpName } from './core/attachedFolder';
@@ -383,6 +384,9 @@ export class ConfigManager {
       const cleaned: McpJsonEntries = {};
       for (const [name, e] of Object.entries(userMcp)) {
         if (defaultNames.has(name)) continue;
+        // saveProjectUserMcp stamps kind:"user". A bare office row we wrote
+        // must not be frozen that way, or a later sync will refuse to replace it.
+        if (name === 'pixel-office' && isReclaimableBareBridge(e, root)) continue;
         cleaned[name] = e; // preserve as-is (stdio or remote); saveProjectUserMcp normalizes
       }
       try {
@@ -437,11 +441,12 @@ export class ConfigManager {
         origin = `${proto}//${u.host}`;
       } catch { /* invalid/empty url */ }
       if (origin && key && !disabledBuiltins.includes('pixel-office')) {
-        // Both variants go through the `autodev` CLI stdio bridge to the OPERATOR
-        // MCP (…/api/office-mcp — the mcp-operate default): the FULL toolkit
+        // Both variants go through a stdio bridge to the OPERATOR MCP
+        // (…/api/office-mcp — the mcp-operate default): the FULL toolkit
         // (get_tasks/start_task/complete_task/report/set_status/check_messages/…)
         // plus A2A. The key is read from .autodev/settings.json, never written into
-        // any provider config; the path is relative ('.') so the config is portable.
+        // any provider config. When `autodev` is a real install on PATH the path
+        // argument stays relative ('.'); the npx form uses the absolute root.
         //
         // Presence socket: a loop agent's `autodev start` loop already opens its
         // OWN WS for this slug and delivers steers itself. The slug→connection index
@@ -460,26 +465,49 @@ export class ConfigManager {
         // poll-only (no flap); if there's no loop it keeps its socket = presence, and
         // it self-heals if a loop later appears/dies. The --no-socket CLI option still
         // exists as a manual override, we just don't hard-code it as the default guard.
-        const opArgs = ['mcp-operate', '.'];
         // Surface each ENABLED interactive capability as an explicit arg, so the
         // managed .mcp.json is self-documenting and mcp-operate serves the feature
         // even if it couldn't read settings. Driven by the workspace settings —
         // enable file browser / git / VNC (in the office or via `autodev config
         // set enableFileBrowser true`) and it lands here on the next config sync.
-        if (s.enableFileBrowser) { opArgs.push('--file-browser'); }
-        if (s.gitEnabled)        { opArgs.push('--git'); }
-        if (s.vncEnabled)        { opArgs.push('--vnc'); }
-        if (s.rdpEnabled)        { opArgs.push('--rdp'); }
-        if (s.mcpUpdateEnabled)  { opArgs.push('--mcp-update'); }
-        if (s.skillUpdateEnabled) { opArgs.push('--skill-update'); }
+        const opFlags: string[] = [];
+        if (s.enableFileBrowser) { opFlags.push('--file-browser'); }
+        if (s.gitEnabled)        { opFlags.push('--git'); }
+        if (s.vncEnabled)        { opFlags.push('--vnc'); }
+        if (s.rdpEnabled)        { opFlags.push('--rdp'); }
+        if (s.mcpUpdateEnabled)  { opFlags.push('--mcp-update'); }
+        if (s.skillUpdateEnabled) { opFlags.push('--skill-update'); }
+        // `autodev` only when it is a real install on PATH (global npm, or the
+        // desktop app's ~/.autodev/bin shim). An npx launch leaves no `autodev`
+        // behind, so the entry is `npx -y autodev-cli@latest mcp-operate <root>`
+        // (`npx.cmd` on Windows). See core/officeBridge.ts.
+        const bridge = resolveOfficeBridgeLaunch({
+          root,
+          extraArgs: opFlags,
+          scriptPath: process.argv[1],
+        });
         // M5: a USER-owned `pixel-office` entry (not tagged builtin) is never
         // overwritten — replaceProjectBuiltinMcp skips it and the effective set
-        // below carries the user's entry instead.
-        const userOffice = userMcp['pixel-office'];
+        // below carries the user's entry instead. A bare `autodev mcp-operate .`
+        // with no user tag is one we wrote before; reconnects replace it.
+        let userOffice: McpJsonEntry | undefined = userMcp['pixel-office'];
+        if (userOffice && isReclaimableBareBridge(userOffice, root)) {
+          // Drop it from the file first. replaceProjectBuiltinMcp will not
+          // overwrite a row that is still tagged as the user's, so a failed
+          // remove must leave the row in place rather than log a command we
+          // did not write.
+          let removed = false;
+          try { removed = removeProjectUserMcp(root, 'pixel-office'); } catch { removed = false; }
+          if (removed) {
+            delete userMcp['pixel-office'];
+            userOffice = undefined;
+          }
+        }
         if (userOffice) {
           log?.('ConfigManager: .mcp.json has your own `pixel-office` entry — keeping it (not replaced by the built-in)');
         } else {
-          builtinsForJson['pixel-office'] = { command: 'autodev', args: opArgs };
+          builtinsForJson['pixel-office'] = { command: bridge.command, args: bridge.args };
+          log?.(bridge.line);
         }
       }
     } catch { /* ignore — office binding is optional */ }
@@ -1089,9 +1117,9 @@ function _writeJson(
   }
 }
 
-/** Escape a string as a TOML basic (double-quoted) value. */
+/** Escape a string as a TOML basic (double-quoted) value. Same rules as officeBridge.tomlBasicString. */
 function _tomlStr(s: string): string {
-  return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\t/g, '\\t') + '"';
+  return tomlBasicString(s);
 }
 
 /** A TOML key — bare if it's a simple identifier, otherwise quoted. */

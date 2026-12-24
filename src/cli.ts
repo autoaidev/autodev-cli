@@ -26,6 +26,7 @@ import { harnessCommand } from './commands/harness';
 import { prCommand } from './commands/pr';
 import { remoteCommand } from './commands/remote';
 import { applyWsUrl, applySetupUrl } from './connect';
+import { ConfigManager } from './configManager';
 import { ATTACHED_ENV } from './core/attachedFolder';
 import { log } from './logger';
 
@@ -80,9 +81,13 @@ const program = new Command()
     // on IDE launch, it reads the up-to-date wsUrl + autoStartLoop flag and
     // can auto-connect immediately. Otherwise the extension activates with
     // stale settings and the user has to reload the window.
+    // `--git` / `--file-browser` are saved by init, after the bind. Hold the
+    // bridge line until that save, then sync once so the flags are on the entry.
+    const deferBridgeLine = !!(opts.connect || opts.setupUrl) && !!(opts.git || opts.fileBrowser);
     try {
-      if (opts.setupUrl) { await applySetupUrl(cwd, opts.setupUrl, { reenableOfficeMcp: true, resolveHost: opts.resolveHost !== false }); }
-      else if (opts.connect) { applyWsUrl(cwd, opts.connect, { reenableOfficeMcp: true }); }
+      const bindOpts = { reenableOfficeMcp: true, quietBridgeLine: deferBridgeLine, resolveHost: opts.resolveHost !== false };
+      if (opts.setupUrl) { await applySetupUrl(cwd, opts.setupUrl, bindOpts); }
+      else if (opts.connect) { applyWsUrl(cwd, opts.connect, bindOpts); }
     } catch (err) {
       log.error((err as Error).message);
       process.exit(1);
@@ -98,6 +103,14 @@ const program = new Command()
         fileBrowser: opts.fileBrowser,
         profile: opts.profile,
       });
+    }
+    if (deferBridgeLine) {
+      let bridgeLine: string | undefined;
+      ConfigManager.syncProjectMcpServers(cwd, (m) => {
+        if (m.startsWith('Office bridge command:')) { bridgeLine = m; return; }
+        log.gray(`  ${m}`);
+      });
+      if (bridgeLine) { log.plain(bridgeLine); }
     }
   });
 

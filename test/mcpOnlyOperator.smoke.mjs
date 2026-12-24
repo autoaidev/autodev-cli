@@ -49,6 +49,33 @@ function boundWorkspace(mcpOnly) {
 
 const readJson = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 
+// A global install writes `autodev mcp-operate .`. No real install (the usual
+// npx launch, and CI images without a global autodev) writes
+// `npx -y autodev-cli@latest mcp-operate <root>`. Both are the operator bridge.
+function assertOperatorArgv(argv, root) {
+  assert.ok(Array.isArray(argv), 'command is an argv list');
+  assert.ok(argv.includes('mcp-operate'), 'via the mcp-operate bridge');
+  assert.ok(!argv.includes('--url'), 'operator (office-mcp) default, not A2A');
+  assert.ok(!argv.includes('--no-socket'), 'no hard-coded --no-socket; bridge self-skips at runtime via the presence lock');
+  if (argv[0] === 'autodev' || argv[0] === 'autodev.cmd') {
+    assert.strictEqual(argv[1], 'mcp-operate');
+    assert.strictEqual(argv[2], '.', 'relative workspace path (portable config)');
+  } else {
+    assert.ok(argv[0] === 'npx' || argv[0] === 'npx.cmd', `unexpected bridge command ${argv[0]}`);
+    assert.deepStrictEqual(argv.slice(1, 4), ['-y', 'autodev-cli@latest', 'mcp-operate']);
+    assert.strictEqual(path.resolve(String(argv[4]).replace(/^"|"$/g, '')), path.resolve(root));
+  }
+}
+
+function assertGrokBridge(toml) {
+  assert.ok(/\[mcp_servers\.pixel-office\]/.test(toml), 'has a pixel-office mcp_servers block');
+  assert.ok(/command\s*=\s*"(autodev|npx|npx\.cmd)"/.test(toml), 'grok bridges via autodev or npx');
+  assert.ok(/"mcp-operate"/.test(toml), 'args include mcp-operate');
+  assert.ok(!toml.includes('/api/mcp/a2a'), 'operator (office-mcp) default, not A2A');
+  assert.ok(!toml.includes('--no-socket'), 'no hard-coded --no-socket; grok bridge self-skips at runtime via the presence lock');
+  assert.ok(!toml.includes('AGENTKEY'), 'no api_key leaked into the grok config');
+}
+
 console.log('mcp-only operator wiring smoke');
 
 // ---------------------------------------------------------------------------
@@ -64,16 +91,7 @@ ok('loop agent → pixel-office is the operator bridge (--no-socket) via the aut
   // Now a local stdio bridge (the CLI reads the key from settings) instead of a
   // remote http entry with an embedded Authorization: Bearer header.
   assert.strictEqual(po.type, 'local', 'loop agent uses the local CLI stdio bridge');
-  assert.ok(Array.isArray(po.command), 'has a local command array');
-  assert.strictEqual(po.command[0], 'autodev', 'runs the autodev CLI binary');
-  assert.ok(po.command.includes('mcp-operate'), 'via the mcp-operate bridge');
-  assert.strictEqual(po.command[2], '.', 'relative workspace path (portable config)');
-  assert.ok(!po.command.includes('--url'), 'operator (office-mcp) default, not A2A');
-  // --no-socket is NO LONGER baked into the managed config: mcpOnly is a static
-  // guess that mis-flagged office/`setup`-bound agents OFFLINE. The bridge now
-  // decides at RUNTIME from ws-presence.lock — poll-only if a live loop owns the
-  // slug, presence socket otherwise (self-healing). See configManager.ts.
-  assert.ok(!po.command.includes('--no-socket'), 'no hard-coded --no-socket; bridge self-skips at runtime via the presence lock');
+  assertOperatorArgv(po.command, root);
 });
 
 // ---------------------------------------------------------------------------
@@ -87,7 +105,7 @@ ok('mcp-only agent → pixel-office is the OPERATOR bridge (autodev mcp-operate 
   const po = oc.mcp?.['pixel-office'];
   assert.ok(po, 'opencode.json has a pixel-office server');
   assert.strictEqual(po.type, 'local', 'mcp-only agent uses a local stdio bridge');
-  assert.deepStrictEqual(po.command, ['autodev', 'mcp-operate', '.'], 'bridges via `autodev mcp-operate .` (relative, operator/office-mcp default)');
+  assertOperatorArgv(po.command, root);
   assert.strictEqual(po.enabled, true);
 });
 
@@ -116,25 +134,13 @@ ok('mcp-only operator entry leaks no api_key into the provider config', () => {
 ok('grok loop agent → .grok/config.toml pixel-office is the CLI operator bridge (no token)', () => {
   const root = boundWorkspace(false);
   ConfigManager.syncProjectMcpServers(root);
-  const toml = fs.readFileSync(path.join(root, '.grok', 'config.toml'), 'utf8');
-  assert.ok(/\[mcp_servers\.pixel-office\]/.test(toml), 'has a pixel-office mcp_servers block');
-  assert.ok(/command\s*=\s*"autodev"/.test(toml), 'loop grok bridges via the autodev CLI');
-  assert.ok(!toml.includes('/api/mcp/a2a'), 'loop grok uses the operator (office-mcp) default, not A2A');
-  // No baked-in --no-socket: the grok bridge, like opencode, self-skips its socket
-  // at RUNTIME when a live loop owns the slug (ws-presence.lock). See configManager.ts.
-  assert.ok(!toml.includes('--no-socket'), 'no hard-coded --no-socket; grok bridge self-skips at runtime via the presence lock');
-  assert.ok(!toml.includes('AGENTKEY'), 'no api_key leaked into the grok config');
+  assertGrokBridge(fs.readFileSync(path.join(root, '.grok', 'config.toml'), 'utf8'));
 });
 
 ok('grok mcp-only agent → .grok/config.toml pixel-office is the operator command', () => {
   const root = boundWorkspace(true);
   ConfigManager.syncProjectMcpServers(root);
-  const toml = fs.readFileSync(path.join(root, '.grok', 'config.toml'), 'utf8');
-  assert.ok(/\[mcp_servers\.pixel-office\]/.test(toml), 'has a pixel-office mcp_servers block');
-  assert.ok(/command\s*=\s*"autodev"/.test(toml), 'mcp-only grok bridges via autodev');
-  assert.ok(/args\s*=\s*\[\s*"mcp-operate"/.test(toml), 'args start with mcp-operate');
-  assert.ok(!toml.includes('/api/mcp/a2a'), 'mcp-only grok does NOT use the messaging-only A2A endpoint');
-  assert.ok(!toml.includes('AGENTKEY'), 'no api_key leaked into the grok config');
+  assertGrokBridge(fs.readFileSync(path.join(root, '.grok', 'config.toml'), 'utf8'));
 });
 
 // ---------------------------------------------------------------------------

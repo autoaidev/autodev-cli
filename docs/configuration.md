@@ -46,7 +46,7 @@ default (below) reads it. Don't delete `_explicit`.
 | `resumeSession` | `false` (one-shot), `true` (loop) | Continue the previous provider session each turn. Loop agents (`start`, `office`) use `true` unless you set it. See [providers.md](providers.md#sessions) |
 | `resetSessionEveryNTurns` | `0` | With resume on: write `SUMMARY.md` and start a fresh session every N tasks |
 | `sessionName` | `""` | Display name: opencode `--title`, copilot `--name`, shown in the office |
-| `autoStartLoop` | `false` | The VS Code extension starts the loop on open; `connect` sets it to `true` |
+| `autoStartLoop` | `false` | The VS Code extension starts the loop on open. `connect` sets it to `true`. `connect --mcp-only` sets it to `false` so opening the folder does not start a loop beside the bridge. A value you set with `autodev config set autoStartLoop` after the folder is already MCP-only is left as you set it. A later `connect` without `--mcp-only` turns the loop on itself and is not kept as your choice. An attached folder stays off |
 | `taskCheckInMinutes` | `20` | Minutes without provider activity during a task before the loop sends one check-in reminder; `0`, negative or invalid = 15 |
 | `profilePath` | `""` | Deprecated and not read. `init --profile` still writes it, but the path takes effect through `customProfileRefs` |
 
@@ -95,7 +95,7 @@ Written by `connect`, `office`, or the top-level `--connect`/`--setup-url`.
 | `serverApiKey` | `""` | **Secret.** Character API key, derived from `wsUrl` |
 | `webhookSlug` | `""` | Character slug, derived from `wsUrl` |
 | `agentId` | `""` | Office agent id (set by the office) |
-| `mcpOnly` | `false` | MCP-only agent (`connect --mcp-only`) |
+| `mcpOnly` | `false` | MCP-only agent (`connect --mcp-only`). Also sets `autoStartLoop` false unless you set that key yourself after |
 | `exportEnabled` / `exportDailyBackup` | `false` | Allow backup upload on request / daily |
 
 ### Capabilities exposed to the office

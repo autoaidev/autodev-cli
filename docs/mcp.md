@@ -41,7 +41,7 @@ the owner: edit it with `autodev mcp …` (or by hand, then `autodev mcp resync`
 | `playwright` | `npx -y @playwright/mcp@latest` | no |
 | `sequential-thinking` | `npx -y @modelcontextprotocol/server-sequential-thinking` | no |
 | `computer-use-mcp` | `npx -y computer-use-mcp` | no |
-| `pixel-office` | `autodev mcp-operate . [capability flags]` | yes |
+| `pixel-office` | `autodev mcp-operate . [capability flags]`, or `npx -y autodev-cli@latest mcp-operate <folder> [flags]` when `autodev` is not a real install on PATH | yes |
 
 `memory` runs without `MEMORY_FILE_PATH`, so it uses its default `memory.jsonl` inside the
 installed package directory.
@@ -54,6 +54,22 @@ adds:
 ```json
 "pixel-office": { "command": "autodev", "args": ["mcp-operate", ".", "--git", "--file-browser"] }
 ```
+
+That bare `autodev` is written only when `autodev` resolves on PATH to a real install:
+a global `npm install -g`, or the desktop app's `~/.autodev/bin/autodev` shim. An
+`npx` cache copy does not count — it is on PATH only while the `npx` command is
+running. Otherwise the sync writes the same form the desktop app uses:
+
+```json
+"pixel-office": { "command": "npx", "args": ["-y", "autodev-cli@latest", "mcp-operate", "/path/to/folder", "--git"] }
+```
+
+On Windows the command is `npx.cmd`, and a path that contains spaces or cmd
+metacharacters is quoted in `args`. The grok TOML writer quotes every argument.
+A later sync replaces a bare `autodev` entry this CLI wrote earlier. Your own
+`pixel-office` entry (tagged `kind: "user"`, or with its own `--url` / `--key` /
+env) is left alone. `connect` prints one line, `Office bridge command: …`, naming
+the form it wrote.
 
 The capability flags come from settings: `enableFileBrowser` → `--file-browser`,
 `gitEnabled` → `--git`, `vncEnabled` → `--vnc`, `rdpEnabled` → `--rdp`,

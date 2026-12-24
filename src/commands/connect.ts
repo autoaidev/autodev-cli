@@ -13,9 +13,9 @@ import { consentDecided, inAiSession, personAtTerminal, setConsent, wakeConnectL
  * The first mcp-only bind forces it off, so opening the folder does not start
  * a loop beside the bridge. A value the user set themselves AFTER that
  * (`autodev config set autoStartLoop`, recorded in `_explicit`, and only once
- * `mcpOnly` is already true) is left alone. The bind writes `autoStartLoop`
- * itself and drops that marker; the caller puts the marker back only when
- * this says the value is the user's. An attached folder is not decided here:
+ * `mcpOnly` is already true) is left alone. When this forces the value off, the
+ * caller drops the marker, so a later bind does not keep a stale choice.
+ * An attached folder is not decided here:
  * the caller forces it off (opening that folder must not start a loop).
  */
 export function mcpOnlyAutoStartLoop(before: Record<string, unknown>): { autoStartLoop: boolean; keptUserChoice: boolean } {
@@ -102,6 +102,11 @@ export function connectCommand(program: Command): void {
               const marker = Array.isArray(cur._explicit) ? [...cur._explicit] : [];
               if (!marker.includes('autoStartLoop')) { marker.push('autoStartLoop'); }
               cur._explicit = marker;
+            } else if (Array.isArray(cur._explicit)) {
+              // Forced off: an earlier choice (from before the folder was MCP-only)
+              // no longer stands, so the next bind must not keep it as the user's.
+              const marker = (cur._explicit as unknown[]).filter((k) => k !== 'autoStartLoop');
+              if (marker.length) { cur._explicit = marker; } else { delete cur._explicit; }
             }
             log.gray('  mode: MCP-only (operator MCP wired for a no-loop client)');
             log.gray(loopChoice.keptUserChoice

@@ -86,9 +86,9 @@ export interface AutodevSettings {
    * Default false — opt in via .autodev/settings.json (a normal `connect` sets it
    * true). `connect --mcp-only` sets it false so opening the folder does not
    * start a loop beside the bridge, unless you later set the key yourself
-   * (`autodev config set autoStartLoop`) — that choice is kept on reconnect.
-   * A normal `connect` writes this flag itself and does not count as that
-   * choice. An attached folder stays false.
+   * (`autodev config set autoStartLoop`) — that choice is kept on any reconnect.
+   * A plain `connect` on a folder that is already MCP-only keeps it false.
+   * An attached folder stays false.
    */
   autoStartLoop: boolean;
   /**

@@ -8,6 +8,7 @@ import { writeFileSecure } from './core/secureFile';
 import { loadProjectUserMcp, loadProjectAllMcp, saveProjectUserMcp, replaceProjectBuiltinMcp, ensureProjectMcpServersPresent, removeProjectUserMcp, isRemoteMcp, projectMcpUnparseable, loadAttachedRemoteMcp, loadPushedMcpNames, type McpJsonEntry, type McpJsonEntries } from './core/projectMcp';
 import { isReclaimableBareBridge, resolveOfficeBridgeLaunch, tomlBasicString } from './core/officeBridge';
 import { readJsonConfig, updateJsonConfig } from './core/jsoncFile';
+import { gitTrackedUnder } from './core/projectGitignore';
 import { recordWarning } from './core/warnings';
 import { attachedPaths, autodevLauncher, isAttachedRoot, isOfficeMcpName } from './core/attachedFolder';
 import { migrateCreativeMcpEntries } from './core/mcpCatalogMigrate';
@@ -386,7 +387,7 @@ export class ConfigManager {
         if (defaultNames.has(name)) continue;
         // saveProjectUserMcp stamps kind:"user". A bare office row we wrote
         // must not be frozen that way, or a later sync will refuse to replace it.
-        if (name === 'pixel-office' && isReclaimableBareBridge(e, root)) continue;
+        if (name === 'pixel-office' && !_mcpJsonTracked(root) && isReclaimableBareBridge(e, root)) continue;
         cleaned[name] = e; // preserve as-is (stdio or remote); saveProjectUserMcp normalizes
       }
       try {
@@ -480,18 +481,23 @@ export class ConfigManager {
         // `autodev` only when it is a real install on PATH (global npm, or the
         // desktop app's ~/.autodev/bin shim). An npx launch leaves no `autodev`
         // behind, so the entry is `npx -y autodev-cli@latest mcp-operate <root>`
-        // (`npx.cmd` on Windows). See core/officeBridge.ts.
+        // (`cmd /c npx …` on Windows). See core/officeBridge.ts.
+        // A .mcp.json git tracks is the team's: never reclaim a row in it, and keep
+        // the path relative so no local home path lands in a shared file.
+        // null = git can't tell; treat it as tracked.
+        const mcpTracked = _mcpJsonTracked(root);
         const bridge = resolveOfficeBridgeLaunch({
           root,
           extraArgs: opFlags,
           scriptPath: process.argv[1],
+          relativeRoot: mcpTracked,
         });
         // M5: a USER-owned `pixel-office` entry (not tagged builtin) is never
         // overwritten — replaceProjectBuiltinMcp skips it and the effective set
         // below carries the user's entry instead. A bare `autodev mcp-operate .`
         // with no user tag is one we wrote before; reconnects replace it.
         let userOffice: McpJsonEntry | undefined = userMcp['pixel-office'];
-        if (userOffice && isReclaimableBareBridge(userOffice, root)) {
+        if (userOffice && !mcpTracked && isReclaimableBareBridge(userOffice, root)) {
           // Drop it from the file first. replaceProjectBuiltinMcp will not
           // overwrite a row that is still tagged as the user's, so a failed
           // remove must leave the row in place rather than log a command we
@@ -1115,6 +1121,12 @@ function _writeJson(
   } catch (err) {
     log?.(`ConfigManager: failed ${label}: ${err}`);
   }
+}
+
+/** True when git tracks `<root>/.mcp.json`, or git can't tell (then it may be shared). */
+function _mcpJsonTracked(root: string): boolean {
+  const t = gitTrackedUnder(root, '.mcp.json');
+  return t === null || t.length > 0;
 }
 
 /** Escape a string as a TOML basic (double-quoted) value. Same rules as officeBridge.tomlBasicString. */

@@ -377,10 +377,10 @@ Writes `wsUrl`, `serverBaseUrl`, `serverApiKey`, `webhookSlug`, `hooksEnabled=tr
 `--mcp-only` writes `mcpOnly=true` and `autoStartLoop=false` instead, so the VS Code
 extension does not start a loop next to the bridge. If you then run
 `autodev config set autoStartLoop true` (or `false`), a later `connect --mcp-only`
-leaves that value. A `connect` without `--mcp-only` turns the loop on itself, and
-that write is not kept. An attached folder stays off. The bridge command is `autodev mcp-operate .` when `autodev` is a
+leaves that value, and so does a plain `connect`. A plain `connect` on a folder that
+is already MCP-only keeps the loop off. An attached folder stays off. The bridge command is `autodev mcp-operate .` when `autodev` is a
 real install on PATH (a global install or the desktop app's `~/.autodev/bin/autodev`
-shim), and `npx -y autodev-cli@latest mcp-operate <folder>` otherwise (`npx.cmd` on
+shim), and `npx -y autodev-cli@latest mcp-operate <folder>` otherwise (`cmd /c npx …` on
 Windows). One line names which form was written. At the end, `--mcp-only` also says
 whether automatic wake is on; if it is not, the line says why: not a real terminal,
 running inside an AI session, or you declined it.

@@ -58,15 +58,18 @@ adds:
 That bare `autodev` is written only when `autodev` resolves on PATH to a real install:
 a global `npm install -g`, or the desktop app's `~/.autodev/bin/autodev` shim. An
 `npx` cache copy does not count — it is on PATH only while the `npx` command is
-running. Otherwise the sync writes the same form the desktop app uses:
+running, and neither does one in a project's `node_modules/.bin` (npm puts that on
+PATH only during `npm exec`, `npx <bin>` or an npm script). Otherwise the sync writes the same form the desktop app uses:
 
 ```json
 "pixel-office": { "command": "npx", "args": ["-y", "autodev-cli@latest", "mcp-operate", "/path/to/folder", "--git"] }
 ```
 
-On Windows the command is `npx.cmd`, and a path that contains spaces or cmd
-metacharacters is quoted in `args`. The grok TOML writer quotes every argument.
-A later sync replaces a bare `autodev` entry this CLI wrote earlier. Your own
+On Windows the entry is `"command": "cmd", "args": ["/c", "npx", "-y", …]`, the form
+the desktop app writes; the arguments are not pre-quoted (clients quote argv). When git
+tracks `.mcp.json`, the path argument stays `.` so no local path lands in a shared file.
+A later sync replaces a bare `autodev` entry this CLI wrote earlier, but never in a
+`.mcp.json` that git tracks. Your own
 `pixel-office` entry (tagged `kind: "user"`, or with its own `--url` / `--key` /
 env) is left alone. `connect` prints one line, `Office bridge command: …`, naming
 the form it wrote.

@@ -10,8 +10,9 @@ import type { McpJsonEntry } from './projectMcp';
 // the command and then takes it away, so a client later fails with
 // `spawn autodev ENOENT`. The same goes for a checkout run via `node cli.js`.
 // A global install and the desktop app's `~/.autodev/bin/autodev` shim are real
-// installs: clients can spawn `autodev`. Anything else is written as the npx
-// form the desktop app uses for this entry.
+// installs: clients can spawn `autodev`. A project's `node_modules/.bin` is not:
+// npm puts it on PATH only while `npm exec` / `npx <bin>` / an npm script runs.
+// Anything else is written as the npx form the desktop app uses for this entry.
 
 export const OFFICE_BRIDGE_LINE_PREFIX = 'Office bridge command:';
 export const OFFICE_BRIDGE_NPX_SPEC = 'autodev-cli@latest';
@@ -21,13 +22,15 @@ const OUR_FLAGS = new Set([
   '--file-browser', '--git', '--vnc', '--rdp', '--mcp-update', '--skill-update', '--no-socket',
 ]);
 
-export type OfficeBridgeKind = 'npx' | 'global' | 'shim' | 'none';
+export type OfficeBridgeKind = 'npx' | 'local' | 'global' | 'shim' | 'none';
 export type OfficeBridgeForm = 'autodev' | 'npx';
 
 export interface OfficeBridgeProbe {
   root: string;
   /** Capability flags (`--git`, …), without `mcp-operate` or the workspace path. */
   extraArgs?: readonly string[];
+  /** Write `.` instead of the absolute root in the npx form (a git-tracked .mcp.json is shared). */
+  relativeRoot?: boolean;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   home?: string;
@@ -67,6 +70,16 @@ export function isNpxCachePath(p: string): boolean {
   return norm(p).includes('/_npx/');
 }
 
+/**
+ * A `node_modules/.bin` PATH entry. npm/npx/yarn/pnpm put a project's (and every
+ * ancestor's) `node_modules/.bin` on PATH only while `npm exec`, `npx <bin>` or an
+ * npm script runs, so an `autodev` found there is gone when a client spawns it.
+ * Global installs live in `<prefix>/bin` or `%APPDATA%\npm`, never in `.bin`.
+ */
+export function isLocalBinDir(dir: string): boolean {
+  return /(^|\/)node_modules\/\.bin\/?$/i.test(norm(dir));
+}
+
 function sameDir(a: string, b: string, platform: NodeJS.Platform): boolean {
   const na = path.resolve(a);
   const nb = path.resolve(b);
@@ -97,6 +110,7 @@ function classifyFile(file: string, home: string, platform: NodeJS.Platform): Of
   // The shim directory itself stays, so it still counts when that is the PATH entry.
   if (isNpxCachePath(file)) { return 'npx'; }
   if (isAppShimPath(file, home, platform)) { return 'shim'; }
+  if (isLocalBinDir(path.dirname(file))) { return 'local'; }
   let real = file;
   try { real = fs.realpathSync(file); } catch { /* keep the path we were given */ }
   if (isNpxCachePath(real)) { return 'npx'; }
@@ -146,8 +160,9 @@ function commandLine(command: string, args: readonly string[]): string {
 /**
  * The `pixel-office` stdio command for this process.
  * A global install or the desktop shim on PATH → `autodev mcp-operate .`.
- * Otherwise → `npx -y autodev-cli@latest mcp-operate <root>` (`npx.cmd` on Windows,
- * and a Windows path that cmd would split is quoted).
+ * Otherwise → `npx -y autodev-cli@latest mcp-operate <root>` (`cmd /c npx …` on
+ * Windows, arguments unquoted). An `autodev` in a `node_modules/.bin` on PATH is
+ * a local or npx copy, not an install.
  */
 export function resolveOfficeBridgeLaunch(probe: OfficeBridgeProbe): OfficeBridgeLaunch {
   const platform = probe.platform ?? process.platform;
@@ -167,10 +182,14 @@ export function resolveOfficeBridgeLaunch(probe: OfficeBridgeProbe): OfficeBridg
     };
   }
   const fromScript = scriptKind(probe.scriptPath, home, platform);
-  const kind: OfficeBridgeKind = hits.some((h) => h.kind === 'npx') || fromScript === 'npx' ? 'npx' : 'none';
-  const command = platform === 'win32' ? 'npx.cmd' : 'npx';
-  const quote = (a: string): string => (platform === 'win32' ? quoteWinArg(a) : a);
-  const args = ['-y', OFFICE_BRIDGE_NPX_SPEC, 'mcp-operate', quote(absoluteRoot(probe.root, platform)), ...extra.map(quote)];
+  const kind: OfficeBridgeKind = hits.some((h) => h.kind === 'npx' || h.kind === 'local') || fromScript === 'npx' ? 'npx' : 'none';
+  // Windows: `cmd /c npx …`, the form the desktop app writes and Claude Code's docs ask
+  // for. Node refuses to spawn a `.cmd` without a shell, and clients quote argv
+  // themselves, so the arguments are passed raw (a pre-quoted path arrives with quotes).
+  const root = probe.relativeRoot ? '.' : absoluteRoot(probe.root, platform);
+  const npxArgs = ['-y', OFFICE_BRIDGE_NPX_SPEC, 'mcp-operate', root, ...extra];
+  const command = platform === 'win32' ? 'cmd' : 'npx';
+  const args = platform === 'win32' ? ['/c', 'npx', ...npxArgs] : npxArgs;
   return {
     command,
     args,
@@ -229,6 +248,9 @@ export function isReclaimableBareBridge(entry: McpJsonEntry | undefined, root: s
   if (!rawCmd || /[/\\]/.test(rawCmd)) { return false; }
   const base = rawCmd.toLowerCase().replace(/\.(cmd|exe)$/i, '');
   if (base === 'autodev') { return tailIsOurs(args, root); }
+  if (base === 'cmd' && /^\/c$/i.test(args[0] ?? '') && /^npx(\.cmd)?$/i.test(args[1] ?? '')) {
+    return isReclaimableBareBridge({ command: 'npx', args: args.slice(2) }, root);
+  }
   if (base === 'npx') {
     if (args[0] !== '-y' || args[1] !== OFFICE_BRIDGE_NPX_SPEC || args[2] !== 'mcp-operate') { return false; }
     return tailIsOurs(['mcp-operate', ...args.slice(3)], root);

@@ -318,18 +318,18 @@ function saveSettings(cwd: string, settings: AutodevSettings): void {
 }
 
 /**
- * `connect` itself just wrote `autoStartLoop`. That is not `autodev config set`.
- * Drop the marker so a later `--mcp-only` does not treat this value as a choice
- * the user made after the folder was already MCP-only.
+ * `autoStartLoop` for a bind. An attached folder never auto-starts. A value the
+ * user set with `autodev config set autoStartLoop` (`_explicit`) is theirs and is
+ * kept. Otherwise a loop folder turns it on and an MCP-only folder keeps it off,
+ * so a plain re-`connect` (a new token, a new office URL) cannot start a loop
+ * beside the bridge.
  */
-function dropAutoStartLoopExplicit(settings: object): void {
-  const raw = settings as Record<string, unknown>;
+function bindAutoStartLoop(settings: AutodevSettings): void {
+  const raw = settings as unknown as Record<string, unknown>;
+  if (raw['attachedFolder'] === true) { settings.autoStartLoop = false; return; }
   const marker = raw['_explicit'];
-  if (!Array.isArray(marker)) { return; }
-  const next = marker.filter((k) => k !== 'autoStartLoop');
-  if (next.length === marker.length) { return; }
-  if (next.length === 0) { delete raw['_explicit']; }
-  else { raw['_explicit'] = next; }
+  if (Array.isArray(marker) && marker.includes('autoStartLoop') && typeof raw['autoStartLoop'] === 'boolean') { return; }
+  settings.autoStartLoop = raw['mcpOnly'] !== true;
 }
 
 /**
@@ -489,8 +489,7 @@ export function applyWsUrl(cwd: string, wsUrl: string, opts: BindOpts = {}): voi
   // attached folder (the user's own project, where their own VS Code may run):
   // the extension must never auto-start a loop there (M6).
   settings.hooksEnabled  = true;
-  settings.autoStartLoop = !(settings.attachedFolder === true);
-  dropAutoStartLoopExplicit(settings);
+  bindAutoStartLoop(settings); // never in an attached folder (M6); MCP-only stays off
   if (opts.reenableOfficeMcp) { reenableOfficeMcp(settings, previousWsUrl); }
   saveSettings(cwd, settings);
   ensureHooksInstalled(cwd);
@@ -548,8 +547,7 @@ export async function applySetupUrl(cwd: string, setupUrl: string, opts: BindOpt
   // Binding to pixel-office implies we want hook events flowing back AND
   // the agent to auto-start when the IDE opens this workspace.
   settings.hooksEnabled = true;
-  settings.autoStartLoop = !(settings.attachedFolder === true); // never in an attached folder (M6)
-  dropAutoStartLoopExplicit(settings);
+  bindAutoStartLoop(settings); // never in an attached folder (M6); MCP-only stays off
   if (opts.reenableOfficeMcp) { reenableOfficeMcp(settings, previousWsUrl); }
 
   saveSettings(cwd, settings);

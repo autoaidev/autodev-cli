@@ -2,7 +2,7 @@
 // command tells the user about the loop and about automatic wake.
 //
 //   autodev mcp-operate .                          real install on PATH
-//   npx -y autodev-cli@latest mcp-operate <root>   anything else (npx.cmd on Windows)
+//   npx -y autodev-cli@latest mcp-operate <root>   anything else (cmd /c npx on Windows)
 //
 // An npx cache copy on PATH does not count: it disappears when npx exits.
 // Run: node test/mcpOnlyConnect.smoke.mjs   (after npm run build)
@@ -82,7 +82,7 @@ ok('Windows quoting wraps spaces and quotes, and leaves the package spec alone',
   );
 });
 
-ok('no real install → npx -y autodev-cli@latest, npx.cmd and quoted root on Windows', () => {
+ok('no real install → npx -y autodev-cli@latest, cmd /c npx and a raw root on Windows', () => {
   const root = 'C:\\Program Files\\Ada\\repo';
   const got = launch({
     root,
@@ -93,22 +93,22 @@ ok('no real install → npx -y autodev-cli@latest, npx.cmd and quoted root on Wi
   });
   assert.strictEqual(got.form, 'npx');
   assert.strictEqual(got.kind, 'npx');
-  assert.strictEqual(got.command, 'npx.cmd');
-  assert.deepStrictEqual(got.args, ['-y', 'autodev-cli@latest', 'mcp-operate', '"C:\\Program Files\\Ada\\repo"', '--git']);
+  assert.strictEqual(got.command, 'cmd');
+  assert.deepStrictEqual(got.args, ['/c', 'npx', '-y', 'autodev-cli@latest', 'mcp-operate', 'C:\\Program Files\\Ada\\repo', '--git']);
   assert.strictEqual(
     got.line,
-    'Office bridge command: npx.cmd -y autodev-cli@latest mcp-operate "C:\\Program Files\\Ada\\repo" --git',
+    'Office bridge command: cmd /c npx -y autodev-cli@latest mcp-operate C:\\Program Files\\Ada\\repo --git',
   );
   const block = officeBridgeTomlBlock('pixel-office', got);
-  assert.ok(block.startsWith('[mcp_servers.pixel-office]\ncommand = "npx.cmd"\n'));
-  assert.ok(block.includes('"\\"C:\\\\Program Files\\\\Ada\\\\repo\\""'), block);
+  assert.ok(block.startsWith('[mcp_servers.pixel-office]\ncommand = "cmd"\n'));
+  assert.ok(block.includes('"C:\\\\Program Files\\\\Ada\\\\repo"'), block);
   assert.ok(block.includes('"--git"'), block);
 });
 
 ok('a safe Windows path stays unquoted, and the TOML writer escapes it', () => {
   const got = launch({ root: 'C:\\Ada\\repo', platform: 'win32', env: { PATH: '' } });
-  assert.strictEqual(got.command, 'npx.cmd');
-  assert.strictEqual(got.args[3], 'C:\\Ada\\repo');
+  assert.strictEqual(got.command, 'cmd');
+  assert.strictEqual(got.args[5], 'C:\\Ada\\repo');
   assert.strictEqual(
     officeBridgeTomlBlock('pixel-office', { command: 'autodev', args: ['mcp-operate', '.'] }),
     ['[mcp_servers.pixel-office]', 'command = "autodev"', 'args = ["mcp-operate", "."]'].join('\n'),
@@ -211,9 +211,10 @@ if (process.platform !== 'win32') {
     const shimOnly = launch({ ...base, env: { PATH: '' }, scriptPath: shim });
     assert.strictEqual(shimOnly.kind, 'none');
     assert.strictEqual(shimOnly.form, 'npx');
+    // An empty PATH dir, not the host's /usr/bin: a global autodev there would win.
     const checkout = launch({
       ...base,
-      env: { PATH: '/usr/bin' },
+      env: { PATH: path.join(bin, 'empty-path') },
       scriptPath: '/usr/lib/node_modules/autodev-cli/bin/autodev.js',
     });
     assert.strictEqual(checkout.kind, 'none');
@@ -272,7 +273,7 @@ ok('a Windows .bat named autodev is not this CLI', () => {
   });
   assert.strictEqual(got.kind, 'none');
   assert.strictEqual(got.form, 'npx');
-  assert.strictEqual(got.command, 'npx.cmd');
+  assert.strictEqual(got.command, 'cmd');
   const shimDir = path.join(home, '.autodev', 'bin');
   fs.mkdirSync(shimDir, { recursive: true });
   fs.writeFileSync(path.join(shimDir, 'autodev.bat'), '@echo off\r\n');
@@ -303,6 +304,10 @@ ok('a bare entry we wrote is reclaimable; a user entry is not', () => {
     command: 'npx',
     args: ['-y', 'autodev-cli@latest', 'mcp-operate', root, '--file-browser'],
   }), true);
+  assert.strictEqual(isReclaimableBareBridge({
+    command: 'cmd',
+    args: ['/c', 'npx', '-y', 'autodev-cli@latest', 'mcp-operate', 'C:\\Program Files\\Ada\\repo'],
+  }, 'C:\\Program Files\\Ada\\repo'), true);
   assert.strictEqual(isReclaimableBareBridge({
     command: 'npx.cmd',
     args: ['-y', 'autodev-cli@latest', 'mcp-operate', '"C:\\Program Files\\Ada\\repo"'],
@@ -456,7 +461,7 @@ try {
     const launch = expectedLaunch(root);
     assert.strictEqual(launch.form, 'npx');
     assert.strictEqual(launch.kind, 'npx');
-    assert.ok(launch.command === 'npx' || launch.command === 'npx.cmd');
+    assert.ok(launch.command === 'npx' || launch.command === 'cmd');
     assert.deepStrictEqual(launch.args.slice(0, 3), ['-y', 'autodev-cli@latest', 'mcp-operate']);
     const entry = readJson(path.join(root, '.mcp.json')).mcpServers['pixel-office'];
     assert.deepStrictEqual([entry.command, entry.args], [launch.command, launch.args]);
@@ -728,19 +733,20 @@ ok('a normal connect turns the loop on, prints the bridge once, and does not exp
   assert.ok(!out.includes('Automatic wake'), out);
 });
 
-ok('a plain connect does not make the next --mcp-only keep the loop connect just turned on', () => {
+ok('a plain connect on an MCP-only folder keeps the loop off and keeps a value the user set', () => {
   const env = childEnv({ PATH: emptyBin });
   const dir = freshDir();
   run(['connect', dir, `--url=${URL}`, '--mcp-only'], env);
+  run(['connect', dir, `--url=${URL}`], env);
+  assert.strictEqual(readSettings(dir).autoStartLoop, false, 'a re-key must not start a loop beside the bridge');
   run(['config', 'set', 'autoStartLoop', 'false', dir], env);
   run(['connect', dir, `--url=${URL}`], env);
-  assert.strictEqual(readSettings(dir).autoStartLoop, true);
+  assert.strictEqual(readSettings(dir).autoStartLoop, false);
   const marker = readSettings(dir)._explicit;
-  assert.ok(!Array.isArray(marker) || !marker.includes('autoStartLoop'), JSON.stringify(marker));
+  assert.ok(Array.isArray(marker) && marker.includes('autoStartLoop'), JSON.stringify(marker));
   const again = run(['connect', dir, `--url=${URL}`, '--mcp-only'], env);
   assert.strictEqual(readSettings(dir).autoStartLoop, false);
-  assert.ok(again.includes('autoStartLoop: off'), again);
-  assert.ok(!again.includes('left as you set it'), again);
+  assert.ok(again.includes('left as you set it (false)'), again);
 });
 
 ok('connect --mcp-only on an attached folder leaves the loop off', () => {

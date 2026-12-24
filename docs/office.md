@@ -247,8 +247,8 @@ autodev connect --url='wss://…?token=<api_key>&endpoint=<slug>' --mcp-only ~/a
 No loop runs. `autoStartLoop` is set to `false`, so opening the folder in VS Code
 does not start a loop beside the bridge. If you later run
 `autodev config set autoStartLoop true` (or `false`), the next `connect --mcp-only`
-leaves that choice. A `connect` without `--mcp-only` turns the loop on itself;
-that write is not kept as your choice. An attached folder stays off.
+leaves that choice, and so does a plain `connect`. A plain `connect` on a folder that
+is already MCP-only keeps the loop off. An attached folder stays off.
 The VS Code extension today only reads `autoStartLoop`; it should
 also honour `mcpOnly`.
 

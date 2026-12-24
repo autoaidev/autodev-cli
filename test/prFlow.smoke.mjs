@@ -55,6 +55,14 @@ const bareOf = (repo) => {
 const sha = (b) => { try { return execFileSync('git', ['--git-dir', bareOf(opt('--repo')), 'rev-parse', 'refs/heads/' + b]).toString().trim(); } catch { return ''; } };
 const view = (p) => ({ number: p.number, url: p.url, state: p.state, headRefName: p.head, baseRefName: p.base, isCrossRepository: !!p.fork, headRefOid: sha(p.head) });
 if (args[0] === 'repo' && args[1] === 'view') { process.stdout.write(JSON.stringify({ defaultBranchRef: { name: st.defaultBranch || 'main' } })); process.exit(0); }
+if (args[0] === 'api') {
+  if (st.apiFail) { process.stderr.write('visibility unavailable'); process.exit(1); }
+  const specArg = args.find((a) => String(a).startsWith('repos/')) || '';
+  const repo = specArg.replace(/^repos\\//, '');
+  const vis = (st.visibility && (st.visibility[repo] || st.visibility['*'])) || st.visibilityDefault || 'private';
+  process.stdout.write(JSON.stringify({ visibility: vis, private: vis === 'private' }));
+  process.exit(0);
+}
 if (args[0] !== 'pr') { process.stderr.write('fake gh: unsupported'); process.exit(1); }
 const sub = args[1];
 if (sub === 'view') {
@@ -105,7 +113,7 @@ function mkRepo({ trackTodo = false } = {}) {
   git(dir, 'config', '--global', `url.${bare}.insteadOf`, ghUrl(repo));
   const work = path.join(dir, 'work');
   wireClone(work, repo);
-  setGh({ prs: [], comments: [] });
+  setGh({ prs: [], comments: [], visibilityDefault: 'private' });
   return { dir, bare, work, seed, repo };
 }
 function wireClone(work, repo) {
@@ -117,7 +125,7 @@ function wireClone(work, repo) {
 }
 
 const { validateGitSpec, parseGitSpec, githubRepoFromUrl, preparePrBranch, resumePrBranch, publishPr, loadPrState, prStatePath,
-  saveTaskGitSpec, loadTaskGitEntry, defaultBranchName, scrub, readPrMd, rewrittenSection } = await import('../out/git/prFlow.js');
+  saveTaskGitSpec, loadTaskGitEntry, defaultBranchName, publicBranchName, branchLeaksIdentity, repoExposureFrom, scrub, officeHostsFor, publicCommitMessage, prModePromptBlock, readPrMd, rewrittenSection } = await import('../out/git/prFlow.js');
 
 let pass = 0;
 const ok = async (name, fn) => { await fn(); console.log('  ✓', name); pass++; };
@@ -139,6 +147,29 @@ try {
     const e = validateGitSpec({ repo: 'o/r', base: 'main', prNumber: '7', branch: 'ignored' });
     assert.equal(e.prNumber, 7); assert.equal(e.branch, undefined, 'branch ignored in edit mode');
     assert.equal(defaultBranchName('3f2a9c1d', 'Add /health endpoint!'), 'autodev/3f2a9c1d-add-health-endpoint');
+    const pub = publicBranchName('Add /health endpoint!', '3f2a9c1d');
+    assert.match(pub, /^autodev\/[a-f0-9]{12}-add-health-endpoint$/);
+    assert.doesNotMatch(pub, /3f2a9c1d/);
+    assert.doesNotMatch(publicBranchName('Fix t1 now', 't1'), /(?:^|[^a-z0-9])t1(?![a-z0-9])/);
+    assert.match(publicBranchName('taskid99', 'taskid99'), /^autodev\/[a-f0-9]{12}$/);
+    assert.equal(branchLeaksIdentity('autodev/acme/t1-add', 't1'), true);
+    assert.equal(branchLeaksIdentity('autodev/t1-add', 't1'), true);
+    assert.equal(branchLeaksIdentity('autodev/task_id99-fix', 'task_id99'), true);
+    assert.equal(branchLeaksIdentity('autodev/ab.cd-fix', 'ab.cd'), true);
+    assert.equal(branchLeaksIdentity('autodev/fix-login', 't1'), false);
+    assert.equal(branchLeaksIdentity('autodev/about-page', 'ab'), false);
+    assert.equal(repoExposureFrom('{"visibility":"private","private":true}', true), 'private');
+    assert.equal(repoExposureFrom('{"visibility":"public","private":false}', true), 'public');
+    assert.equal(repoExposureFrom('{"visibility":"internal","private":false}', true), 'public');
+    assert.equal(repoExposureFrom('{"visibility":"internal","private":true}', true), 'public', 'internal stays public when the private flag is set');
+    assert.equal(repoExposureFrom('{"visibility":"public","private":true}', true), 'public');
+    assert.equal(repoExposureFrom('private', true), 'private');
+    assert.equal(repoExposureFrom('internal', true), 'public');
+    assert.equal(repoExposureFrom('{"private":true}', true), 'private', 'an explicit private signal is kept');
+    assert.equal(repoExposureFrom('', false), 'public', 'a failed lookup is public');
+    const pubPrompt = prModePromptBlock({ branch: 'autodev/x', base: 'main', mode: 'new', repoExposure: 'public' });
+    assert.match(pubPrompt, /commit messages/);
+    assert.doesNotMatch(prModePromptBlock({ branch: 'autodev/x', base: 'main', mode: 'new', repoExposure: 'private' }), /This repository is public/);
   });
 
   await ok('githubRepoFromUrl: https / ssh / scp forms; scrub strips URL credentials', async () => {
@@ -149,6 +180,31 @@ try {
     assert.equal(githubRepoFromUrl('https://gitlab.com/acme/widgets.git'), null);
     assert.equal(githubRepoFromUrl('https://github.com.evil.io/acme/widgets.git'), null);
     assert.equal(scrub('fatal: https://user:ghp_secret@github.com/x'), 'fatal: https://***@github.com/x');
+    const leaked = 'see https://office.example/o/acme?task=taskid99 and https://github.com/acme/widgets/pull/1';
+    assert.equal(scrub(leaked), leaked, 'without a host list the office URL stays (private repos)');
+    assert.equal(scrub(leaked, ['office.example']), 'see [redacted] and https://github.com/acme/widgets/pull/1');
+    assert.equal(scrub('token https://user:ghp_secret@office.example/a next', ['office.example']), 'token [redacted] next');
+    assert.equal(scrub('token https://user:p/ass@office.example/t/1 next', ['office.example']), 'token [redacted] next');
+    assert.equal(scrub('link (https://office.example/a).', ['OFFICE.EXAMPLE']), 'link ([redacted]).');
+    assert.equal(
+      scrub('see https://github.com/acme/widgets?next=https://office.example/o/acme?task=1', ['office.example']),
+      'see https://github.com/acme/widgets?next=[redacted]',
+    );
+    assert.equal(scrub('note https://github.com/foo@bar/baz'), 'note https://github.com/foo@bar/baz');
+    assert.equal(scrub('code `https://office.example/a` end', ['office.example']), 'code `[redacted]` end');
+    assert.equal(scrub('see "https://office.example/a" end', ['office.example']), 'see "[redacted]" end');
+    assert.equal(scrub("see 'https://office.example/a' end", ['office.example']), "see '[redacted]' end");
+    assert.equal(scrub('see [text](https://office.example/a) end', ['office.example']), 'see [text]([redacted]) end');
+    assert.equal(scrub('wss://api.office.example/socket', ['office.example']), '[redacted]');
+    assert.equal(scrub('note office.example/o/acme?task=1 next', ['office.example']), 'note [redacted] next');
+    assert.equal(scrub('note api.office.example/v1 next', ['office.example']), 'note [redacted] next');
+    assert.equal(scrub('note //office.example/v1 next', ['office.example']), 'note [redacted] next');
+    assert.equal(scrub('keep office.example in prose', ['office.example']), 'keep office.example in prose');
+    assert.equal(scrub('https://notoffice.example/a', ['office.example']), 'https://notoffice.example/a');
+    assert.equal(scrub('https://office.example.evil/a', ['office.example']), 'https://office.example.evil/a');
+    assert.equal(scrub('see [https://office.example/a](https://github.com/o/r/pull/1) end', ['office.example']), 'see [[redacted]](https://github.com/o/r/pull/1) end');
+    assert.equal(scrub('see [office.example/a](https://github.com/o/r) end', ['office.example']), 'see [[redacted]](https://github.com/o/r) end');
+    assert.equal(scrub('**office.example/x** and _https://office.example/y_', ['office.example']), '**[redacted]** and _[redacted]_');
   });
 
   // ── prepare ─────────────────────────────────────────────────────────────────
@@ -231,12 +287,13 @@ try {
   });
 
   await ok('no changes → prError "no changes", no push, no PR (D12)', async () => {
-    const before = ghCalls().length;
     await preparePrBranch(R.work, spec(R, { branch: 'autodev/acme/t2-nothing' }), { taskId: 't2' });
+    const before = ghCalls().length;
     const res = await publishPr(R.work, spec(R, { branch: 'autodev/acme/t2-nothing' }), { taskId: 't2', taskTitle: 'nothing' });
     assert.deepEqual(res, { prError: 'no changes' });
     assert.equal(git(R.bare, 'branch', '--list', 'autodev/acme/t2-nothing'), '', 'nothing pushed');
-    assert.equal(ghCalls().length, before, 'gh never called');
+    const extra = ghCalls().slice(before);
+    assert.ok(extra.every((c) => c[0] === 'api' && c.includes('--hostname')), `no pull request is opened (${JSON.stringify(extra)})`);
   });
 
   await ok('never publishes from / pushes to the base branch (D11)', async () => {
@@ -672,6 +729,220 @@ try {
     setGh({ prs: [{ number: 3, url: 'u', state: 'OPEN', head: 'develop', base: 'main' }], comments: [], defaultBranch: 'develop' });
     await assert.rejects(preparePrBranch(G.work, spec(G, { prNumber: 3 }), { taskId: 'g1' }), /default branch — refusing/);
     assert.equal(git(G.work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main');
+  });
+
+  // ── public repositories ─────────────────────────────────────────────────────
+  const apis = () => ghCalls().filter((c) => c[0] === 'api');
+  await ok('public repo: supplied branch is kept verbatim; no footer, no trailer', async () => {
+    const P = mkRepo();
+    setGh({ prs: [], comments: [], visibilityDefault: 'public' });
+    fs.mkdirSync(path.join(P.work, '.autodev'), { recursive: true });
+    fs.writeFileSync(path.join(P.work, '.autodev', 'settings.json'), JSON.stringify({ serverBaseUrl: 'https://office.example' }));
+    const taskId = 'taskid99';
+    const supplied = 'autodev/acme/taskid99-add-health';
+    const gitSpec = spec(P, { branch: supplied, officeTaskUrl: 'https://office.example/o/acme?task=taskid99', title: 'Add health endpoint' });
+    const st = await preparePrBranch(P.work, gitSpec, { taskId, taskTitle: 'Add health endpoint' });
+    assert.equal(st.branch, supplied, 'the office branch is not renamed');
+    assert.equal(st.repoExposure, 'public');
+    assert.equal(loadPrState(P.work, taskId).taskId, taskId, 'task id stays in the local state');
+    assert.equal(apis().length, 1, 'visibility looked up once');
+    assert.equal(apis()[0][1], '--hostname');
+    assert.equal(apis()[0][2], 'github.com');
+    assert.ok(apis()[0].includes(`repos/${P.repo}`));
+    assert.ok(apis()[0].includes('--jq'));
+    const again = await preparePrBranch(P.work, gitSpec, { taskId, taskTitle: 'Add health endpoint' });
+    assert.equal(again.branch, supplied, 'a second prepare keeps the supplied branch');
+    assert.equal(apis().length, 1, 'visibility is not looked up again');
+    fs.mkdirSync(path.join(P.work, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(P.work, 'src', 'health.js'), 'ok\n');
+    fs.mkdirSync(path.join(P.work, '.autodev', 'pr'), { recursive: true });
+    fs.writeFileSync(path.join(P.work, '.autodev', 'pr', 'PR.md'),
+      'Ship it https://office.example/task/taskid99\n\nSee https://office.example/o/acme?task=taskid99 and https://github.com/acme/widgets/issues/3.\nOffice-Task: taskid99\n');
+    const res = await publishPr(P.work, gitSpec, { taskId, taskTitle: 'Add health endpoint', finalOutput: 'done https://office.example/o/acme?task=taskid99', agentName: 'Coder' });
+    assert.equal(res.prError, undefined, res.prError);
+    assert.equal(res.pr.branch, supplied, 'published branch matches the spec branch');
+    assert.equal(apis().length, 1, 'publish does not look again when visibility is already public');
+    const created = ghState().prs[0];
+    assert.equal(created.title, 'Ship it [redacted]');
+    assert.doesNotMatch(created.title, /office\.example|taskid99|Coder/);
+    assert.doesNotMatch(created.body, /Opened by|office\.example|taskid99|Office-Task|Coder/);
+    assert.match(created.body, /github\.com\/acme\/widgets\/issues\/3/, 'ordinary links stay');
+    assert.ok(!created.body.includes('---\n'), 'no footer rule on a public repo');
+    const msg = git(P.work, 'log', '-1', '--format=%B');
+    assert.doesNotMatch(msg, /Office-Task|office\.example|taskid99/);
+    assert.deepEqual(git(P.work, 'show', '--name-only', '--format=', 'HEAD').split('\n'), ['src/health.js']);
+    assert.equal(loadPrState(P.work, taskId).taskId, taskId);
+  });
+
+  await ok('unknown visibility (lookup failed) is public: no footer, no trailer, supplied branch kept', async () => {
+    const U = mkRepo();
+    setGh({ prs: [], comments: [], apiFail: true });
+    const taskId = 'taskid77';
+    const supplied = 'autodev/acme/taskid77-note';
+    const st = await preparePrBranch(U.work, spec(U, { branch: supplied, title: 'Note' }), { taskId, taskTitle: 'Note' });
+    assert.equal(st.branch, supplied);
+    assert.equal(st.repoExposure, 'public');
+    assert.ok(apis()[0].includes('--hostname') && apis()[0].includes('github.com'));
+    fs.writeFileSync(path.join(U.work, 'note.txt'), 'n\n');
+    fs.mkdirSync(path.join(U.work, '.autodev', 'pr'), { recursive: true });
+    fs.writeFileSync(path.join(U.work, '.autodev', 'pr', 'PR.md'), 'Note\n\nhttps://office.example/o/acme?task=taskid77\n');
+    const res = await publishPr(U.work, spec(U, { branch: 'autodev/acme/taskid77-note', officeTaskUrl: 'https://office.example/o/acme?task=taskid77' }), { taskId, taskTitle: 'Note', agentName: 'Coder' });
+    assert.equal(res.prError, undefined, res.prError);
+    assert.doesNotMatch(ghState().prs[0].body, /Opened by|office\.example|taskid77|Office-Task/);
+    assert.doesNotMatch(git(U.work, 'log', '-1', '--format=%B'), /Office-Task|taskid77/);
+  });
+
+  await ok('prPublicOnly forces the public behaviour on a private repository', async () => {
+    const Q = mkRepo();
+    setGh({ prs: [], comments: [], visibilityDefault: 'private' });
+    fs.mkdirSync(path.join(Q.work, '.autodev'), { recursive: true });
+    fs.writeFileSync(path.join(Q.work, '.autodev', 'settings.json'), JSON.stringify({ prPublicOnly: true, serverBaseUrl: 'https://office.example' }));
+    const taskId = 'taskid55';
+    const supplied = 'autodev/acme/taskid55-thing';
+    const st = await preparePrBranch(Q.work, spec(Q, { branch: supplied, title: 'Thing', officeTaskUrl: 'https://office.example/t/taskid55' }), { taskId, taskTitle: 'Thing' });
+    assert.equal(st.branch, supplied, 'a supplied branch is kept when the switch forces public rules');
+    assert.equal(apis().length, 0, 'the switch does not ask for visibility');
+    fs.writeFileSync(path.join(Q.work, 'thing.txt'), 't\n');
+    fs.mkdirSync(path.join(Q.work, '.autodev', 'pr'), { recursive: true });
+    fs.writeFileSync(path.join(Q.work, '.autodev', 'pr', 'PR.md'), 'Thing\n\nDetails at https://office.example/t/taskid55.\n');
+    const res = await publishPr(Q.work, spec(Q, { officeTaskUrl: 'https://office.example/t/taskid55' }), { taskId, taskTitle: 'Thing', agentName: 'Coder' });
+    assert.equal(res.prError, undefined, res.prError);
+    assert.equal(apis().length, 0);
+    assert.doesNotMatch(ghState().prs[0].body, /Opened by|office\.example|taskid55|Office-Task|Coder/);
+    assert.doesNotMatch(git(Q.work, 'log', '-1', '--format=%B'), /Office-Task|taskid55|office\.example/);
+    assert.equal(loadPrState(Q.work, taskId).taskId, taskId);
+  });
+
+  await ok('AUTODEV_PR_PUBLIC forces public behaviour without a settings key', async () => {
+    const Q = mkRepo();
+    setGh({ prs: [], comments: [], visibilityDefault: 'private' });
+    process.env.AUTODEV_PR_PUBLIC = '1';
+    try {
+      const st = await preparePrBranch(Q.work, spec(Q, { branch: 'autodev/acme/taskid33-env', title: 'Env' }), { taskId: 'taskid33', taskTitle: 'Env' });
+      assert.equal(st.repoExposure, 'public');
+      assert.equal(st.branch, 'autodev/acme/taskid33-env');
+      assert.equal(apis().length, 0);
+    } finally { delete process.env.AUTODEV_PR_PUBLIC; }
+  });
+
+  await ok('no supplied branch: the CLI chooses a neutral name and reuses it', async () => {
+    const P = mkRepo();
+    setGh({ prs: [], comments: [], visibilityDefault: 'private' });
+    const opts = { taskId: 'taskid99', taskTitle: 'Fix taskid99 now' };
+    const gitSpec = spec(P, { title: 'Fix taskid99 now' });
+    const st = await preparePrBranch(P.work, gitSpec, opts);
+    assert.equal(st.repoExposure, 'private');
+    assert.match(st.branch, /^autodev\/[a-f0-9]{12}-fix-now$/);
+    assert.doesNotMatch(st.branch, /taskid99/);
+    const again = await preparePrBranch(P.work, gitSpec, opts);
+    assert.equal(again.branch, st.branch, 'a second prepare keeps the chosen branch');
+    assert.equal(apis().length, 1, 'saved visibility is reused at prepare');
+  });
+
+  await ok('config set --user prPublicOnly true forces public rules in every workspace', async () => {
+    const bin = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'bin', 'autodev.js');
+    const run = (...a) => execFileSync(process.execPath, [bin, 'config', 'set', ...a, '--user'], { env: process.env, encoding: 'utf8' });
+    try {
+      const out = run('prPublicOnly', 'true');
+      assert.match(out, /prPublicOnly/);
+      const cfg = JSON.parse(fs.readFileSync(path.join(process.env.HOME, '.autodev', 'config.json'), 'utf8'));
+      assert.equal(cfg.prPublicOnly, true);
+      const Q = mkRepo();
+      setGh({ prs: [], comments: [], visibilityDefault: 'private' });
+      const st = await preparePrBranch(Q.work, spec(Q, { branch: 'autodev/acme/taskid44-user', title: 'User' }), { taskId: 'taskid44', taskTitle: 'User' });
+      assert.equal(st.repoExposure, 'public');
+      assert.equal(st.branch, 'autodev/acme/taskid44-user');
+      assert.equal(apis().length, 0, 'the user key does not ask for visibility');
+      let rejected = false;
+      try { run('not-a-key', 'true'); } catch (e) {
+        rejected = true;
+        assert.match(String(e.stderr || e.message), /Unknown user key/);
+      }
+      assert.equal(rejected, true, 'an unknown user key is rejected');
+    } finally {
+      try { execFileSync(process.execPath, [bin, 'config', 'set', 'prPublicOnly', 'false', '--user'], { env: process.env, encoding: 'utf8' }); } catch { /* leave the suite unforced */ }
+    }
+  });
+
+  await ok('wsUrl host is stripped, and the verify-gate message helper scrubs a public task', async () => {
+    const P = mkRepo();
+    setGh({ prs: [], comments: [], visibilityDefault: 'public' });
+    fs.mkdirSync(path.join(P.work, '.autodev'), { recursive: true });
+    fs.writeFileSync(path.join(P.work, '.autodev', 'settings.json'), JSON.stringify({ wsUrl: 'wss://ws.example.test/ws?token=sekret&endpoint=e' }));
+    const hosts = officeHostsFor(P.work, 'https://office.example/t/1');
+    assert.ok(hosts.includes('ws.example.test'), hosts.join(','));
+    assert.ok(hosts.includes('office.example'), hosts.join(','));
+    assert.equal(scrub('see wss://ws.example.test/ws?token=sekret next', hosts), 'see [redacted] next');
+    const taskId = 'taskid61';
+    await preparePrBranch(P.work, spec(P, { branch: 'autodev/kept-ws', officeTaskUrl: 'https://office.example/t/1', title: 'Ws' }), { taskId, taskTitle: 'Ws' });
+    const msg = publicCommitMessage(P.work, taskId, 'autodev: see https://office.example/t/1 and ws.example.test/a');
+    assert.equal(msg.split('\n')[0], 'autodev: see [redacted] and [redacted]');
+    assert.doesNotMatch(msg, /office\.example|ws\.example\.test|Office-Task/);
+    assert.equal(publicCommitMessage(P.work, 'no-such-task', 'autodev: https://office.example/t/1'), 'autodev: https://office.example/t/1');
+  });
+
+  await ok('public publish rewrites the agent commit message and keeps the supplied branch', async () => {
+    const P = mkRepo();
+    setGh({ prs: [], comments: [], visibilityDefault: 'public' });
+    const branch = 'autodev/acme/taskid12-keep';
+    const gitSpec = spec(P, { branch, officeTaskUrl: 'https://office.example/t/1', title: 'Keep' });
+    await preparePrBranch(P.work, gitSpec, { taskId: 'taskid12', taskTitle: 'Keep' });
+    fs.writeFileSync(path.join(P.work, 'a.txt'), 'a\n');
+    git(P.work, 'add', '-A');
+    git(P.work, ...ID, 'commit', '-q', '-m', 'see office.example/t/1 and https://api.office.example/a', '-m', 'Office-Task: taskid12');
+    fs.writeFileSync(path.join(P.work, 'b.txt'), 'b\n');
+    fs.mkdirSync(path.join(P.work, '.autodev', 'pr'), { recursive: true });
+    fs.writeFileSync(path.join(P.work, '.autodev', 'pr', 'PR.md'), 'Keep\n\nDone.\n');
+    const res = await publishPr(P.work, gitSpec, { taskId: 'taskid12', taskTitle: 'Keep', agentName: 'Coder' });
+    assert.equal(res.prError, undefined, res.prError);
+    assert.equal(res.pr.branch, branch);
+    const msgs = git(P.bare, 'log', branch, '--format=%B');
+    assert.match(msgs, /\[redacted\]/);
+    assert.doesNotMatch(msgs, /office\.example|Office-Task|taskid12/);
+  });
+
+  await ok('publish re-checks a saved private visibility and drops the footer if the repo is now public', async () => {
+    const P = mkRepo();
+    setGh({ prs: [], comments: [], visibilityDefault: 'private' });
+    const branch = 'autodev/acme/taskid88-flip';
+    const gitSpec = spec(P, { branch, officeTaskUrl: 'https://office.example/t/taskid88', title: 'Flip' });
+    const st = await preparePrBranch(P.work, gitSpec, { taskId: 'taskid88', taskTitle: 'Flip' });
+    assert.equal(st.repoExposure, 'private');
+    assert.equal(apis().length, 1);
+    const state = JSON.parse(fs.readFileSync(GH_STATE, 'utf8'));
+    state.visibilityDefault = 'public';
+    fs.writeFileSync(GH_STATE, JSON.stringify(state));
+    fs.writeFileSync(path.join(P.work, 'f.txt'), 'f\n');
+    fs.mkdirSync(path.join(P.work, '.autodev', 'pr'), { recursive: true });
+    fs.writeFileSync(path.join(P.work, '.autodev', 'pr', 'PR.md'), 'Flip\n\nSee https://office.example/t/taskid88.\n');
+    const res = await publishPr(P.work, gitSpec, { taskId: 'taskid88', taskTitle: 'Flip', agentName: 'Coder' });
+    assert.equal(res.prError, undefined, res.prError);
+    assert.equal(apis().length, 2, 'publish looks again when the saved value is private');
+    assert.equal(res.pr.branch, branch);
+    assert.doesNotMatch(ghState().prs[0].body, /Opened by|office\.example|taskid88|Office-Task|Coder/);
+    assert.doesNotMatch(git(P.bare, 'log', '-1', '--format=%B', branch), /Office-Task|office\.example|taskid88/);
+    assert.equal(loadPrState(P.work, 'taskid88').repoExposure, 'public');
+  });
+
+  await ok('public edit: follow-up comment has no footer and the office URL is scrubbed', async () => {
+    const E = mkRepo();
+    git(E.seed, 'checkout', '-q', '-b', 'feature/login');
+    fs.writeFileSync(path.join(E.seed, 'login.js'), 'v1\n');
+    git(E.seed, 'add', '-A'); git(E.seed, ...ID, 'commit', '-q', '-m', 'login');
+    git(E.seed, 'push', '-q', E.bare, 'feature/login:feature/login');
+    setGh({ prs: [{ number: 9, url: `https://github.com/${E.repo}/pull/9`, state: 'OPEN', head: 'feature/login', base: 'main' }], comments: [], visibilityDefault: 'public' });
+    await preparePrBranch(E.work, spec(E, { prNumber: 9, officeTaskUrl: 'https://office.example/o/acme?task=taskid42' }), { taskId: 'taskid42' });
+    assert.equal(git(E.work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'feature/login', 'edit mode keeps the PR head');
+    fs.writeFileSync(path.join(E.work, 'login.js'), 'v2\n');
+    fs.mkdirSync(path.join(E.work, '.autodev', 'pr'), { recursive: true });
+    fs.writeFileSync(path.join(E.work, '.autodev', 'pr', 'PR.md'), 'Fix login\n\nSee https://office.example/o/acme?task=taskid42.\n');
+    const res = await publishPr(E.work, spec(E, { prNumber: 9, officeTaskUrl: 'https://office.example/o/acme?task=taskid42' }), { taskId: 'taskid42', taskTitle: 'fix login', agentName: 'Coder' });
+    assert.equal(res.prError, undefined, res.prError);
+    assert.equal(res.pr.branch, 'feature/login');
+    const c = ghState().comments[0].body;
+    assert.match(c, /See \[redacted\]/);
+    assert.doesNotMatch(c, /Opened by|office\.example|taskid42|Office-Task|Coder/);
+    assert.doesNotMatch(git(E.work, 'log', '-1', '--format=%B', 'feature/login'), /Office-Task|taskid42|office\.example/);
   });
 
   // ── the loop ────────────────────────────────────────────────────────────────

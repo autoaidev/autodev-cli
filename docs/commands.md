@@ -156,7 +156,7 @@ stdout and exits 1 with `{"error": …}` (or `{"prError": …}` for publish) on 
 
 | Subcommand | Flags | Effect |
 |---|---|---|
-| `prepare` | `--base <b>` (required), `--branch <autodev/…>` or `--pr <n>`, `--push`, `--title`, `--draft` | Check out a new `autodev/…` branch from `origin/<base>`, or an open same-repo PR's head. Refuses a dirty tree (scaffold excepted) and an origin that is not the repo. Prints the prepared state |
+| `prepare` | `--base <b>` (required), `--branch <autodev/…>` or `--pr <n>`, `--push`, `--title`, `--draft` | Check out a new `autodev/…` branch from `origin/<base>`, or an open same-repo PR's head. A `--branch` name is kept as given; without one the branch is `autodev/<12 hex>-<title-slug>`. Refuses a dirty tree (scaffold excepted) and an origin that is not the repo. Prints the prepared state |
 | `publish` | `--title`, `--body-file <file>`, `--draft`, `--base` (no prepared state) | Commit, push (no force; one `pull --rebase` on non-fast-forward), open the PR or reuse the open one; in edit mode comment on the PR. Prints the `pr` record, or `{"prError":"no changes"}` |
 | `status` | `--pr <n>` | `gh pr view --json …` for that PR or the current branch |
 

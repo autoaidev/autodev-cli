@@ -17,7 +17,10 @@ The office's loop-agent task frame carries it as `metadata.git`:
 ```
 
 - `prNumber` set: edit mode. The loop checks out that PR's head branch (`branch` is ignored).
-- No `branch`: the CLI uses `autodev/<task-id>-<title-slug>`.
+- A supplied `branch` is kept verbatim, on a public repository and on a private one.
+- No `branch`: the CLI chooses `autodev/<12 hex>-<title-slug>`. The hex is random,
+  not derived from a task id. A later prepare of the same task reuses that name.
+  See [Public repositories](#public-repositories).
 - `pushOnPrepare: true`: the branch is pushed right after it is created.
 - `startFrom: "head"`: a new branch starts from the current HEAD instead of `origin/<base>`.
   A `--remote` run uses this when the VM was cloned from your bundled local work
@@ -50,9 +53,11 @@ survives a restart. An invalid spec is not dropped: the task fails with `prError
    (publish): `git add -A` and commit, push with `-u` (never force; on a non-fast-forward,
    one `pull --rebase` and a retry), then `gh pr create` (or reuse the open PR for that
    head), or `gh pr comment` in edit mode. Title and body come from `.autodev/pr/PR.md`,
-   else the spec title / task text and the final output (up to 4000 characters), with a
-   footer naming the agent and the office task. All published text goes through
-   `redactSecrets`. A local checkout then switches back to the branch it was on before
+   else the spec title / task text and the final output (up to 4000 characters). On a
+   private repository a footer names the agent and the task. On a public repository
+   that footer and the `Office-Task` commit trailer are omitted, and title, body and
+   commit messages are scrubbed of URLs on the configured host. All published text goes
+   through `redactSecrets`. A local checkout then switches back to the branch it was on before
    prepare and the skip-worktree bits are cleared (only when no non-scaffold change is
    left); a deployer fresh clone stays on the PR branch.
 
@@ -70,6 +75,37 @@ carries `prError` instead of `pr`.
 
 `commits` counts the commits made since prepare. Nothing to commit and no new commits gives
 `prError: "no changes"` and no PR.
+
+## Public repositories
+
+Visibility is read at prepare. Publish reads it again unless the saved value is
+already `public` (a repository that was private at prepare and is public at
+publish then follows the public rules). GitHub:
+`gh api --hostname github.com repos/{owner}/{repo} --jq '{visibility:.visibility,private:.private}'`.
+`--hostname github.com` keeps `GH_HOST` from sending that lookup to another host.
+The repository counts as private only when `visibility` is `private`, or when
+`private` is true and `visibility` is absent. `public` and `internal` are public
+even if `private` is true — GitHub sets that flag on internal repositories.
+A failed lookup and an empty body are public.
+
+On a public target:
+
+- The commit message has no `Office-Task` trailer. Commit messages already on the
+  branch lose that trailer and links to the configured host before the push.
+  The task id stays in the local state file the CLI reports back; it is not written to git.
+- The pull request body and edit-mode comment have no agent/task footer.
+- A supplied branch name is kept. When the spec has no branch, the CLI chooses
+  `autodev/<12 hex>-<title-slug>`.
+- Title, body, and commit text lose URLs whose host is the workspace `serverBaseUrl`
+  or `wsUrl`, the user config `baseUrl`, or the task link in the git spec — including
+  a subdomain of one of those hosts, and a `host/path` link with no scheme.
+  A backtick or quote after a URL is left in place.
+
+`autodev config set prPublicOnly true` forces these rules for every repository
+this workspace publishes to. `autodev config set --user prPublicOnly true` does
+the same for every workspace. `AUTODEV_PR_PUBLIC=1` (`true` / `yes` / `on`) forces
+it for the process. The environment variable wins, then the user key, then the
+workspace key.
 
 ## Safety rules
 

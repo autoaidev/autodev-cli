@@ -65,7 +65,7 @@ import { ConfigManager } from './configManager';
 import { createAgentBackup, uploadAgentBackup, downloadAgentBackup, restoreAgentBackup, isTrustedDownloadUrl } from './agentBackup';
 import { CLI_VERSION } from './version';
 import { machineIdentity } from './machineIdentity';
-import { loadTaskGitEntry, loadPrState, preparePrBranch, resumePrBranch, publishPr, prModePromptBlock, removeTaskGitSpec, type PrState, type PublishResult } from './git/prFlow';
+import { loadTaskGitEntry, loadPrState, preparePrBranch, resumePrBranch, publishPr, prModePromptBlock, publicCommitMessage, removeTaskGitSpec, type PrState, type PublishResult } from './git/prFlow';
 
 // ---------------------------------------------------------------------------
 // Persistent-CLI predicates (Phase 2). A CLI provider that runs through its
@@ -802,9 +802,10 @@ export class TaskLoopRunner implements LoopControl {
     if (sha) { this._git(root, `reset --hard ${sha}`); }
   }
   /** Stage everything and commit; a no-op commit (nothing changed) is swallowed. */
-  private _gitCommitAll(root: string, message: string): void {
+  private _gitCommitAll(root: string, message: string, taskId?: string): void {
     this._git(root, 'add -A');
-    const safe = message.replace(/"/g, "'").split('\n')[0].slice(0, 200);
+    // On a public PR branch the message must not carry an internal link. No-op otherwise.
+    const safe = publicCommitMessage(root, taskId, message).replace(/"/g, "'").split('\n')[0].slice(0, 200);
     this._git(root, `commit -m "${safe}"`);
   }
   /** Files changed since `sha` (tracked diff + untracked), repo-relative. */
@@ -4733,7 +4734,7 @@ export class TaskLoopRunner implements LoopControl {
             const vr = runVerify(spec.verify, root, timeoutMs);
             if (vr.ok) {
               const deltaC = preCommit ? this._gitDeltaComplexity(root, preCommit) : '-';
-              this._gitCommitAll(root, `autodev: ${discordLabel(task.text)}`);
+              this._gitCommitAll(root, `autodev: ${discordLabel(task.text)}`, task.id);
               appendJournalRow(root, { task: discordLabel(task.text), status: 'keep', outcome: 'verify green', deltaComplexity: deltaC });
               this._preTaskCommit.delete(gateKey);
               this._verifyMech.delete(gateKey);

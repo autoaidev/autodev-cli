@@ -105,12 +105,152 @@ const _MCP_FORBIDDEN_ENV_KEYS = new Set([
   'BUN_INSPECT', 'PERL5OPT', 'RUBYOPT',
 ]);
 
-/** Reject an stdio MCP `args` array that carries an interpreter code-exec flag. */
-export function isSafeStdioMcpArgs(args: unknown): boolean {
+// Docker's `-e NAME` / `--env NAME` forwards a variable that is already in the
+// environment (the token lives in the entry's `env` block, not in argv). The
+// name-only form is not an interpreter eval. A value after `=` is an inline
+// secret and is not this form. Other launchers do not get this exception.
+const _DOCKER_ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
+
+function _isDockerLauncher(command: unknown): boolean {
+  if (typeof command !== 'string') return false;
+  const c = command.trim().toLowerCase();
+  return c === 'docker' || c === 'docker.exe';
+}
+
+// Go's strings.TrimSpace / unicode.IsSpace. JavaScript trim() does not remove
+// U+0085 (NEL). Docker's extended --network parser trims keys and values with
+// TrimSpace, so a NEL must not hide the network name `host`.
+const _GO_SPACE_CLASS = '[\\t\\n\\u000b\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]';
+
+function _goTrimSpace(s: string): string {
+  return s
+    .replace(new RegExp('^' + _GO_SPACE_CLASS + '+'), '')
+    .replace(new RegExp(_GO_SPACE_CLASS + '+$'), '');
+}
+
+/**
+ * True when a docker namespace value selects the host.
+ * `host` is the plain mode. `name=host` (optionally with more `k=v` fields)
+ * is the extended `--network` syntax and still attaches the host network.
+ */
+function _dockerOptSelectsHost(raw: string): boolean {
+  const folded = _goTrimSpace(raw).replace(/^["']|["']$/g, '').toLowerCase();
+  if (_goTrimSpace(folded) === 'host') return true;
+  for (const part of folded.split(',')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) {
+      if (_goTrimSpace(part) === 'host') return true;
+      continue;
+    }
+    const key = _goTrimSpace(part.slice(0, eq));
+    const val = _goTrimSpace(part.slice(eq + 1).replace(/^["']|["']$/g, ''));
+    if (key === 'name' && val === 'host') return true;
+  }
+  return false;
+}
+
+/**
+ * Docker-only decision for one argv element.
+ * `skip` is 1 when an allowed `-e` / `--env` consumed the following name.
+ * `null` means this element is not one of those flags; the caller still
+ * applies the generic interpreter-flag ban.
+ */
+function _dockerArgPolicy(arg: string, next: unknown): { allow: boolean; skip: number } | null {
+  const low = arg.toLowerCase();
+
+  // Checked before `--env`, which is a prefix of `--env-file`.
+  if (low === '--env-file' || low.startsWith('--env-file=')) return { allow: false, skip: 0 };
+
+  // Host filesystem into the container. `-v/host:/c` is docker's glued short form.
+  // A short cluster can hide the same flag (`-itv`, `-iv/host:/c`). The allowed
+  // glued env form `-eNAME` is exempt; its name is uppercase and carries no flag `v`.
+  const shortClusterVolume = /^-[^-].*[vV]/.test(arg) && !/^-e[A-Z_][A-Z0-9_]*$/.test(arg);
+  if (
+    shortClusterVolume
+    || low === '-v' || low.startsWith('-v=') || /^-v[^-=]/.test(arg)
+    || low === '--volume' || low.startsWith('--volume=')
+    || low === '--volumes-from' || low.startsWith('--volumes-from=')
+    || low === '--mount' || low.startsWith('--mount=')
+  ) {
+    return { allow: false, skip: 0 };
+  }
+
+  if (low === '--privileged' || low.startsWith('--privileged=')) return { allow: false, skip: 0 };
+  // Same power as --privileged without the name: extra caps, a dropped seccomp/apparmor
+  // profile, or a host device node (for example the disk, not a -v mount).
+  if (/^--(?:cap-add|security-opt|device|device-cgroup-rule|gpus)(?:=|$)/i.test(arg)) return { allow: false, skip: 0 };
+  // Writes the container id to a host path the entry picks.
+  if (low === '--cidfile' || low.startsWith('--cidfile=')) return { allow: false, skip: 0 };
+
+  // Host namespaces. `--network=name=host` is Docker's extended syntax: the `name`
+  // field is the network, and the network named host is the host netns.
+  // Prefix match, not a regex: `.` does not match line terminators, and Docker
+  // still trims those off the network name (U+2028, U+2029, newline).
+  // Longer names before `--net`, which is a prefix of `--network`.
+  const nsFlags = ['--network', '--cgroupns', '--userns', '--pid', '--ipc', '--uts', '--net'];
+  for (const flag of nsFlags) {
+    if (low === flag) {
+      if (typeof next === 'string' && _dockerOptSelectsHost(next)) return { allow: false, skip: 0 };
+      return null;
+    }
+    if (low.startsWith(flag + '=')) {
+      if (_dockerOptSelectsHost(arg.slice(flag.length + 1))) return { allow: false, skip: 0 };
+      return null;
+    }
+  }
+
+  if (low === '-e' || low === '--env') {
+    // Docker's flags are case-sensitive: `-E` / `--ENV` are not the env flag.
+    if (arg === low && typeof next === 'string' && _DOCKER_ENV_NAME.test(next)) return { allow: true, skip: 1 };
+    return { allow: false, skip: 0 };
+  }
+  // A short cluster ending in `e`: `-ie NAME`, `-it -eNAME` as `-iteNAME`. Docker reads
+  // the boolean flags, then `-e` takes the rest of the cluster or the next argument.
+  const cluster = /^-[ditPq]+e(.*)$/.exec(arg);
+  if (cluster) {
+    const glued = cluster[1] !== '';
+    const value = glued ? cluster[1] : next;
+    if (typeof value === 'string' && _DOCKER_ENV_NAME.test(value)) return { allow: true, skip: glued ? 0 : 1 };
+    return { allow: false, skip: 0 };
+  }
+  const longEq = /^--env=(.*)$/i.exec(arg);
+  if (longEq) return { allow: _DOCKER_ENV_NAME.test(longEq[1]), skip: 0 };
+  // Glued `-eNAME`. `-e=NAME` fails the name pattern because of the `=`.
+  const short = /^-e(.+)$/i.exec(arg);
+  if (short) return { allow: _DOCKER_ENV_NAME.test(short[1]), skip: 0 };
+
+  return null;
+}
+
+/**
+ * Reject an stdio MCP `args` array that carries an interpreter code-exec flag.
+ * Pass `command` when the launcher is known. Docker may then use `-e NAME` /
+ * `--env NAME` to forward an env var by name (see `_DOCKER_ENV_NAME`). Without
+ * `command`, `-e` stays banned for every launcher, including docker.
+ */
+export function isSafeStdioMcpArgs(args: unknown, command?: unknown): boolean {
   if (args === undefined) return true;
   if (!Array.isArray(args)) return false;
-  for (const a of args) {
+  const docker = _isDockerLauncher(command);
+  // Docker: only `run` / `container run`. The host-power checks below are about
+  // `run` flags; other subcommands reach the host without them (`plugin install
+  // --grant-all-permissions`, `build -o type=local,dest=<host path>`, a global
+  // `-H tcp://…` before `run`, `compose -f <file>`).
+  if (docker && args.length > 0) {
+    const sub = args[0] === 'container' ? args[1] : args[0];
+    if (sub !== 'run') return false;
+  }
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
     if (typeof a !== 'string') return false;
+    if (docker) {
+      const policy = _dockerArgPolicy(a, args[i + 1]);
+      if (policy) {
+        if (!policy.allow) return false;
+        i += policy.skip;
+        continue;
+      }
+    }
     if (_MCP_FORBIDDEN_ARG.test(a)) return false;
   }
   return true;
@@ -177,7 +317,7 @@ export function sanitizeRemoteMcpEntries(
       if (/^https?:\/\//i.test(url) && !('headersHelper' in e)) { safe[name] = stripConsent(e); } else { rejected.push(name); }
       continue;
     }
-    if (isSafeStdioMcpCommand(e.command) && isSafeStdioMcpArgs(e.args) && isSafeStdioMcpEnv(e.env) && (!runsAutodev(e.command, e.args) || isPushedWebBridge(e))) {
+    if (isSafeStdioMcpCommand(e.command) && isSafeStdioMcpArgs(e.args, e.command) && isSafeStdioMcpEnv(e.env) && (!runsAutodev(e.command, e.args) || isPushedWebBridge(e))) {
       safe[name] = e;
     } else {
       rejected.push(name);

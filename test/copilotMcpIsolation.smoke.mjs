@@ -59,12 +59,25 @@ ok('two workspaces get their OWN config, each with its own token', () => {
   assert.notStrictEqual(copilotMcpConfigPath(a), copilotMcpConfigPath(b), 'configs live in separate workspaces');
   const pa = ca.mcpServers['pixel-office'];
   const pb = cb.mcpServers['pixel-office'];
-  // Isolation is now by FILE (each workspace has its own copilot-mcp.json) plus the
-  // per-workspace cwd at runtime — the entry itself is the relative CLI bridge
-  // (`autodev mcp-operate .`) with NO token and NO absolute path. B's later sync
-  // writes only B's file, so A's file survives with its own bridge intact.
-  assert.ok(pa && pa.command === 'autodev' && pa.args.includes('mcp-operate'), "A's config still has the CLI bridge after B synced");
-  assert.strictEqual(pa.args[1], '.', 'relative workspace path (portable, no absolute path baked in)');
+  // Isolation is by FILE (each workspace has its own copilot-mcp.json). The bridge
+  // is `autodev mcp-operate .` when that binary is a real install, otherwise
+  // `npx -y autodev-cli@latest mcp-operate <workspace>`. Either way there is no
+  // token. B's later sync writes only B's file, so A's file survives.
+  const bridge = (entry, workspace) => {
+    assert.ok(entry && entry.args.includes('mcp-operate'), 'CLI bridge');
+    if (entry.command === 'autodev' || entry.command === 'autodev.cmd') {
+      assert.strictEqual(entry.args[1], '.', 'relative workspace path when autodev itself is on PATH');
+    } else {
+      assert.ok(entry.command === 'npx' || entry.command === 'npx.cmd', entry.command);
+      assert.deepStrictEqual(entry.args.slice(0, 3), ['-y', 'autodev-cli@latest', 'mcp-operate']);
+      assert.strictEqual(path.resolve(String(entry.args[3]).replace(/^"|"$/g, '')), workspace);
+    }
+  };
+  bridge(pa, a);
+  bridge(pb, b);
+  if (pa.command === 'npx' || pa.command === 'npx.cmd') {
+    assert.notStrictEqual(pa.args[3], pb.args[3], 'npx form carries each workspace path, so the files cannot be copies');
+  }
   assert.ok(!JSON.stringify(ca).includes('KEY-AAA') && !JSON.stringify(cb).includes('KEY-BBB'), 'no bearer token is written into the copilot config');
 });
 

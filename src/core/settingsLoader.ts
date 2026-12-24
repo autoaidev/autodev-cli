@@ -83,7 +83,12 @@ export interface AutodevSettings {
    * If true, the VS Code extension auto-starts the task loop on activation
    * (when a wsUrl is set). Useful for `autodev --setup-url=… --ide=vscode`
    * where the user expects the agent to come online immediately on launch.
-   * Default false — opt in via .autodev/settings.json (the CLI sets it true).
+   * Default false — opt in via .autodev/settings.json (a normal `connect` sets it
+   * true). `connect --mcp-only` sets it false so opening the folder does not
+   * start a loop beside the bridge, unless you later set the key yourself
+   * (`autodev config set autoStartLoop`) — that choice is kept on any reconnect.
+   * A plain `connect` on a folder that is already MCP-only keeps it false.
+   * An attached folder stays false.
    */
   autoStartLoop: boolean;
   /**
@@ -149,10 +154,12 @@ export interface AutodevSettings {
   /**
    * MCP-only agent (no autodev loop). Historically this switched the office
    * built-in from the A2A-only remote (`…/api/mcp/a2a`) to the OPERATOR MCP.
-   * Today BOTH kinds get the same stdio `autodev mcp-operate .` bridge to the
-   * operator MCP (`…/api/office-mcp`); the bridge decides at runtime whether to
-   * open its own presence socket (see configManager). The flag remains a hint
-   * for MCP-only setups (`autodev connect --mcp-only`).
+   * Today BOTH kinds get the same stdio bridge to the operator MCP
+   * (`…/api/office-mcp`): `autodev mcp-operate .` when `autodev` is a real
+   * install on PATH, otherwise `npx -y autodev-cli@latest mcp-operate <root>`.
+   * The bridge decides at runtime whether to open its own presence socket (see
+   * configManager). The flag remains a hint for MCP-only setups
+   * (`autodev connect --mcp-only`), which also sets `autoStartLoop` false.
    *
    * Why it matters: the A2A endpoint carries messaging only — no presence
    * write, no task/report tools — which is fine for a loop agent (it has its

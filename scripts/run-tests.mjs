@@ -19,6 +19,8 @@ export const TESTS = [
   "test/providers.services.smoke.mjs",
   "test/providers.dummy.smoke.mjs",
   "test/mcpOnlyOperator.smoke.mjs",
+  "test/mcpOnlyConnect.smoke.mjs",
+  "test/officeBridgeEdges.smoke.mjs",
   "test/mcpBackgroundWait.smoke.mjs",
   "test/officeWorkerConsent.smoke.mjs",
   "test/noWorker.smoke.mjs",

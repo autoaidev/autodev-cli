@@ -41,7 +41,7 @@ the owner: edit it with `autodev mcp …` (or by hand, then `autodev mcp resync`
 | `playwright` | `npx -y @playwright/mcp@latest` | no |
 | `sequential-thinking` | `npx -y @modelcontextprotocol/server-sequential-thinking` | no |
 | `computer-use-mcp` | `npx -y computer-use-mcp` | no |
-| `pixel-office` | `autodev mcp-operate . [capability flags]` | yes |
+| `pixel-office` | `autodev mcp-operate . [capability flags]`, or `npx -y autodev-cli@latest mcp-operate <folder> [flags]` when `autodev` is not a real install on PATH | yes |
 
 `memory` runs without `MEMORY_FILE_PATH`, so it uses its default `memory.jsonl` inside the
 installed package directory.
@@ -54,6 +54,25 @@ adds:
 ```json
 "pixel-office": { "command": "autodev", "args": ["mcp-operate", ".", "--git", "--file-browser"] }
 ```
+
+That bare `autodev` is written only when `autodev` resolves on PATH to a real install:
+a global `npm install -g`, or the desktop app's `~/.autodev/bin/autodev` shim. An
+`npx` cache copy does not count — it is on PATH only while the `npx` command is
+running, and neither does one in a project's `node_modules/.bin` (npm puts that on
+PATH only during `npm exec`, `npx <bin>` or an npm script). Otherwise the sync writes the same form the desktop app uses:
+
+```json
+"pixel-office": { "command": "npx", "args": ["-y", "autodev-cli@latest", "mcp-operate", "/path/to/folder", "--git"] }
+```
+
+On Windows the entry is `"command": "cmd", "args": ["/c", "npx", "-y", …]`, the form
+the desktop app writes; the arguments are not pre-quoted (clients quote argv). When git
+tracks `.mcp.json`, the path argument stays `.` so no local path lands in a shared file.
+A later sync replaces a bare `autodev` entry this CLI wrote earlier, but never in a
+`.mcp.json` that git tracks. Your own
+`pixel-office` entry (tagged `kind: "user"`, or with its own `--url` / `--key` /
+env) is left alone. `connect` prints one line, `Office bridge command: …`, naming
+the form it wrote.
 
 The capability flags come from settings: `enableFileBrowser` → `--file-browser`,
 `gitEnabled` → `--git`, `vncEnabled` → `--vnc`, `rdpEnabled` → `--rdp`,

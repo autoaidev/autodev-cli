@@ -114,9 +114,43 @@ export function wakeOnConnect(o: { flag?: boolean; ownSession: boolean; atTermin
   return o.ownSession && o.atTerminal && o.decided === null ? true : null;
 }
 
+/** Env vars that mean this process is an AI session (or the AutoDev loop), not the person's terminal. */
+export const AI_SESSION_ENV_KEYS = ['CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'AI_AGENT', 'AUTODEV_LOOP_ROOT'] as const;
+
+/** True when this process was started from an AI session or the AutoDev loop. */
+export function inAiSession(env: NodeJS.ProcessEnv = process.env): boolean {
+  return AI_SESSION_ENV_KEYS.some((k) => !!env[k]);
+}
+
 /** A person at a terminal, as far as that can be told: not a pipe, not inside an AI session. */
 export function personAtTerminal(env: NodeJS.ProcessEnv = process.env, tty = !!process.stdin.isTTY && !!process.stdout.isTTY): boolean {
-  return tty && !['CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'AI_AGENT', 'AUTODEV_LOOP_ROOT'].some((k) => !!env[k]);
+  return tty && !inAiSession(env);
+}
+
+/**
+ * One plain line for the end of `connect --mcp-only`: whether automatic wake was
+ * turned on, and if not, why (not a real terminal / inside an AI session / declined).
+ * `decided` is the folder's choice BEFORE this command writes consent.
+ */
+export function wakeConnectLine(o: {
+  flag?: boolean;
+  ownSession: boolean;
+  tty: boolean;
+  inAiSession: boolean;
+  decided: 'on' | 'off' | null;
+}): string {
+  const atTerminal = o.tty && !o.inAiSession;
+  const wake = wakeOnConnect({ flag: o.flag, ownSession: o.ownSession, atTerminal, decided: o.decided });
+  if (wake === true || (wake === null && o.decided === 'on' && o.flag !== false)) {
+    return 'Automatic wake is on.';
+  }
+  if (wake === false || o.decided === 'off' || o.flag === false) {
+    return 'Automatic wake was not turned on: you declined it.';
+  }
+  if (o.inAiSession) {
+    return 'Automatic wake was not turned on: this is running inside an AI session.';
+  }
+  return 'Automatic wake was not turned on: this is not a real terminal.';
 }
 
 /** Turn a switch on (anew, which also lifts an earlier stop) or off, for good until it is turned on again. */

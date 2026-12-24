@@ -368,12 +368,22 @@ required.
 | `--setup-url <url>` | Signed setup URL from the office UI; credentials are fetched from it |
 | `--session-name <name>` | `sessionName` |
 | `--file-browser` | `enableFileBrowser=true` |
-| `--mcp-only` | MCP-only agent: `mcpOnly=true`, and the operator bridge is written into provider configs (no loop needed) |
+| `--mcp-only` | MCP-only agent: `mcpOnly=true`, `autoStartLoop=false` (unless you set `autoStartLoop` yourself after an earlier `--mcp-only`), and the operator bridge is written into provider configs (no loop needed). Prints which bridge command was written, and whether automatic wake was turned on |
 | `--session-wake` / `--no-session-wake` | Office messages may / may not start turns in your own session here. With `--mcp-only` in a terminal it is on unless you turned it off before; see [office.md](office.md#hearing-from-the-office-in-an-idle-session) |
 | `--no-resolve-host` | Do not add `credentials.resolve_origin` from a `--setup-url` payload to the user allowlist. Without the flag, a valid origin is appended. See [mcp.md](mcp.md#servers-the-office-pushes) |
 
 Writes `wsUrl`, `serverBaseUrl`, `serverApiKey`, `webhookSlug`, `hooksEnabled=true` and
 `autoStartLoop=true`, installs hooks, syncs MCP configs, and applies Claude permissions.
+`--mcp-only` writes `mcpOnly=true` and `autoStartLoop=false` instead, so the VS Code
+extension does not start a loop next to the bridge. If you then run
+`autodev config set autoStartLoop true` (or `false`), a later `connect --mcp-only`
+leaves that value, and so does a plain `connect`. A plain `connect` on a folder that
+is already MCP-only keeps the loop off. An attached folder stays off. The bridge command is `autodev mcp-operate .` when `autodev` is a
+real install on PATH (a global install or the desktop app's `~/.autodev/bin/autodev`
+shim), and `npx -y autodev-cli@latest mcp-operate <folder>` otherwise (`cmd /c npx …` on
+Windows). One line names which form was written. At the end, `--mcp-only` also says
+whether automatic wake is on; if it is not, the line says why: not a real terminal,
+running inside an AI session, or you declined it.
 It doesn't add `resumeSession`, so a loop started later resumes by default. If
 `disabledBuiltinMcp` contains `pixel-office` (from `autodev deprovision` or
 `mcp disable pixel-office`), `connect` removes it, so the office MCP server comes back.

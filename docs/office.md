@@ -244,8 +244,20 @@ through the `pixel-office` MCP server. Don't confuse it with the **grok leader**
 autodev connect --url='wss://…?token=<api_key>&endpoint=<slug>' --mcp-only ~/agents/bob
 ```
 
-No loop runs. The `pixel-office` MCP server (`autodev mcp-operate`) is written into the
-provider configs, so a chat client opened in that folder becomes the character. The bridge:
+No loop runs. `autoStartLoop` is set to `false`, so opening the folder in VS Code
+does not start a loop beside the bridge. If you later run
+`autodev config set autoStartLoop true` (or `false`), the next `connect --mcp-only`
+leaves that choice, and so does a plain `connect`. A plain `connect` on a folder that
+is already MCP-only keeps the loop off. An attached folder stays off.
+The VS Code extension today only reads `autoStartLoop`; it should
+also honour `mcpOnly`.
+
+The `pixel-office` MCP server is written into the provider configs, so a chat client
+opened in that folder becomes the character. The command is `autodev mcp-operate .`
+when `autodev` is a real install on PATH, and
+`npx -y autodev-cli@latest mcp-operate <folder>` when it is not (the usual result of
+`npx -y autodev-cli@latest connect --mcp-only`, which does not leave `autodev` on
+PATH). `connect` prints one line naming the form it wrote. The bridge:
 
 - proxies the office operator MCP (`/api/office-mcp`): `get_tasks`, `start_task`,
   `complete_task`, `report`, `set_status`, `check_messages`, `send_message`, `list_agents`,
@@ -288,7 +300,9 @@ people in the office start turns with your session's current permissions, also i
   connect a session or attach a character to its folder. Untick it to leave it off.
 - `autodev connect --mcp-only` in a terminal turns it on and says so; `--no-session-wake`
   keeps it off. A script, a pipe or an AI session running the command doesn't turn it on
-  (`--session-wake` does).
+  (`--session-wake` does). The command ends with one line: automatic wake is on, or it
+  was not turned on because this is not a real terminal, because it is running inside
+  an AI session, or because you declined it.
 - Your "no" is remembered for the folder, and nothing but you turns it on again.
 
 A folder nobody connected on this computer stays off, also when its `.mcp.json` already

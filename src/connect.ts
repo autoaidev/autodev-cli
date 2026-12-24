@@ -318,6 +318,21 @@ function saveSettings(cwd: string, settings: AutodevSettings): void {
 }
 
 /**
+ * `autoStartLoop` for a bind. An attached folder never auto-starts. A value the
+ * user set with `autodev config set autoStartLoop` (`_explicit`) is theirs and is
+ * kept. Otherwise a loop folder turns it on and an MCP-only folder keeps it off,
+ * so a plain re-`connect` (a new token, a new office URL) cannot start a loop
+ * beside the bridge.
+ */
+function bindAutoStartLoop(settings: AutodevSettings): void {
+  const raw = settings as unknown as Record<string, unknown>;
+  if (raw['attachedFolder'] === true) { settings.autoStartLoop = false; return; }
+  const marker = raw['_explicit'];
+  if (Array.isArray(marker) && marker.includes('autoStartLoop') && typeof raw['autoStartLoop'] === 'boolean') { return; }
+  settings.autoStartLoop = raw['mcpOnly'] !== true;
+}
+
+/**
  * B1: a bind rewrites .autodev/settings.json from `{...defaults, ...loaded}`.
  * When the file exists but does not parse, `loaded` is just the defaults — the
  * rewrite would silently drop every key in it. Refuse loudly instead.
@@ -405,6 +420,21 @@ export interface BindOpts {
    * (`connect --no-resolve-host`). A direct WebSocket URL has no such field.
    */
   resolveHost?: boolean;
+  /**
+   * The caller syncs again after it saves capability flags, and prints the
+   * office-bridge line itself. Skip the line here so it appears once.
+   * An attached folder does not write this project bridge, so it emits no line.
+   */
+  quietBridgeLine?: boolean;
+}
+
+/** Sync log: the office-bridge form is one plain line; everything else stays gray. */
+function logMcpSync(m: string, opts: BindOpts): void {
+  if (m.startsWith('Office bridge command:')) {
+    if (!opts.quietBridgeLine) { log.plain(m); }
+    return;
+  }
+  log.gray(`  ${m}`);
 }
 
 /**
@@ -459,13 +489,13 @@ export function applyWsUrl(cwd: string, wsUrl: string, opts: BindOpts = {}): voi
   // attached folder (the user's own project, where their own VS Code may run):
   // the extension must never auto-start a loop there (M6).
   settings.hooksEnabled  = true;
-  settings.autoStartLoop = !(settings.attachedFolder === true);
+  bindAutoStartLoop(settings); // never in an attached folder (M6); MCP-only stays off
   if (opts.reenableOfficeMcp) { reenableOfficeMcp(settings, previousWsUrl); }
   saveSettings(cwd, settings);
   ensureHooksInstalled(cwd);
   // Same as applySetupUrl: write the office MCP server as part of binding.
   try {
-    ConfigManager.syncProjectMcpServers(cwd, (m) => log.gray(`  ${m}`));
+    ConfigManager.syncProjectMcpServers(cwd, (m) => logMcpSync(m, opts));
     // Grant the managed MCP tools (permissions.allow) so a copy-paste
     // `claude -p` / MCP-client agent can OPERATE, not just connect — the bind is
     // often the only setup step before the agent runs (no `autodev start`/IDE
@@ -517,7 +547,7 @@ export async function applySetupUrl(cwd: string, setupUrl: string, opts: BindOpt
   // Binding to pixel-office implies we want hook events flowing back AND
   // the agent to auto-start when the IDE opens this workspace.
   settings.hooksEnabled = true;
-  settings.autoStartLoop = !(settings.attachedFolder === true); // never in an attached folder (M6)
+  bindAutoStartLoop(settings); // never in an attached folder (M6); MCP-only stays off
   if (opts.reenableOfficeMcp) { reenableOfficeMcp(settings, previousWsUrl); }
 
   saveSettings(cwd, settings);
@@ -541,7 +571,7 @@ export async function applySetupUrl(cwd: string, setupUrl: string, opts: BindOpt
   // unconfigured until something happened to start the loop. Matches what the
   // `autodev connect` command already does.
   try {
-    ConfigManager.syncProjectMcpServers(cwd, (m) => log.gray(`  ${m}`));
+    ConfigManager.syncProjectMcpServers(cwd, (m) => logMcpSync(m, opts));
     // Grant the managed MCP tools (permissions.allow) so a copy-paste
     // `claude -p` / MCP-client agent can OPERATE, not just connect — the bind is
     // often the only setup step before the agent runs (no `autodev start`/IDE

@@ -21,13 +21,13 @@ const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 function bind() {
   const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-setup-mcp-')));
   // A real bind URL: token + endpoint embedded (what the office hands out).
-  applyWsUrl(d, 'wss://autodev.code.aioffice.works/ws?token=agt_TESTKEY1234567890&endpoint=legal-parser-test');
-  return JSON.parse(fs.readFileSync(path.join(d, '.mcp.json'), 'utf8'));
+  applyWsUrl(d, 'wss://example.test/ws?token=agt_TESTKEY1234567890&endpoint=demo');
+  return { mcp: JSON.parse(fs.readFileSync(path.join(d, '.mcp.json'), 'utf8')), root: d };
 }
 
 console.log('setup writes office MCP smoke');
 
-const mcp = bind();
+const { mcp, root } = bind();
 const servers = mcp.mcpServers ?? mcp.servers ?? {};
 
 ok('the pixel-office (office) MCP server is written on bind', () => {
@@ -36,11 +36,17 @@ ok('the pixel-office (office) MCP server is written on bind', () => {
 
 ok('it is the CLI operator bridge (office-mcp) — NO bearer token in the file', () => {
   const po = servers['pixel-office'];
-  // Must go through the `autodev` binary (stdio), not a remote http entry.
-  assert.strictEqual(po.command, 'autodev', 'pixel-office must run via the autodev CLI binary');
+  // Stdio bridge, not a remote http entry. `autodev` when that command is a real
+  // install on PATH; otherwise `npx -y autodev-cli@latest mcp-operate <root>`.
+  assert.ok(po.command === 'autodev' || po.command === 'npx' || po.command === 'npx.cmd', po.command);
   assert.ok(Array.isArray(po.args), 'has args');
   assert.ok(po.args.includes('mcp-operate'), 'uses the mcp-operate bridge');
-  assert.strictEqual(po.args[1], '.', 'relative workspace path so the config is portable');
+  if (po.command === 'autodev') {
+    assert.strictEqual(po.args[1], '.', 'relative workspace path so the config is portable');
+  } else {
+    assert.deepStrictEqual(po.args.slice(0, 3), ['-y', 'autodev-cli@latest', 'mcp-operate']);
+    assert.strictEqual(path.resolve(String(po.args[3]).replace(/^"|"$/g, '')), root);
+  }
   assert.ok(!po.args.includes('--url'), 'operator (office-mcp) default — the full toolkit, not the A2A endpoint');
   // --no-socket is no longer baked in: the bridge self-skips its presence socket
   // at RUNTIME when a live loop owns the slug (ws-presence.lock). See configManager.ts.

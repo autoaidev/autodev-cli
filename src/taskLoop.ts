@@ -1603,8 +1603,10 @@ export class TaskLoopRunner implements LoopControl {
       // Nothing new (the same servers are sent on every connect): keep running.
       // `removed`, when present, unloads those office servers. An empty map with
       // no `removed` list is an older sender and changes nothing. A map with no
-      // `$cred` placeholder stays synchronous. A placeholder resolves first;
-      // failure leaves the files alone and does not restart.
+      // `$cred` placeholder stays synchronous when nothing else is applying.
+      // A placeholder resolves first; failure leaves the files alone and does
+      // not restart. Applies for one workspace run one at a time, and a result
+      // superseded by a newer push is not written.
       result = applyPushedMcp(root, entries, this._settings?.mcpUpdateEnabled === true, log, false, removed, cred);
     } catch (err) {
       log(`⚠️ MCP update failed: ${err instanceof Error ? err.message : String(err)}`);

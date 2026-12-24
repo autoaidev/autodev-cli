@@ -106,6 +106,7 @@ Written by `connect`, `office`, or the top-level `--connect`/`--setup-url`.
 | `enableFileBrowser` | `false` | Office file-browser panel |
 | `gitEnabled` | `false` | Office git panel and auto-commit |
 | `mcpUpdateEnabled` | `false` | Accept office-pushed MCP servers that run a program. Pushed `http` servers don't need it; see [mcp.md](mcp.md#servers-the-office-pushes) |
+| `mcpCredResolveHosts` | `[]` | Extra hosts that may resolve `{"$cred"}` placeholders. Empty means only this workspace's office origin, and only over `https` unless the host is loopback. See [mcp.md](mcp.md#servers-the-office-pushes) |
 | `skillUpdateEnabled` | `false` | Accept office-pushed skills (`skill_update`) |
 | `vncEnabled`, `vncHost`, `vncPort`, `vncPassword` | `false`, `""`, `5900`, `""` | VNC remote desktop (`vncPassword` is a secret) |
 | `rdpEnabled`, `rdpHost`, `rdpPort`, `rdpUsername`, `rdpPassword`, `rdpDomain`, `rdpGuacWsUrl` | `false`, `""`, `3389`, … | RDP via a Guacamole WebSocket; empty `rdpGuacWsUrl` = `ws://<rdpHost>:4567` |

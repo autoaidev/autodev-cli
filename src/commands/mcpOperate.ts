@@ -769,8 +769,9 @@ export function mcpOperateCommand(program: Command): void {
         let result: boolean | Promise<boolean>;
         try {
           // Serves the user's own session, perhaps in their own project: there it never
-          // writes .mcp.json. No `$cred` keeps this synchronous. A placeholder resolves
-          // before the write and does not relaunch when that fails.
+          // writes .mcp.json. No `$cred` keeps this synchronous when nothing else
+          // is applying. A placeholder resolves before the write and does not
+          // relaunch when that fails. Applies run one at a time per workspace.
           result = applyPushedMcp(cwd, entries, mcpUpdateEnabled, logErr, true, removed, cred);
         } catch (err) {
           logErr(`⚠️ MCP update failed: ${err instanceof Error ? err.message : String(err)}`);

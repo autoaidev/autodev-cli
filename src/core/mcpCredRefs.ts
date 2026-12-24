@@ -313,13 +313,137 @@ export function parseCredOffer(msg: Record<string, unknown>): CredOffer | undefi
   return offer;
 }
 
-function httpResolveUrl(raw: string | undefined): string | null {
+/** Where a resolve POST may go. The default is the office origin and nothing else. */
+export interface ResolveUrlPolicy {
+  /** `http(s)://host[:port]` of the office connection, or null when this workspace is unbound. */
+  officeOrigin: string | null;
+  /**
+   * Extra hosts from `mcpCredResolveHosts`. A hostname, `host:port`, or an origin.
+   * This does not relax the `https` rule.
+   */
+  allowHosts: readonly string[];
+}
+
+/**
+ * 127.0.0.0/8. Dotted quad, or the two-group hex form a URL parser stores for
+ * an IPv4-mapped address (`::ffff:7f00:1` is 127.0.0.1). Other mapped
+ * addresses are not loopback.
+ */
+function ipv4Loopback(v4: string): boolean {
+  const dotted = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v4);
+  if (dotted) {
+    const parts = [dotted[1], dotted[2], dotted[3], dotted[4]].map((x) => Number(x));
+    if (parts.some((n) => n > 255)) { return false; }
+    return parts[0] === 127;
+  }
+  const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(v4);
+  if (!hex) { return false; }
+  const hi = Number.parseInt(hex[1], 16);
+  return (hi >> 8) === 127;
+}
+
+/**
+ * Loopback is the only host that may use plain `http`: 127.0.0.0/8, `::1`,
+ * and `localhost`, including IPv4-mapped `::ffff:127.x.x.x`.
+ */
+function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (h === 'localhost' || h === '::1') { return true; }
+  if (h.startsWith('::ffff:')) { return ipv4Loopback(h.slice('::ffff:'.length)); }
+  return ipv4Loopback(h);
+}
+
+interface AllowHost { host: string; port: string }
+
+/** `''` port means any port. An explicit `:443` stays `443` even though URL collapses it. */
+function explicitPort(raw: string): string {
+  const tail = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split('/')[0]?.split('?')[0]?.split('#')[0] ?? '';
+  const m = tail.startsWith('[') ? /^\[.*\]:(\d+)$/.exec(tail) : /:(\d+)$/.exec(tail);
+  return m ? m[1] : '';
+}
+
+function parseAllowHost(entry: string): AllowHost | null {
+  const t = entry.trim();
+  if (!t || t.length > 2048 || /[\s\0*]/.test(t)) { return null; }
+  let u: URL;
+  try {
+    u = /^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? new URL(t) : new URL(`https://${t}`);
+  } catch { return null; }
+  if (u.username || u.password) { return null; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') { return null; }
+  if (!u.hostname) { return null; }
+  return { host: u.hostname.toLowerCase(), port: explicitPort(t) };
+}
+
+function portsMatch(url: URL, want: string): boolean {
+  if (want === '') { return true; }
+  if (url.port === want) { return true; }
+  if (want === '443' && url.protocol === 'https:' && url.port === '') { return true; }
+  if (want === '80' && url.protocol === 'http:' && url.port === '') { return true; }
+  return false;
+}
+
+function hostAllowlisted(url: URL, allowHosts: readonly string[]): boolean {
+  const host = url.hostname.toLowerCase();
+  for (const entry of allowHosts) {
+    if (typeof entry !== 'string') { continue; }
+    const parsed = parseAllowHost(entry);
+    if (!parsed || parsed.host !== host) { continue; }
+    if (portsMatch(url, parsed.port)) { return true; }
+  }
+  return false;
+}
+
+function sameOrigin(url: URL, officeOrigin: string | null): boolean {
+  if (!officeOrigin) { return false; }
+  let o: URL;
+  try { o = new URL(officeOrigin); } catch { return false; }
+  return o.protocol === url.protocol && o.host === url.host;
+}
+
+/**
+ * A resolve URL the CLI will POST the grant to.
+ * `https` is required unless the host is loopback. The host must be the office
+ * connection's origin, or a host in `allowHosts`. Anything else is refused
+ * before a request is made, so a pushed frame cannot send the grant elsewhere.
+ */
+export function acceptedResolveUrl(raw: string | undefined, policy: ResolveUrlPolicy): string | null {
   if (typeof raw !== 'string' || raw.length < 1 || raw.length > 2048) { return null; }
   let u: URL;
   try { u = new URL(raw); } catch { return null; }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') { return null; }
   if (u.username || u.password) { return null; }
+  const loopback = isLoopbackHostname(u.hostname);
+  if (u.protocol === 'https:') { /* encrypted */ }
+  else if (u.protocol === 'http:' && loopback) { /* local dev only */ }
+  else { return null; }
+  if (!sameOrigin(u, policy.officeOrigin) && !hostAllowlisted(u, policy.allowHosts)) { return null; }
   return u.toString();
+}
+
+/** Office origin (`ws`/`wss` read as `http`/`https`), or null when the binding is not a URL. */
+function officeHttpOrigin(serverBaseUrl: string | undefined): string | null {
+  try {
+    const u = new URL(serverBaseUrl || '');
+    const proto = u.protocol === 'ws:' ? 'http:' : u.protocol === 'wss:' ? 'https:' : u.protocol;
+    if ((proto !== 'http:' && proto !== 'https:') || !u.host) { return null; }
+    return `${proto}//${u.host}`;
+  } catch { return null; }
+}
+
+function resolveUrlPolicy(root: string): ResolveUrlPolicy {
+  try {
+    const s = loadSettingsForRoot(root);
+    const allow = Array.isArray(s.mcpCredResolveHosts)
+      ? s.mcpCredResolveHosts.filter((h): h is string => typeof h === 'string')
+      : [];
+    return { officeOrigin: officeHttpOrigin(s.serverBaseUrl), allowHosts: allow };
+  } catch {
+    return { officeOrigin: null, allowHosts: [] };
+  }
+}
+
+function httpResolveUrl(raw: string | undefined, root: string): string | null {
+  return acceptedResolveUrl(raw, resolveUrlPolicy(root));
 }
 
 function usableGrant(grant: string | undefined): grant is string {
@@ -364,11 +488,45 @@ function retryWait(header: string | null, attempt: number): number {
 type HttpResult =
   | { kind: 'network' }
   | { kind: 'timeout' }
+  | { kind: 'closed' }
   | { kind: 'http'; status: number; body: unknown; retryAfter: string | null };
+
+/**
+ * These codes mean the TCP connection was never established, so the grant
+ * cannot have been sent. Anything else — a reset, a timeout, a missing code —
+ * may mean the server already consumed the single-use grant.
+ */
+const PRE_CONNECT_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
+
+function errorCodes(err: unknown, out: string[], seen: Set<unknown>): void {
+  if (!err || typeof err !== 'object' || seen.has(err)) { return; }
+  seen.add(err);
+  const code = (err as { code?: unknown }).code;
+  if (typeof code === 'string' && code.length > 0) { out.push(code); }
+  const nested = (err as { errors?: unknown }).errors;
+  if (Array.isArray(nested)) {
+    for (const item of nested) { errorCodes(item, out, seen); }
+  }
+  errorCodes((err as { cause?: unknown }).cause, out, seen);
+}
+
+/** True only when every reported code proves the connection was never made. */
+function preConnectFailure(err: unknown): boolean {
+  const codes: string[] = [];
+  errorCodes(err, codes, new Set());
+  return codes.length > 0 && codes.every((c) => PRE_CONNECT_CODES.has(c));
+}
 
 async function postJson(url: string, headers: Record<string, string>, body: unknown): Promise<HttpResult> {
   const f = globalThis.fetch;
-  if (typeof f !== 'function') { return { kind: 'network' }; }
+  if (typeof f !== 'function') { return { kind: 'closed' }; }
   let res: Response;
   try {
     res = await f(url, {
@@ -379,10 +537,14 @@ async function postJson(url: string, headers: Record<string, string>, body: unkn
       signal: AbortSignal.timeout(TOTAL_TIMEOUT_MS),
     });
   } catch (err) {
+    // A refused connect or a DNS failure never put the grant on the wire.
+    // A reset after the request was written must not be retried: the server
+    // may already have consumed the single-use grant.
+    if (preConnectFailure(err)) { return { kind: 'network' }; }
     const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
     const message = err instanceof Error ? err.message : '';
     if (name === 'TimeoutError' || name === 'AbortError' || /redirect/i.test(message)) { return { kind: 'timeout' }; }
-    return { kind: 'network' };
+    return { kind: 'closed' };
   }
   const retryAfter = typeof res.headers?.get === 'function' ? res.headers.get('retry-after') : null;
   let parsed: unknown = null;
@@ -397,8 +559,9 @@ async function postJson(url: string, headers: Record<string, string>, body: unkn
 }
 
 /**
- * Retry only `rate_limited` (the grant is not consumed) and one connect failure
- * that produced no HTTP response. Any other response is final: a grant is single-use.
+ * Retry only `rate_limited` (the grant is not consumed) and one failure that
+ * proves no connection was made. A response, a timeout, or a socket error
+ * after the request may have been sent is final: a grant is single-use.
  */
 async function postWithRetry(url: string, headers: Record<string, string>, body: unknown): Promise<HttpResult> {
   let networkRetried = false;
@@ -413,7 +576,7 @@ async function postWithRetry(url: string, headers: Record<string, string>, body:
       }
       return res;
     }
-    if (res.kind === 'timeout') { return res; }
+    if (res.kind !== 'http') { return res; }
     if (res.status === 429) {
       if (rateTries < MAX_RATE_TRIES) {
         const wait = retryWait(res.retryAfter, rateTries);
@@ -428,15 +591,12 @@ async function postWithRetry(url: string, headers: Record<string, string>, body:
 }
 
 function officeBinding(root: string): { origin: string; key: string } | null {
-  let origin = '';
   let key = '';
+  let origin: string | null = null;
   try {
     const s = loadSettingsForRoot(root);
     key = s.serverApiKey || '';
-    const u = new URL(s.serverBaseUrl || '');
-    const proto = u.protocol === 'ws:' ? 'http:' : u.protocol === 'wss:' ? 'https:' : u.protocol;
-    if (proto !== 'http:' && proto !== 'https:') { return null; }
-    origin = `${proto}//${u.host}`;
+    origin = officeHttpOrigin(s.serverBaseUrl);
   } catch { return null; }
   if (!origin || !key || /[\r\n\0]/.test(key)) { return null; }
   return { origin, key };
@@ -528,22 +688,65 @@ function applyTemplate(template: string, secret: string): string {
   return template.slice(0, at) + secret + template.slice(at + '{value}'.length);
 }
 
+function stripEntryPlaceholders(raw: unknown): void {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { return; }
+  const entry = raw as Record<string, unknown>;
+  for (const bag of ['env', 'headers']) {
+    const o = entry[bag];
+    if (!o || typeof o !== 'object' || Array.isArray(o)) { continue; }
+    for (const [k, v] of Object.entries(o as Record<string, unknown>)) {
+      if (asCredRef(v) !== 'no') { delete (o as Record<string, unknown>)[k]; }
+    }
+  }
+  if (Array.isArray(entry['args'])) {
+    entry['args'] = (entry['args'] as unknown[]).filter((item) => asCredRef(item) === 'no');
+  }
+}
+
 function stripDisabled(entries: Record<string, unknown>): void {
   for (const raw of Object.values(entries)) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { continue; }
     if (!entryIsOff(raw as { enabled?: unknown })) { continue; }
-    const entry = raw as Record<string, unknown>;
-    for (const bag of ['env', 'headers']) {
-      const o = entry[bag];
-      if (!o || typeof o !== 'object' || Array.isArray(o)) { continue; }
-      for (const [k, v] of Object.entries(o as Record<string, unknown>)) {
-        if (asCredRef(v) !== 'no') { delete (o as Record<string, unknown>)[k]; }
-      }
-    }
-    if (Array.isArray(entry['args'])) {
-      entry['args'] = (entry['args'] as unknown[]).filter((item) => asCredRef(item) === 'no');
-    }
+    stripEntryPlaceholders(raw);
   }
+}
+
+/** A stand-in secret for the safety gates. It is plain text, so it is not expanded. */
+const PREVIEW_SECRET = 'cred-preview';
+
+function placeText(entries: Record<string, unknown>, slot: CredSlot, text: string): void {
+  const raw = entries[slot.server];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { return; }
+  const entry = raw as Record<string, unknown>;
+  if (slot.where === 'arg') {
+    const args = entry['args'];
+    if (Array.isArray(args)) { args[Number(slot.key)] = text; }
+    return;
+  }
+  const bagName = slot.where === 'env' ? 'env' : 'headers';
+  const bag = entry[bagName];
+  if (bag && typeof bag === 'object' && !Array.isArray(bag)) {
+    (bag as Record<string, unknown>)[slot.key] = text;
+  }
+}
+
+/**
+ * Clone `entries` into the shape the writer sees after a real resolve, without
+ * contacting the resolve host. Kept placeholders become a plain stand-in so the
+ * safety gates judge the post-substitution entry. Placeholders on a switched-off
+ * server are removed, as a real resolve does, so that server follows the off
+ * path instead of being held for a non-string header. The stand-in is not a
+ * secret and is not registered for redaction. It is never what gets stored:
+ * a server that will actually be written still goes through resolve.
+ */
+export function previewCredEntries(entries: Record<string, unknown>): Record<string, unknown> {
+  const clone = JSON.parse(JSON.stringify(entries)) as Record<string, unknown>;
+  const scan = credPlaceholderScan(clone);
+  for (const slot of scan.slots) {
+    placeText(clone, slot, slot.template ? applyTemplate(slot.template, PREVIEW_SECRET) : PREVIEW_SECRET);
+  }
+  stripDisabled(clone);
+  return clone;
 }
 
 function substitute(entries: Record<string, unknown>, slots: CredSlot[], values: Map<string, string>): void {
@@ -553,19 +756,7 @@ function substitute(entries: Record<string, unknown>, slots: CredSlot[], values:
     const text = slot.template ? applyTemplate(slot.template, secret) : secret;
     rememberSecret(secret);
     if (text !== secret) { rememberSecret(text); }
-    const raw = entries[slot.server];
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { continue; }
-    const entry = raw as Record<string, unknown>;
-    if (slot.where === 'arg') {
-      const args = entry['args'];
-      if (Array.isArray(args)) { args[Number(slot.key)] = text; }
-      continue;
-    }
-    const bagName = slot.where === 'env' ? 'env' : 'headers';
-    const bag = entry[bagName];
-    if (bag && typeof bag === 'object' && !Array.isArray(bag)) {
-      (bag as Record<string, unknown>)[slot.key] = text;
-    }
+    placeText(entries, slot, text);
   }
 }
 
@@ -618,7 +809,7 @@ export async function prepareCredEntries(
   const grantPresent = typeof grant === 'string' && grant.length > 0;
   const urlPresent = typeof resolveUrl === 'string' && resolveUrl.length > 0;
   const grantOk = usableGrant(grant);
-  let resolvedUrl = httpResolveUrl(resolveUrl);
+  let resolvedUrl = httpResolveUrl(resolveUrl, root);
 
   if ((grantPresent && !grantOk) || (urlPresent && !resolvedUrl)) { return abort(scan, 'grant_unavailable'); }
 
@@ -629,7 +820,7 @@ export async function prepareCredEntries(
     if (!fetched.ok) { return abort(scan, fetched.code); }
     grant = fetched.grant.grant;
     resolveUrl = fetched.grant.resolveUrl;
-    resolvedUrl = httpResolveUrl(resolveUrl);
+    resolvedUrl = httpResolveUrl(resolveUrl, root);
     const mintedIds = fetched.grant.credentialIds;
     if (mintedIds && scan.slots.some((s) => !mintedIds.includes(s.id))) {
       return abort(scan, 'scope_mismatch');
@@ -644,7 +835,10 @@ export async function prepareCredEntries(
   if (idList) {
     if (scan.slots.some((s) => !idList.includes(s.id))) { return abort(scan, 'scope_mismatch'); }
   }
-  const ids = idList && idList.length ? idList : [...new Set(scan.slots.map((s) => s.id))];
+  // Ask only for ids this push will substitute. The frame list is a scope
+  // check (handled above), not a request to fetch every id it names.
+  const needed = new Set(scan.slots.map((s) => s.id));
+  const ids = idList && idList.length ? idList.filter((id) => needed.has(id)) : [...needed];
   if (scan.slots.some((s) => !ids.includes(s.id))) { return abort(scan, 'scope_mismatch'); }
   if (!usableGrant(grant) || !resolvedUrl) { return abort(scan, 'grant_unavailable'); }
 

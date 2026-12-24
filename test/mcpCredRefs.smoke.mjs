@@ -12,7 +12,7 @@ import { isolateHome } from './fixtures/fakeLoop.mjs';
 
 const HOME = isolateHome();
 const { applyPushedMcp, readMcpUpdateFrame } = await import('../out/core/pushedMcp.js');
-const { MCP_CRED_REFS, mcpCredRefsMeta, MCP_CRED_GRANT_PATH } = await import('../out/core/mcpCredRefs.js');
+const { MCP_CRED_REFS, mcpCredRefsMeta, MCP_CRED_GRANT_PATH, acceptedResolveUrl } = await import('../out/core/mcpCredRefs.js');
 const { rememberSecret, redactSecrets, redactDeep } = await import('../out/core/redactSecrets.js');
 
 const S42 = 'sek-' + 'env-' + 'value-42-aaaa';
@@ -92,12 +92,13 @@ function startServer() {
   });
 }
 
-function workspace(port) {
+function workspace(port, extra = {}) {
   const d = fs.mkdtempSync(path.join(HOME, 'mcpcred-'));
   fs.mkdirSync(path.join(d, '.autodev'), { recursive: true });
   fs.writeFileSync(path.join(d, '.autodev', 'settings.json'), JSON.stringify({
     serverBaseUrl: `http://127.0.0.1:${port}`,
     serverApiKey: KEY,
+    ...extra,
   }));
   return d;
 }
@@ -113,6 +114,19 @@ function treeBytes(root) {
   };
   walk(root);
   return out.sort().join('\n');
+}
+
+function filesText(root) {
+  const out = [];
+  const walk = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, ent.name);
+      if (ent.isDirectory()) { walk(p); }
+      else { out.push(fs.readFileSync(p, 'utf8')); }
+    }
+  };
+  walk(root);
+  return out.join('\n');
 }
 
 function leaked(text, secrets) {
@@ -325,24 +339,24 @@ await ok('rate_limited is retried and then applied', async () => {
   assert.deepEqual(leaked(logs.join('\n'), [S42, GRANT]), []);
 });
 
-await ok('a connect failure is retried once', async () => {
+await ok('a socket reset after the request is read is not retried', async () => {
   office.hits.length = 0;
   let n = 0;
   office.state.resolve = (req, res) => {
     n += 1;
-    if (n === 1) { req.socket.destroy(); return; }
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ values: { '42': S42 } }));
+    req.socket.destroy();
   };
   const root = workspace(office.port);
+  const before = treeBytes(root);
   const changed = await push(root, {
     mcpServers: { tool: { command: 'npx', args: ['--key'], env: { TOKEN: { $cred: '42' } } } },
     credential_ids: ['42'],
     ...offer(),
   }, true, () => {});
-  assert.equal(changed, true);
-  assert.equal(n, 2);
-  assert.equal(json(path.join(root, '.mcp.json')).mcpServers.tool.env.TOKEN, S42);
+  assert.equal(changed, false);
+  assert.equal(n, 1);
+  assert.equal(treeBytes(root), before);
+  assert.equal(fs.existsSync(path.join(root, '.mcp.json')), false);
 });
 
 await ok('capability off leaves placeholders unwritten', async () => {
@@ -754,6 +768,394 @@ await ok('nested grant fields are accepted', async () => {
   const changed = await applyPushedMcp(root, frame.entries, false, () => {}, false, frame.removed, frame.cred);
   assert.equal(changed, true);
   assert.equal(json(path.join(root, '.mcp.json')).mcpServers.gh.headers.Authorization, S42);
+});
+
+await ok('resolve URL must be https or loopback, and the office origin or the allowlist', async () => {
+  const officeOnly = { officeOrigin: 'https://office.example', allowHosts: [] };
+  assert.equal(typeof acceptedResolveUrl('https://office.example/resolve', officeOnly), 'string');
+  assert.equal(acceptedResolveUrl('http://office.example/resolve', officeOnly), null);
+  assert.equal(acceptedResolveUrl('https://office.example.evil/resolve', officeOnly), null);
+  assert.equal(acceptedResolveUrl('https://deploy.example/resolve', officeOnly), null);
+  assert.equal(acceptedResolveUrl('https://user:pw@office.example/resolve', officeOnly), null);
+  assert.equal(typeof acceptedResolveUrl('https://deploy.example/resolve', { officeOrigin: 'https://office.example', allowHosts: ['deploy.example'] }), 'string');
+  assert.equal(acceptedResolveUrl('http://deploy.example/resolve', { officeOrigin: 'https://office.example', allowHosts: ['deploy.example'] }), null);
+  assert.equal(typeof acceptedResolveUrl('https://deploy.example:8443/r', { officeOrigin: 'https://office.example', allowHosts: ['deploy.example:8443'] }), 'string');
+  assert.equal(acceptedResolveUrl('https://deploy.example/r', { officeOrigin: 'https://office.example', allowHosts: ['deploy.example:8443'] }), null);
+  assert.equal(typeof acceptedResolveUrl('https://deploy.example/r', { officeOrigin: 'https://office.example', allowHosts: ['https://deploy.example'] }), 'string');
+  assert.equal(typeof acceptedResolveUrl('http://127.0.0.1:9/r', { officeOrigin: 'http://127.0.0.1:9', allowHosts: [] }), 'string');
+  assert.equal(acceptedResolveUrl('http://127.0.0.1:8/r', { officeOrigin: 'http://127.0.0.1:9', allowHosts: [] }), null);
+  assert.equal(typeof acceptedResolveUrl('http://127.0.0.1:8/r', { officeOrigin: 'http://127.0.0.1:9', allowHosts: ['127.0.0.1'] }), 'string');
+  assert.equal(typeof acceptedResolveUrl('http://[::1]:9/r', { officeOrigin: 'http://[::1]:9', allowHosts: [] }), 'string');
+  assert.equal(typeof acceptedResolveUrl('http://localhost:9/r', { officeOrigin: 'http://localhost:9', allowHosts: [] }), 'string');
+  // URL parsers store IPv4-mapped loopback as hex (::ffff:7f00:1). A mapped
+  // address outside 127.0.0.0/8 stays on the https rule.
+  const mappedLoop = new URL('http://[::ffff:127.0.0.1]:9/r');
+  assert.equal(typeof acceptedResolveUrl(mappedLoop.href, { officeOrigin: `${mappedLoop.protocol}//${mappedLoop.host}`, allowHosts: [] }), 'string');
+  const mappedOther = new URL('http://[::ffff:10.1.2.3]:9/r');
+  assert.equal(acceptedResolveUrl(mappedOther.href, { officeOrigin: `${mappedOther.protocol}//${mappedOther.host}`, allowHosts: [] }), null);
+  assert.equal(typeof acceptedResolveUrl(`https://${mappedOther.host}/r`, { officeOrigin: `https://${mappedOther.host}`, allowHosts: [] }), 'string');
+  assert.equal(typeof acceptedResolveUrl('http://127.42.1.5/r', { officeOrigin: 'http://127.42.1.5', allowHosts: [] }), 'string');
+  assert.equal(acceptedResolveUrl('http://127.42.1.5/r', officeOnly), null);
+  assert.equal(acceptedResolveUrl('http://10.0.0.1/r', { officeOrigin: 'http://10.0.0.1', allowHosts: [] }), null);
+  assert.equal(acceptedResolveUrl('http://0.0.0.0/r', { officeOrigin: 'http://0.0.0.0', allowHosts: [] }), null);
+  assert.equal(acceptedResolveUrl('https://localhost/r', { officeOrigin: 'http://127.0.0.1', allowHosts: [] }), null);
+  assert.equal(acceptedResolveUrl('https://a.deploy.example/r', { officeOrigin: 'https://office.example', allowHosts: ['*.deploy.example'] }), null);
+  assert.equal(acceptedResolveUrl('file:///tmp/secret', officeOnly), null);
+
+  const gh = { gh: { type: 'http', url: 'https://example.test/mcp', headers: { Authorization: { $cred: '42' } } } };
+  const refuse = async (root, resolve_url) => {
+    office.hits.length = 0;
+    const before = treeBytes(root);
+    const logs = [];
+    const changed = await push(root, {
+      mcpServers: gh,
+      grant: GRANT,
+      resolve_url,
+      expires_in: 60,
+      credential_ids: ['42'],
+      purpose: 'mcp_resolve',
+    }, false, (m) => logs.push(m));
+    assert.equal(changed, false, resolve_url);
+    assert.equal(office.resolveHits().length, 0, resolve_url);
+    assert.equal(treeBytes(root), before, resolve_url);
+    assert.equal(logs.some((l) => l.includes('grant_unavailable')), true, resolve_url);
+  };
+  const root = workspace(office.port);
+  await refuse(root, 'http://attacker.example/resolve');
+  await refuse(root, 'https://attacker.example/resolve');
+  await refuse(root, `http://127.0.0.1:${office.port + 1}/resolve`);
+  await refuse(workspace(office.port, { mcpCredResolveHosts: ['attacker.example'] }), 'http://attacker.example/resolve');
+  // Loopback does not skip the origin pin. This office is somewhere else, and
+  // the list is empty, so the grant is not posted at the test server.
+  await refuse(workspace(office.port, { serverBaseUrl: 'https://office.example' }), resolveUrl);
+
+  office.hits.length = 0;
+  resWrite({ credentials: [{ id: '42', secret: S42 }] });
+  const allowed = workspace(office.port, {
+    serverBaseUrl: 'https://office.example',
+    mcpCredResolveHosts: ['127.0.0.1'],
+  });
+  const changed = await push(allowed, {
+    mcpServers: gh,
+    credential_ids: ['42'],
+    ...offer(),
+  }, false, () => {});
+  assert.equal(changed, true);
+  assert.equal(office.resolveHits().length, 1);
+  assert.equal(json(path.join(allowed, '.mcp.json')).mcpServers.gh.headers.Authorization, S42);
+});
+
+await ok('a fetched resolve URL on another host is not posted', async () => {
+  office.hits.length = 0;
+  office.state.grant = (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({
+      grant: GRANT,
+      expires_in: 60,
+      credential_ids: ['42'],
+      resolve_url: 'https://deploy.example/resolve',
+      purpose: 'mcp_resolve',
+    }));
+  };
+  const root = workspace(office.port);
+  const before = treeBytes(root);
+  const logs = [];
+  const changed = await push(root, {
+    mcpServers: { tool: { command: 'npx', args: ['--key'], env: { TOKEN: { $cred: '42' } } } },
+    mcpCredRefs: true,
+  }, true, (m) => logs.push(m));
+  assert.equal(changed, false);
+  assert.equal(treeBytes(root), before);
+  assert.equal(office.resolveHits().length, 0);
+  assert.equal(office.hits.filter((h) => h.url.startsWith(MCP_CRED_GRANT_PATH)).length, 1);
+  assert.equal(logs.some((l) => l.includes('grant_unavailable')), true);
+});
+
+await ok('only a failure before connect is retried once', async () => {
+  const orig = globalThis.fetch;
+  const retryable = ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT'];
+  const final = ['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'UND_ERR_SOCKET'];
+  const frame = {
+    mcpServers: { gh: { type: 'http', url: 'https://example.test/mcp', headers: { Authorization: { $cred: '42' } } } },
+    credential_ids: ['42'],
+    ...offer(),
+  };
+  try {
+    for (const code of retryable) {
+      office.hits.length = 0;
+      resWrite({ credentials: [{ id: '42', secret: S42 }] });
+      let calls = 0;
+      globalThis.fetch = (url, init) => {
+        if (String(url).includes('/resolve')) {
+          calls += 1;
+          if (calls === 1) {
+            const err = new TypeError('fetch failed');
+            err.cause = Object.assign(new Error(code), { code });
+            return Promise.reject(err);
+          }
+        }
+        return orig(url, init);
+      };
+      const root = workspace(office.port);
+      const changed = await push(root, frame, false, () => {});
+      assert.equal(calls, 2, code);
+      assert.equal(changed, true, code);
+      assert.equal(json(path.join(root, '.mcp.json')).mcpServers.gh.headers.Authorization, S42, code);
+    }
+    for (const code of final) {
+      office.hits.length = 0;
+      let calls = 0;
+      globalThis.fetch = (url, init) => {
+        if (String(url).includes('/resolve')) {
+          calls += 1;
+          const err = new TypeError('fetch failed');
+          err.cause = Object.assign(new Error(code), { code });
+          return Promise.reject(err);
+        }
+        return orig(url, init);
+      };
+      const root = workspace(office.port);
+      const before = treeBytes(root);
+      const changed = await push(root, frame, false, () => {});
+      assert.equal(calls, 1, code);
+      assert.equal(changed, false, code);
+      assert.equal(treeBytes(root), before, code);
+    }
+    office.hits.length = 0;
+    let bare = 0;
+    globalThis.fetch = (url, init) => {
+      if (String(url).includes('/resolve')) {
+        bare += 1;
+        return Promise.reject(new TypeError('fetch failed'));
+      }
+      return orig(url, init);
+    };
+    const root = workspace(office.port);
+    const before = treeBytes(root);
+    const changed = await push(root, frame, false, () => {});
+    assert.equal(bare, 1);
+    assert.equal(changed, false);
+    assert.equal(treeBytes(root), before);
+
+    let nested = 0;
+    globalThis.fetch = (url, init) => {
+      if (String(url).includes('/resolve')) {
+        nested += 1;
+        if (nested === 1) {
+          const err = new TypeError('fetch failed');
+          err.cause = { cause: Object.assign(new Error('connect'), { code: 'ECONNREFUSED' }) };
+          return Promise.reject(err);
+        }
+      }
+      return orig(url, init);
+    };
+    resWrite({ credentials: [{ id: '42', secret: S42 }] });
+    const root2 = workspace(office.port);
+    const changed2 = await push(root2, frame, false, () => {});
+    assert.equal(nested, 2);
+    assert.equal(changed2, true);
+
+    // The shape undici reports: one code inside cause.errors. A mix that
+    // includes a reset is not "nothing was sent".
+    let agg = 0;
+    globalThis.fetch = (url, init) => {
+      if (String(url).includes('/resolve')) {
+        agg += 1;
+        if (agg === 1) {
+          const err = new TypeError('fetch failed');
+          err.cause = new AggregateError([Object.assign(new Error('connect'), { code: 'ECONNREFUSED' })]);
+          return Promise.reject(err);
+        }
+      }
+      return orig(url, init);
+    };
+    resWrite({ credentials: [{ id: '42', secret: S42 }] });
+    const root3 = workspace(office.port);
+    const changed3 = await push(root3, frame, false, () => {});
+    assert.equal(agg, 2);
+    assert.equal(changed3, true);
+
+    let mixed = 0;
+    globalThis.fetch = (url, init) => {
+      if (String(url).includes('/resolve')) {
+        mixed += 1;
+        const err = new TypeError('fetch failed');
+        err.cause = new AggregateError([
+          Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }),
+          Object.assign(new Error('reset'), { code: 'ECONNRESET' }),
+        ]);
+        return Promise.reject(err);
+      }
+      return orig(url, init);
+    };
+    const root4 = workspace(office.port);
+    const before4 = treeBytes(root4);
+    const changed4 = await push(root4, frame, false, () => {});
+    assert.equal(mixed, 1);
+    assert.equal(changed4, false);
+    assert.equal(treeBytes(root4), before4);
+  } finally {
+    globalThis.fetch = orig;
+  }
+});
+
+await ok('refused servers do not spend the grant', async () => {
+  const logs = [];
+  office.hits.length = 0;
+  resWrite({ credentials: [{ id: '42', secret: S42 }, { id: '43', secret: S43 }] });
+  const root = workspace(office.port);
+  let changed = await push(root, {
+    mcpServers: {
+      gh: { command: 'npx', args: ['--key'], env: { TOKEN: { $cred: '42' } } },
+      mem: { type: 'http', url: 'https://mem.example.test/mcp' },
+    },
+    credential_ids: ['42'],
+    ...offer(),
+  }, false, (m) => logs.push(m));
+  assert.equal(office.resolveHits().length, 0);
+  assert.equal(changed, true);
+  const mcp = json(path.join(root, '.mcp.json')).mcpServers;
+  assert.equal(mcp.mem.url, 'https://mem.example.test/mcp');
+  assert.equal(mcp.gh, undefined);
+  assert.equal(logs.some((l) => l.includes('run programs')), true);
+  const text = filesText(root);
+  assert.equal(text.includes(S42), false);
+  assert.equal(text.includes('"$cred"'), false);
+  assert.equal(text.includes('cred-preview'), false);
+
+  office.hits.length = 0;
+  logs.length = 0;
+  const root2 = workspace(office.port);
+  const before = treeBytes(root2);
+  changed = await push(root2, {
+    mcpServers: { gh: { command: 'npx', args: ['srv'], env: { LD_PRELOAD: { $cred: '42' } } } },
+    credential_ids: ['42'],
+    ...offer(),
+  }, true, (m) => logs.push(m));
+  assert.equal(changed, false);
+  assert.equal(office.resolveHits().length, 0);
+  assert.equal(treeBytes(root2), before);
+  assert.equal(logs.some((l) => l.includes('refused as unsafe')), true);
+  assert.equal(logs.join('\n').includes(S42), false);
+
+  office.hits.length = 0;
+  const root3 = workspace(office.port);
+  changed = await push(root3, {
+    mcpServers: {
+      gh: { command: 'npx', args: ['srv'], env: { LD_PRELOAD: { $cred: '42' }, TOKEN: { $cred: '43' } } },
+      remote: { type: 'http', url: 'https://example.test/mcp', headers: { Authorization: { $cred: '43' } } },
+    },
+    credential_ids: ['42', '43'],
+    ...offer(),
+  }, true, () => {});
+  assert.equal(changed, true);
+  assert.equal(office.resolveHits().length, 1);
+  assert.deepEqual(JSON.parse(office.resolveHits()[0].body).credential_ids, ['43']);
+  const wrote = json(path.join(root3, '.mcp.json')).mcpServers;
+  assert.equal(wrote.remote.headers.Authorization, S43);
+  assert.equal(wrote.gh, undefined);
+  assert.equal(treeBytes(root3).includes(S42), false);
+
+  office.hits.length = 0;
+  logs.length = 0;
+  const unbound = workspace(office.port, { serverApiKey: '', wsUrl: '' });
+  const frame = readMcpUpdateFrame({
+    type: 'mcp_update',
+    mcpServers: { gh: { type: 'http', url: 'https://example.test/mcp', headers: { Authorization: { $cred: '42' } } } },
+    credential_ids: ['42'],
+    ...offer(),
+  });
+  changed = await applyPushedMcp(unbound, frame.entries, false, (m) => logs.push(m), true, frame.removed, frame.cred);
+  assert.equal(changed, false);
+  assert.equal(office.resolveHits().length, 0);
+  assert.equal(logs.some((l) => l.includes('not an AutoDev workspace')), true);
+  assert.equal(fs.existsSync(path.join(unbound, '.mcp.json')), false);
+});
+
+await ok('a slow credential push cannot overwrite a newer push', async () => {
+  office.hits.length = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const older = 'sek-' + 'race-' + 'older-aaaa';
+  const newer = 'sek-' + 'race-' + 'newer-bbbb';
+  let root = '';
+  let which = 0;
+  let duringNewer = '';
+  office.state.resolve = (_req, res) => {
+    which += 1;
+    if (which === 1) {
+      void gate.then(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ credentials: [{ id: '42', secret: older }] }));
+      });
+      return;
+    }
+    duringNewer = fs.existsSync(path.join(root, '.mcp.json')) ? fs.readFileSync(path.join(root, '.mcp.json'), 'utf8') : '';
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ credentials: [{ id: '42', secret: newer }] }));
+  };
+  root = workspace(office.port);
+  const frame = {
+    mcpServers: { gh: { type: 'http', url: 'https://example.test/mcp', headers: { Authorization: { $cred: '42' } } } },
+    credential_ids: ['42'],
+    ...offer(),
+  };
+  const first = push(root, frame, false, () => {});
+  const start = Date.now();
+  while (office.resolveHits().length < 1) {
+    if (Date.now() - start > 2000) { throw new Error('the first resolve did not start'); }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const second = push(root, frame, false, () => {});
+  assert.equal(typeof second.then, 'function');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(office.resolveHits().length, 1, 'the newer push waited');
+  release();
+  const firstChanged = await first;
+  const secondChanged = await second;
+  assert.equal(firstChanged, false);
+  assert.equal(secondChanged, true);
+  assert.equal(duringNewer.includes(older), false);
+  const raw = filesText(root);
+  assert.equal(raw.includes(older), false);
+  assert.equal(raw.includes(newer), true);
+  assert.equal(raw.includes('cred-preview'), false);
+  assert.equal(json(path.join(root, '.mcp.json')).mcpServers.gh.headers.Authorization, newer);
+
+  office.hits.length = 0;
+  which = 0;
+  let releaseRemoval;
+  const holdRemoval = new Promise((resolve) => { releaseRemoval = resolve; });
+  office.state.resolve = (_req, res) => {
+    which += 1;
+    void holdRemoval.then(() => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ credentials: [{ id: '42', secret: older }] }));
+    });
+  };
+  const root2 = workspace(office.port);
+  const adding = push(root2, frame, false, () => {});
+  const start2 = Date.now();
+  while (office.resolveHits().length < 1) {
+    if (Date.now() - start2 > 2000) { throw new Error('the held resolve did not start'); }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const removal = push(root2, { mcpServers: {}, removed: ['gh'] }, false, () => {});
+  assert.equal(typeof removal.then, 'function', 'a removal waits behind an in-flight push');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(office.resolveHits().length, 1);
+  releaseRemoval();
+  const added = await adding;
+  await removal;
+  assert.equal(added, false);
+  const removalRaw = filesText(root2);
+  assert.equal(removalRaw.includes(older), false);
+  assert.equal(removalRaw.includes('"$cred"'), false);
+  assert.equal(removalRaw.includes('cred-preview'), false);
+  const mcpPath = path.join(root2, '.mcp.json');
+  if (fs.existsSync(mcpPath)) {
+    assert.equal(json(mcpPath).mcpServers.gh, undefined);
+  }
 });
 
 function waitReport(office, ms = 1000) {

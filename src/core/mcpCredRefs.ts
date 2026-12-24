@@ -25,7 +25,10 @@ export function mcpCredRefsMeta(): { mcpCredRefs: true } | Record<string, never>
 /** Office route that mints a one-shot resolve grant. The CLI does not sign it. */
 export const MCP_CRED_GRANT_PATH = '/api/agents/mcp-credential-grant';
 
-const CRED_ID = /^[1-9][0-9]{0,19}$/;
+// 1-19 digits, at most PHP_INT_MAX: the deployer refuses anything larger.
+const CRED_ID = /^[1-9][0-9]{0,18}$/;
+const MAX_CRED_ID = '9223372036854775807';
+const SHORT_SECRET = 4;
 const TOTAL_TIMEOUT_MS = 5000;
 const MAX_BODY_CHARS = 1_048_576;
 const MAX_GRANT_CHARS = 8192;
@@ -88,7 +91,7 @@ export interface CredScan {
 }
 
 export type CredPrep =
-  | { action: 'ready'; entries: Record<string, unknown> }
+  | { action: 'ready'; entries: Record<string, unknown>; shortSecrets?: number }
   | { action: 'abort'; code: string; servers: string[] };
 
 type CredRef = { id: string; template?: string };
@@ -99,9 +102,13 @@ function finiteNumber(v: unknown): number | undefined {
   return undefined;
 }
 
+function credIdOk(s: string): boolean {
+  return CRED_ID.test(s) && (s.length < MAX_CRED_ID.length || s <= MAX_CRED_ID);
+}
+
 function idString(v: unknown): string | undefined {
-  if (typeof v === 'string' && CRED_ID.test(v)) { return v; }
-  if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && CRED_ID.test(String(v))) { return String(v); }
+  if (typeof v === 'string' && credIdOk(v)) { return v; }
+  if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && credIdOk(String(v))) { return String(v); }
   return undefined;
 }
 
@@ -464,7 +471,8 @@ function codeForStatus(status: number, body: unknown): string {
   const known = knownReason(body);
   if (known) { return known; }
   if (status === 429) { return 'rate_limited'; }
-  if (status === 404) { return 'not_found'; }
+  // A 404 without a reason is the route itself (flag off, wrong URL), not a missing credential.
+  if (status === 404) { return 'resolve_unavailable'; }
   if (status === 401) { return 'assertion_invalid'; }
   if (status === 403) { return 'purpose_forbidden'; }
   if (status === 409) { return 'replay'; }
@@ -654,29 +662,19 @@ async function fetchGrant(root: string): Promise<{ ok: true; grant: ResolvedGran
 
 function parseSecretMap(body: unknown): Map<string, string> | null {
   if (!body || typeof body !== 'object') { return null; }
-  const o = body as Record<string, unknown>;
+  const rows = (body as Record<string, unknown>)['credentials'];
+  if (!Array.isArray(rows)) { return null; }
+  // Contract shape only: {"credentials":[{"id":"42","secret":"…"}]}.
   const map = new Map<string, string>();
-  if (Array.isArray(o['credentials'])) {
-    for (const row of o['credentials']) {
-      if (!row || typeof row !== 'object') { return null; }
-      const r = row as Record<string, unknown>;
-      const id = idString(r['id']);
-      const secret = typeof r['secret'] === 'string' ? r['secret'] : typeof r['value'] === 'string' ? r['value'] : undefined;
-      if (!id || typeof secret !== 'string') { return null; }
-      if (!map.has(id)) { map.set(id, secret); }
-    }
-    return map;
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') { return null; }
+    const r = row as Record<string, unknown>;
+    const id = idString(r['id']);
+    const secret = r['secret'];
+    if (!id || typeof secret !== 'string') { return null; }
+    if (!map.has(id)) { map.set(id, secret); }
   }
-  const values = o['values'];
-  if (values && typeof values === 'object' && !Array.isArray(values)) {
-    for (const [k, v] of Object.entries(values as Record<string, unknown>)) {
-      const id = idString(k);
-      if (!id || typeof v !== 'string') { return null; }
-      if (!map.has(id)) { map.set(id, v); }
-    }
-    return map;
-  }
-  return null;
+  return map;
 }
 
 function rememberAll(values: Iterable<string>): void {
@@ -811,7 +809,9 @@ export async function prepareCredEntries(
   const grantOk = usableGrant(grant);
   let resolvedUrl = httpResolveUrl(resolveUrl, root);
 
-  if ((grantPresent && !grantOk) || (urlPresent && !resolvedUrl)) { return abort(scan, 'grant_unavailable'); }
+  if (grantPresent && !grantOk) { return abort(scan, 'grant_unavailable'); }
+  // Its own code: on a hosted office this usually means `mcpCredResolveHosts` is not set.
+  if (urlPresent && !resolvedUrl) { return abort(scan, 'resolve_url_refused'); }
 
   if (grantOk && resolvedUrl) {
     if (grantExpired(offer)) { return abort(scan, 'assertion_expired'); }
@@ -826,7 +826,8 @@ export async function prepareCredEntries(
       return abort(scan, 'scope_mismatch');
     }
     if (!supplied && mintedIds) { supplied = mintedIds; }
-    if (!usableGrant(grant) || !resolvedUrl) { return abort(scan, 'grant_unavailable'); }
+    if (!usableGrant(grant)) { return abort(scan, 'grant_unavailable'); }
+    if (!resolvedUrl) { return abort(scan, 'resolve_url_refused'); }
   } else {
     return abort(scan, 'capability_off');
   }
@@ -855,5 +856,7 @@ export async function prepareCredEntries(
   }
   stripDisabled(clone);
   substitute(clone, scan.slots, values);
-  return { action: 'ready', entries: clone };
+  const used = new Set(scan.slots.map((s) => s.id));
+  const shortSecrets = [...used].filter((id) => (values.get(id) ?? '').length < SHORT_SECRET).length;
+  return { action: 'ready', entries: clone, ...(shortSecrets ? { shortSecrets } : {}) };
 }

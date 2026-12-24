@@ -230,6 +230,10 @@ async function applyResolvedCreds(
       await reportAbort(prepared.code, prepared.servers);
       return false;
     }
+    if (prepared.shortSecrets) {
+      // Code only. Values this short are not registered for redaction.
+      safeLog(`mcp_update: ${prepared.shortSecrets} resolved value(s) too short to redact (short_secret)`);
+    }
     return applyPushedMcpNow(root, prepared.entries, programs, safeLog, bridge, removed);
   } catch {
     if (stale()) { return false; }

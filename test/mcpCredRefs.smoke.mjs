@@ -251,26 +251,65 @@ await ok('$template does not expand replacement patterns', async () => {
   assert.equal(mcp.remote.headers.Authorization, 'X' + TRICKY + 'Y');
 });
 
-await ok('accepts a values map and a value field', async () => {
-  office.hits.length = 0;
-  resWrite({ values: { '42': S42 } });
-  const root = workspace(office.port);
-  let changed = await push(root, {
-    mcpServers: { tool: { command: 'npx', args: ['--key'], env: { TOKEN: { $cred: '42' } } } },
-    ...offer(),
-  }, true, () => {});
-  assert.equal(changed, true);
-  assert.equal(json(path.join(root, '.mcp.json')).mcpServers.tool.env.TOKEN, S42);
+await ok('only the contract response shape is accepted', async () => {
+  for (const body of [{ values: { '42': S42 } }, { credentials: [{ id: '42', value: S42 }] }]) {
+    office.hits.length = 0;
+    resWrite(body);
+    const root = workspace(office.port);
+    const before = treeBytes(root);
+    const changed = await push(root, {
+      mcpServers: { tool: { command: 'npx', args: ['--key'], env: { TOKEN: { $cred: '42' } } } },
+      credential_ids: ['42'],
+      ...offer(),
+    }, true, () => {});
+    assert.equal(changed, false);
+    assert.equal(treeBytes(root), before);
+    assert.equal(office.resolveHits().length, 1);
+  }
+});
 
-  resWrite({ credentials: [{ id: '42', value: S44 }] });
-  const root2 = workspace(office.port);
-  changed = await push(root2, {
-    mcpServers: { tool: { command: 'npx', args: [{ $cred: '42' }] } },
+await ok('a 404 without a reason reports resolve_unavailable', async () => {
+  office.hits.length = 0;
+  office.state.resolve = (_req, res) => { res.writeHead(404, { 'Content-Type': 'text/html' }); res.end('<html>Not Found</html>'); };
+  const root = workspace(office.port);
+  const logs = [];
+  const changed = await push(root, {
+    mcpServers: { gh: { type: 'http', url: 'https://example.test/mcp', headers: { Authorization: { $cred: '42' } } } },
     credential_ids: ['42'],
     ...offer(),
-  }, true, () => {});
+  }, false, (m) => logs.push(m));
+  assert.equal(changed, false);
+  assert.equal(logs.some((l) => l.includes('(resolve_unavailable)')), true);
+});
+
+await ok('ids past 19 digits or PHP_INT_MAX are refused before any request', async () => {
+  for (const id of ['12345678901234567890', '9223372036854775808']) {
+    office.hits.length = 0;
+    const root = workspace(office.port);
+    const changed = await push(root, {
+      mcpServers: { tool: { command: 'npx', env: { T: { $cred: id } } } },
+      credential_ids: [id],
+      ...offer(),
+    }, true, () => {});
+    assert.equal(changed, false);
+    assert.equal(office.resolveHits().length, 0);
+  }
+});
+
+await ok('a value too short to redact logs a code-only line', async () => {
+  office.hits.length = 0;
+  resWrite({ credentials: [{ id: '42', secret: 'ab1' }] });
+  const root = workspace(office.port);
+  const logs = [];
+  const changed = await push(root, {
+    mcpServers: { tool: { command: 'npx', env: { T: { $cred: '42' } } } },
+    credential_ids: ['42'],
+    ...offer(),
+  }, true, (m) => logs.push(m));
   assert.equal(changed, true);
-  assert.deepEqual(json(path.join(root2, '.mcp.json')).mcpServers.tool.args, [S44]);
+  const line = logs.find((l) => l.includes('short_secret'));
+  assert.ok(line);
+  assert.equal(line.includes('ab1'), false);
 });
 
 await ok('failure codes do not start the server and report only the code', async () => {
@@ -441,7 +480,7 @@ await ok('expired grant and a non-http resolve URL are not posted', async () => 
   }, false, (m) => logs.push(m));
   assert.equal(changed, false);
   assert.equal(office.resolveHits().length, 0);
-  assert.equal(logs.some((l) => l.includes('grant_unavailable')), true);
+  assert.equal(logs.some((l) => l.includes('resolve_url_refused')), true);
 });
 
 await ok('a frame without a grant fetches one, then resolves', async () => {
@@ -554,7 +593,7 @@ await ok('a partial resolve map fails closed after one request', async () => {
 
 await ok('one id can fill two slots', async () => {
   office.hits.length = 0;
-  resWrite({ values: { '42': S42 } });
+  resWrite({ credentials: [{ id: '42', secret: S42 }] });
   const root = workspace(office.port);
   const changed = await push(root, {
     mcpServers: {
@@ -818,7 +857,7 @@ await ok('resolve URL must be https or loopback, and the office origin or the al
     assert.equal(changed, false, resolve_url);
     assert.equal(office.resolveHits().length, 0, resolve_url);
     assert.equal(treeBytes(root), before, resolve_url);
-    assert.equal(logs.some((l) => l.includes('grant_unavailable')), true, resolve_url);
+    assert.equal(logs.some((l) => l.includes('resolve_url_refused')), true, resolve_url);
   };
   const root = workspace(office.port);
   await refuse(root, 'http://attacker.example/resolve');
@@ -868,7 +907,7 @@ await ok('a fetched resolve URL on another host is not posted', async () => {
   assert.equal(treeBytes(root), before);
   assert.equal(office.resolveHits().length, 0);
   assert.equal(office.hits.filter((h) => h.url.startsWith(MCP_CRED_GRANT_PATH)).length, 1);
-  assert.equal(logs.some((l) => l.includes('grant_unavailable')), true);
+  assert.equal(logs.some((l) => l.includes('resolve_url_refused')), true);
 });
 
 await ok('only a failure before connect is retried once', async () => {

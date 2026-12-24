@@ -13,6 +13,7 @@
 import { rememberSecret } from './redactSecrets';
 import { entryIsOff, isRemoteMcp } from './projectMcp';
 import { loadSettingsForRoot } from './settingsLoader';
+import { readUserMcpCredResolveHosts } from './userConfig';
 
 /** Compiled in. Hello frames advertise the capability only when this is true. */
 export const MCP_CRED_REFS = true;
@@ -325,7 +326,8 @@ export interface ResolveUrlPolicy {
   /** `http(s)://host[:port]` of the office connection, or null when this workspace is unbound. */
   officeOrigin: string | null;
   /**
-   * Extra hosts from `mcpCredResolveHosts`. A hostname, `host:port`, or an origin.
+   * Extra hosts from the workspace `mcpCredResolveHosts` list and the user-level
+   * list in `~/.autodev/config.json`. A hostname, `host:port`, or an origin.
    * This does not relax the `https` rule.
    */
   allowHosts: readonly string[];
@@ -358,6 +360,64 @@ function isLoopbackHostname(hostname: string): boolean {
   if (h === 'localhost' || h === '::1') { return true; }
   if (h.startsWith('::ffff:')) { return ipv4Loopback(h.slice('::ffff:'.length)); }
   return ipv4Loopback(h);
+}
+
+/**
+ * True when `t` is only `scheme://host[:port][/]`. Checked on the raw text
+ * because the URL parser collapses `/foo/..` to `/`, drops a bare `?` or `#`,
+ * and ignores an empty userinfo. Those are still not origins.
+ */
+function rawIsOriginOnly(t: string): boolean {
+  if (/[?#\\@]/.test(t)) { return false; }
+  const scheme = t.indexOf('://');
+  if (scheme < 0) { return false; }
+  let rest = t.slice(scheme + 3);
+  if (rest.startsWith('[')) {
+    const end = rest.indexOf(']');
+    if (end < 0) { return false; }
+    rest = rest.slice(end + 1);
+  } else {
+    const slash = rest.indexOf('/');
+    rest = slash < 0 ? '' : rest.slice(slash);
+  }
+  if (rest.startsWith(':')) {
+    const slash = rest.indexOf('/');
+    const port = slash < 0 ? rest.slice(1) : rest.slice(1, slash);
+    if (!/^\d+$/.test(port)) { return false; }
+    rest = slash < 0 ? '' : rest.slice(slash);
+  }
+  return rest === '' || rest === '/';
+}
+
+/**
+ * Canonical `scheme://host:port` for a credential-resolve origin, or null.
+ * `https` is accepted from any host. `http` is accepted only for loopback.
+ * A path, query, fragment, or userinfo is refused — nothing is stripped.
+ * The default port is written out (`443` / `80`). The allowlist treats a
+ * missing port as every port, and an origin is one port.
+ */
+export function canonicalCredResolveOrigin(raw: unknown): string | null {
+  if (typeof raw !== 'string') { return null; }
+  const t = raw.trim();
+  if (!t || t.length > 2048 || /[\s\0*]/.test(t)) { return null; }
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(t)) { return null; }
+  if (!rawIsOriginOnly(t)) { return null; }
+  let u: URL;
+  try { u = new URL(t); } catch { return null; }
+  if (u.username || u.password) { return null; }
+  if (u.search || u.hash) { return null; }
+  if (u.pathname !== '' && u.pathname !== '/') { return null; }
+  const loopback = isLoopbackHostname(u.hostname);
+  if (u.protocol === 'https:') { /* encrypted */ }
+  else if (u.protocol === 'http:' && loopback) { /* local dev only */ }
+  else { return null; }
+  if (!u.hostname || u.hostname === '.' || u.hostname === '[]') { return null; }
+  // `host` already brackets an IPv6 name. Some runtimes also put the brackets
+  // on `hostname`, so do not add a second pair. A missing port is the scheme
+  // default; write it out so the allowlist does not treat it as every port.
+  const port = u.port || (u.protocol === 'https:' ? '443' : '80');
+  const host = u.port ? u.host : `${u.host}:${port}`;
+  return `${u.protocol}//${host}`;
 }
 
 interface AllowHost { host: string; port: string }
@@ -438,14 +498,15 @@ function officeHttpOrigin(serverBaseUrl: string | undefined): string | null {
 }
 
 function resolveUrlPolicy(root: string): ResolveUrlPolicy {
+  const user = readUserMcpCredResolveHosts();
   try {
     const s = loadSettingsForRoot(root);
     const allow = Array.isArray(s.mcpCredResolveHosts)
       ? s.mcpCredResolveHosts.filter((h): h is string => typeof h === 'string')
       : [];
-    return { officeOrigin: officeHttpOrigin(s.serverBaseUrl), allowHosts: allow };
+    return { officeOrigin: officeHttpOrigin(s.serverBaseUrl), allowHosts: [...allow, ...user] };
   } catch {
-    return { officeOrigin: null, allowHosts: [] };
+    return { officeOrigin: null, allowHosts: user };
   }
 }
 

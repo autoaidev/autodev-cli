@@ -40,6 +40,7 @@ Credentials are bound first so the VS Code extension sees them when it activates
 | `--no-extension` | | Don't auto-install the AutoAIDev extension (with `--ide`) |
 | `--connect <wsurl>` | | Bind to a `ws://`/`wss://` URL with `?token=&endpoint=` (same as `connect --url`) |
 | `--setup-url <url>` | | Bind using a signed pixel-office setup URL (same as `connect --setup-url`) |
+| `--no-resolve-host` | | With `--setup-url`, do not add `credentials.resolve_origin` to the user allowlist |
 | `--git` | | Set `gitEnabled=true` |
 | `--file-browser` | | Set `enableFileBrowser=true` |
 | `--profile <path>` | | Add the path to `customProfileRefs` (same as `init --profile`) |
@@ -192,6 +193,7 @@ autodev config                              # print all (masked)
 autodev config --user                       # ~/.autodev/config.json (masked)
 autodev config get provider                 # one key
 autodev config get wsUrl --reveal           # print the raw value
+autodev config get --user mcpCredResolveHosts   # user allowlist, [] when empty
 autodev config set provider grok-acp        # write one key
 autodev config set taskTimeoutMinutes 60
 autodev config set gitEnabled yes           # true/false, 1/0, yes/no, on/off
@@ -228,6 +230,8 @@ autodev config set claudeTelemetry true --user       # let claude send error rep
   deprecated key prints a warning, and the confirmation masks secret values.
 - `config get <key> [path] [--reveal]`: print one value, masked like the listing.
   `--reveal` prints it unmasked. Objects and arrays print as JSON.
+  `--user` reads the key from `~/.autodev/config.json` instead. `mcpCredResolveHosts`
+  prints `[]` when it has not been set.
 
 ### `autodev hooks prune [path]`
 
@@ -366,6 +370,7 @@ required.
 | `--file-browser` | `enableFileBrowser=true` |
 | `--mcp-only` | MCP-only agent: `mcpOnly=true`, and the operator bridge is written into provider configs (no loop needed) |
 | `--session-wake` / `--no-session-wake` | Office messages may / may not start turns in your own session here. With `--mcp-only` in a terminal it is on unless you turned it off before; see [office.md](office.md#hearing-from-the-office-in-an-idle-session) |
+| `--no-resolve-host` | Do not add `credentials.resolve_origin` from a `--setup-url` payload to the user allowlist. Without the flag, a valid origin is appended. See [mcp.md](mcp.md#servers-the-office-pushes) |
 
 Writes `wsUrl`, `serverBaseUrl`, `serverApiKey`, `webhookSlug`, `hooksEnabled=true` and
 `autoStartLoop=true`, installs hooks, syncs MCP configs, and applies Claude permissions.

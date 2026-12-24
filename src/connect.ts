@@ -13,6 +13,7 @@ import { writeFileSecure } from './core/secureFile';
 import { installHooks, areHooksInstalled } from './hooksManager';
 import { ConfigManager } from './configManager';
 import { redactSecrets, redactUrl } from './core/redactSecrets';
+import { addUserMcpCredResolveOrigin, payloadResolveOrigin } from './core/mcpCredResolveHosts';
 
 // ---------------------------------------------------------------------------
 // CLI ⇄ pixel-office wire protocol
@@ -398,6 +399,33 @@ export interface BindOpts {
   reenableOfficeMcp?: boolean;
   /** Explicitly bind as an attached folder (persisted as `attachedFolder: true`). */
   attached?: boolean;
+  /**
+   * Record `credentials.resolve_origin` from a signed setup payload onto the
+   * user-level allowlist. Default (unset) records it. `false` skips it
+   * (`connect --no-resolve-host`). A direct WebSocket URL has no such field.
+   */
+  resolveHost?: boolean;
+}
+
+/**
+ * User-initiated setup only. A missing field is quiet. A present field that
+ * is not a usable origin is refused without failing the bind. The log line
+ * is a code and does not include the origin.
+ */
+function recordSetupResolveOrigin(payload: unknown, enabled: boolean): void {
+  if (!enabled) { return; }
+  try {
+    const raw = payloadResolveOrigin(payload);
+    if (raw === undefined) { return; }
+    const noted = addUserMcpCredResolveOrigin(raw);
+    if (noted === 'added') { log.gray('mcp_cred_resolve_host_added'); }
+    else if (noted === 'capped') { log.gray('mcp_cred_resolve_host_capped'); }
+    else if (noted === 'refused' || noted === 'unwritable') { log.gray('mcp_cred_resolve_host_refused'); }
+  } catch {
+    // The workspace bind already succeeded. A user-config write error must
+    // not fail it, and the log stays a code (no path, no origin).
+    log.gray('mcp_cred_resolve_host_refused');
+  }
 }
 
 function reenableOfficeMcp(settings: AutodevSettings, previousWsUrl: string): void {
@@ -493,6 +521,9 @@ export async function applySetupUrl(cwd: string, setupUrl: string, opts: BindOpt
   if (opts.reenableOfficeMcp) { reenableOfficeMcp(settings, previousWsUrl); }
 
   saveSettings(cwd, settings);
+  // Only this user-initiated fetch may extend the resolve-host allowlist.
+  // Office pushes never reach here. A bad origin does not undo the bind.
+  recordSetupResolveOrigin(json, opts.resolveHost !== false);
   ensureHooksInstalled(cwd);
   // Apply the resolved persona (chosen in the pixel-office create-agent dialog)
   // to the agent's persistent identity file (SOUL.md) — identity/persona lives

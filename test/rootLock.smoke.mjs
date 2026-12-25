@@ -15,11 +15,12 @@
 // Run: node test/rootLock.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { makeTmp } from './_tmp.mjs';
 
-const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-rootlock-')));
+
+const TMP = fs.realpathSync(makeTmp('autodev-rootlock-'));
 const HOME = path.join(TMP, 'home');
 fs.mkdirSync(HOME, { recursive: true });
 process.env.HOME = HOME;

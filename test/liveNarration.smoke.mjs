@@ -21,9 +21,10 @@
 // flushes synchronously). Run: node test/liveNarration.smoke.mjs (after build).
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { LiveNarrationStreamer, appendHookEventLine, stripAnsi } from '../out/core/liveNarration.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
@@ -34,7 +35,7 @@ const ANSI_RESIDUE = /\[\d{1,2}(?:;\d{1,2})*m/;
 
 /** Fresh isolated workspace root with a real .autodev sink for each scenario. */
 function tmpRoot(tag) {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `autodev-narr-${tag}-`)));
+  return fs.realpathSync(makeTmp(`autodev-narr-${tag}-`));
 }
 
 /** Read back every JSON line the streamer appended to the default file sink. */

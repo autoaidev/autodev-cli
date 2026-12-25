@@ -17,10 +17,11 @@
 // Run: node test/copilotMcpIsolation.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
 
-const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-cop-home-'));
+
+const HOME = makeTmp('autodev-cop-home-');
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
@@ -31,7 +32,7 @@ let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 
 function boundWorkspace(key) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-cop-')));
+  const root = fs.realpathSync(makeTmp('autodev-cop-'));
   fs.mkdirSync(path.join(root, '.autodev'), { recursive: true });
   fs.writeFileSync(path.join(root, '.autodev', 'settings.json'), JSON.stringify({
     serverBaseUrl: 'wss://office.example/ws',

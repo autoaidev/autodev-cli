@@ -7,11 +7,12 @@
 // (after npm run build).
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { CliExitHandler } from '../out/cliExit.js';
 import { parseTodo } from '../out/todo.js';
 import { shouldRetryHardFail } from '../out/core/retryBackoff.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
@@ -20,7 +21,7 @@ console.log('cliExit hard-fail smoke');
 
 // --- helpers ---------------------------------------------------------------
 function mkWorkspace(todoLine, hookEvents) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-hardfail-'));
+  const root = makeTmp('autodev-hardfail-');
   fs.mkdirSync(path.join(root, '.autodev'), { recursive: true });
   const todoPath = path.join(root, 'TODO.md');
   fs.writeFileSync(todoPath, `# TODO\n\n${todoLine}\n`, 'utf8');

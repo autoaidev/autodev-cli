@@ -6,13 +6,14 @@
 // Run: node test/grokTracePolicy.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import * as cp from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const home = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-trace-home-'));
+const home = makeTmp('grok-trace-home-');
 process.env.HOME = home; process.env.USERPROFILE = home;
 for (const k of ['GROK_TELEMETRY_TRACE_UPLOAD', 'AUTODEV_GROK_TRACE_INJECTED', 'AUTODEV_GROK_TRACE_UPLOAD', 'GROK_HOME', 'AUTODEV_GROK_LEADER']) { delete process.env[k]; }
 process.env.GROK_BIN = path.join(__dirname, 'fixtures', 'fakeGrokAcpBin.sh');
@@ -72,7 +73,7 @@ ok('grokSpawnEnv + process.env: default → false; config opt-in → unset', () 
   assert.equal(process.env.GROK_TELEMETRY_TRACE_UPLOAD, 'false');
 });
 ok('purgeGrokUploadQueue: only regular files directly in upload_queue (GROK_HOME honored)', () => {
-  const gh = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-home-'));
+  const gh = makeTmp('grok-home-');
   const q = T.grokUploadQueueDir({ GROK_HOME: gh });
   assert.equal(q, path.join(gh, 'upload_queue'));
   fs.mkdirSync(path.join(q, 'sub'), { recursive: true });
@@ -105,7 +106,7 @@ if (process.platform === 'linux') {
     delete process.env.GROK_TELEMETRY_TRACE_UPLOAD; delete process.env.AUTODEV_GROK_TRACE_INJECTED;
     T.resetGrokTracePolicyCache();
     const leader = await import('../out/providers/grok/leader.js');
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-trace-leader-'));
+    const root = makeTmp('grok-trace-leader-');
     fs.mkdirSync(path.join(root, '.autodev'), { recursive: true });
     process.env.AUTODEV_GROK_LEADER_SOCKET_MS = '300';
     const bare = { PATH: process.env.PATH };
@@ -137,10 +138,10 @@ await okAsync('e2e: the persistent grok-acp child gets GROK_TELEMETRY_TRACE_UPLO
   // A user-exported value would win — make sure none is set for this check.
   delete process.env.GROK_TELEMETRY_TRACE_UPLOAD; delete process.env.AUTODEV_GROK_TRACE_INJECTED;
   T.resetGrokTracePolicyCache();
-  const gh = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-home-'));
+  const gh = makeTmp('grok-home-');
   process.env.GROK_HOME = gh;
   fs.mkdirSync(path.join(gh, 'upload_queue')); fs.writeFileSync(path.join(gh, 'upload_queue', 'old'), 'zz');
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-trace-ws-'));
+  const root = makeTmp('grok-trace-ws-');
   fs.mkdirSync(path.join(root, '.autodev'), { recursive: true });
   const envLog = path.join(root, 'env.log'); process.env.FAKE_ACP_ENV_LOG = envLog;
   const logs = [];

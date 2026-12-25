@@ -14,7 +14,6 @@
 // Run: node test/liveModels.smoke.mjs (after build).
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {
   fetchLiveModels,
@@ -26,6 +25,8 @@ import {
 } from '../out/providers/base/liveModels.js';
 import { GrokProviderModels } from '../out/providers/grok/ProviderModels.js';
 import { readGrokToken } from '../out/providers/grok/token.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let pass = 0;
 const CASES = [];
@@ -230,7 +231,7 @@ ok('GrokProviderModels.listLive falls back to its static list with no token', as
   const saved = process.env['GROK_HOME'];
   const savedXai = process.env['XAI_API_KEY'];
   const savedGrok = process.env['GROK_API_KEY'];
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grokhome-'));
+  const dir = makeTmp('grokhome-');
   process.env['GROK_HOME'] = dir; // empty — no auth.json
   delete process.env['XAI_API_KEY'];
   delete process.env['GROK_API_KEY'];
@@ -252,7 +253,7 @@ ok('readGrokToken picks the freshest entry key from ~/.grok/auth.json', () => {
   const saved = process.env['GROK_HOME'];
   const savedXai = process.env['XAI_API_KEY'];
   const savedGrok = process.env['GROK_API_KEY'];
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grokhome-'));
+  const dir = makeTmp('grokhome-');
   delete process.env['XAI_API_KEY'];
   delete process.env['GROK_API_KEY'];
   process.env['GROK_HOME'] = dir;

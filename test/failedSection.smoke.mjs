@@ -6,9 +6,10 @@
 // Run: node test/failedSection.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { isolateHome, startFakeLoop, sleep } from './fixtures/fakeLoop.mjs';
+import { makeTmp } from './_tmp.mjs';
+
 
 isolateHome();
 const todo = await import('../out/todo.js');
@@ -22,7 +23,7 @@ console.log('failedSection smoke');
 const A = 'task-2026-12-11-f00001';
 const B = 'task-2026-12-11-f00002';
 const tmp = (content) => {
-  const p = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'failed-sec-')), 'TODO.md');
+  const p = path.join(makeTmp('failed-sec-'), 'TODO.md');
   fs.writeFileSync(p, content);
   return p;
 };

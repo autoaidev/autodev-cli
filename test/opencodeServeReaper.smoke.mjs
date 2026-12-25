@@ -3,13 +3,14 @@
 // shim-spawned serve children, are signalled. Live-parent serves are untouched.
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { parseOpencodeServeArgv, listOpencodeServes, reapOpencodeServePort, sweepOrphanOpencodeServes } from '../out/providers/opencode/serveReaper.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let pass = 0;
 const ok = async (name, fn) => { await fn(); console.log('  ✓', name); pass++; };
-const proc = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-reaper-'));
+const proc = makeTmp('oc-reaper-');
 const mk = (pid, ppid, uid, argv) => {
   fs.mkdirSync(path.join(proc, String(pid)), { recursive: true });
   fs.writeFileSync(path.join(proc, String(pid), 'cmdline'), argv.join('\0') + '\0');

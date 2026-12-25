@@ -5,7 +5,6 @@
 // network. Run: node test/providers.dummy.smoke.mjs  (after npm run build).
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
 import { dummyProvider } from '../out/providers/dummy/ProviderManager.js';
@@ -14,6 +13,8 @@ import { generateDummyTurn } from '../out/providers/dummy/traces.js';
 import { DispatchRequestFactory } from '../out/providers/base/factories.js';
 import { providerRegistry } from '../out/providers/base/ProviderRegistry.js';
 import { PROVIDERS } from '../out/providers.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
@@ -39,7 +40,7 @@ ok('extractUserText prefers the message half of a combined file', () => {
 });
 
 ok('generateDummyTurn hello emits SessionStart + Notification + Stop', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-dturn-'));
+  const root = makeTmp('autodev-dturn-');
   const turn = generateDummyTurn(root, { kind: 'hello', raw: 'hello' }, 'sess-1');
   const names = turn.events.map(e => e.hook_event_name);
   assert.ok(names.includes('SessionStart'));
@@ -50,7 +51,7 @@ ok('generateDummyTurn hello emits SessionStart + Notification + Stop', () => {
 });
 
 ok('generateDummyTurn lifecycle produces tool_start/tool_end pairs (realistic traces)', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-dlife-'));
+  const root = makeTmp('autodev-dlife-');
   const turn = generateDummyTurn(root, { kind: 'lifecycle', raw: 'Build a sample todo app' }, 'sess-2');
   const starts = turn.events.filter(e => e.hook_event_name === 'PreToolUse');
   const ends = turn.events.filter(e => e.hook_event_name === 'PostToolUse');
@@ -61,14 +62,14 @@ ok('generateDummyTurn lifecycle produces tool_start/tool_end pairs (realistic tr
 });
 
 ok('generateDummyTurn list actually reads the workspace', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-dlist-'));
+  const root = makeTmp('autodev-dlist-');
   fs.writeFileSync(path.join(root, 'README.md'), '# hi', 'utf8');
   const turn = generateDummyTurn(root, { kind: 'list', raw: 'list files' }, 'sess-3');
   assert.ok(turn.stdout.includes('README.md'), turn.stdout);
 });
 
 ok('dispatch writes stdout, exit 0, and hooks-events.jsonl', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-ddisp-'));
+  const root = makeTmp('autodev-ddisp-');
   fs.mkdirSync(path.join(root, '.autodev', 'messages'), { recursive: true });
   const combined = path.join(root, '.autodev', 'messages', 'temp.md');
   const stdout = path.join(root, 'out.log');
@@ -87,7 +88,7 @@ ok('dispatch writes stdout, exit 0, and hooks-events.jsonl', async () => {
 });
 
 ok('dispatch complete checks off the first TODO item', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-dtodo-'));
+  const root = makeTmp('autodev-dtodo-');
   fs.mkdirSync(path.join(root, '.autodev', 'messages'), { recursive: true });
   fs.writeFileSync(path.join(root, 'TODO.md'), '# TODO\n\n## Todo\n\n- [ ] First task\n- [ ] Second\n', 'utf8');
   const combined = path.join(root, '.autodev', 'messages', 'temp.md');

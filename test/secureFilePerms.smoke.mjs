@@ -8,8 +8,9 @@
 // Run: node test/secureFilePerms.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 const { writeFileSecure } = await import('../out/core/secureFile.js');
 const { applyWsUrl } = await import('../out/connect.js');
@@ -28,7 +29,7 @@ const assertOwnerOnly = (f) => {
 
 console.log('secure file perms smoke');
 
-const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-secperm-')));
+const dir = fs.realpathSync(makeTmp('autodev-secperm-'));
 
 ok('writeFileSecure creates a new file as 0600', () => {
   const f = path.join(dir, 'fresh.json');
@@ -46,7 +47,7 @@ ok('writeFileSecure tightens a pre-existing world-readable (0644) file', () => {
 });
 
 // Real bind path: token + endpoint embedded (what the office hands out).
-const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-secperm-ws-')));
+const ws = fs.realpathSync(makeTmp('autodev-secperm-ws-'));
 applyWsUrl(ws, 'wss://autodev.code.aioffice.works/ws?token=agt_TESTKEY1234567890&endpoint=legal-parser-test');
 
 ok('.autodev/settings.json (serverApiKey + wsUrl token) is 0600', () => {

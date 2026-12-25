@@ -6,10 +6,11 @@
 // Run: node test/grokRecycle.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import * as cp from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_BIN = path.join(__dirname, 'fixtures', 'fakeGrokAcpBin.sh');
@@ -29,7 +30,7 @@ const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 const okAsync = async (name, fn) => { await fn(); console.log('  ✓', name); pass++; };
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 async function waitFor(pred, ms = 8000) { const end = Date.now() + ms; while (Date.now() < end) { if (pred()) return true; await sleep(20); } return pred(); }
-const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
+const tmp = (p) => makeTmp(p);
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 console.log('grokRecycle: limits, decision, sweep matcher, e2e recycle');

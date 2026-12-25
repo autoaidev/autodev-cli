@@ -19,14 +19,15 @@ import assert from 'node:assert';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(HERE, '..', 'out', 'cli.js');
-const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-office-removal-'));
+const TMP = makeTmp('autodev-office-removal-');
 const HOME = path.join(TMP, 'home');
 fs.mkdirSync(HOME, { recursive: true });
 process.env.HOME = HOME;

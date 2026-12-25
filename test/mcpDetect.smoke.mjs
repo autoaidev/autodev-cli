@@ -11,11 +11,12 @@
 //       server; gimp experimental:true) and a clean JSON schema
 
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { detectBinOnPath, detectApp } from '../out/core/binDetect.js';
 import { serverSpecFor, getCatalog, GIMP_CLIENT_PLACEHOLDER, GIMP_MCP_PIN } from '../out/core/mcpCatalog.js';
 import { buildDetect } from '../out/commands/mcp.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let failures = 0;
 const ok = (cond, msg) => { if (!cond) { failures++; console.error('  ✗ ' + msg); } else { console.log('  ✓ ' + msg); } };
@@ -291,7 +292,7 @@ function makeFs(files, dirs) {
 
 // ── (e) buildDetect stable shape ────────────────────────────────────────────
 {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-detect-'));
+  const root = makeTmp('mcp-detect-');
   // Inject linux deps with nothing installed so the shape is deterministic.
   const emptyFs = makeFs([]);
   const result = buildDetect(root, {

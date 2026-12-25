@@ -19,6 +19,8 @@ import { fileURLToPath } from 'url';
 import { installGimpPlugin, installGimpPluginIfDetected, gimpMajorFromPath, vendoredPluginSourcePath, vendoredClientSourcePath, clientPathFor, resolveGimpClientPath } from '../out/core/gimpPluginInstall.js';
 import { GIMP_PLUGIN_SOURCE, GIMP_PLUGIN_SOURCE_HASH } from '../out/core/gimpPluginSource.js';
 import { GIMP_CLIENT_SOURCE, GIMP_CLIENT_SOURCE_HASH } from '../out/core/gimpClientSource.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let failures = 0;
 const ok = (cond, msg) => { if (!cond) { failures++; console.error('  ✗ ' + msg); } else { console.log('  ✓ ' + msg); } };
@@ -384,7 +386,7 @@ function makeDeps(over) {
 {
   const os = await import('os');
   const { ConfigManager } = await import('../out/configManager.js');
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-gimp-sync-')));
+  const dir = fs.realpathSync(makeTmp('autodev-gimp-sync-'));
   fs.writeFileSync(path.join(dir, '.mcp.json'), JSON.stringify({
     mcpServers: {
       gimp: { command: 'uvx', args: ['--from', 'git+https://example/gimp-mcp', 'gimp-mcp'], enabled: true, _meta: { kind: 'user' } },

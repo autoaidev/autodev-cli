@@ -4,14 +4,15 @@
 import { EventRing, parseCursor, formatCursor } from '../out/harness/ring.js';
 import { HookBus, HarnessBusError } from '../out/core/hookBus.js';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
+import { makeTmp } from './_tmp.mjs';
+
 
 let failures = 0;
 const ok = (cond, msg) => { if (!cond) { failures++; console.error('  ✗ ' + msg); } else { console.log('  ✓ ' + msg); } };
 const tick = () => new Promise((r) => setImmediate(r));
 const draft = (i, extra = {}) => ({ type: 'message', task_id: null, turn_id: null, provider: 'dummy', data: { i, ...extra } });
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-ring-'));
+const tmp = makeTmp('harness-ring-');
 const mkBus = (opts = {}) => new HookBus(path.join(tmp, 'ws-' + Math.random().toString(36).slice(2)), { tail: false, persist: false, persistCurrentTurn: false, agentIdleMs: 0, ...opts });
 
 // ── cursor parsing ────────────────────────────────────────────────────────

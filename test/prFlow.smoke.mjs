@@ -18,13 +18,14 @@
 // Run: node test/prFlow.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { isolateHome, startFakeLoop, sleep } from './fixtures/fakeLoop.mjs';
+import { makeTmp } from './_tmp.mjs';
+
 
 isolateHome();
-const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-prflow-')));
+const TMP = fs.realpathSync(makeTmp('autodev-prflow-'));
 const BIN = path.join(TMP, 'bin');
 fs.mkdirSync(BIN);
 const GH_STATE = path.join(TMP, 'gh-state.json');

@@ -19,9 +19,10 @@
 // Run: node test/initTemplate.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 // pickNextTask is what the loop itself calls to choose the turn's work — assert
@@ -38,7 +39,7 @@ assert.ok(m, 'TODO_TEMPLATE must be findable in init.ts');
 const TEMPLATE = m[1];
 
 const write = (content) => {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-init-'));
+  const d = makeTmp('autodev-init-');
   const f = path.join(d, 'TODO.md');
   fs.writeFileSync(f, content);
   return f;

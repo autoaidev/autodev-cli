@@ -12,16 +12,17 @@
 //   (c) brand-new session (no marker) → silent on turn 1
 //   (d) legacy mtime-integer marker from the old gate → migrated silently (no spam)
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import { createRequire } from 'module';
+import { makeTmp } from './_tmp.mjs';
+
 const require = createRequire(import.meta.url);
 const { soulUpdatedReminder } = require('../out/messageBuilder.js');
 
 let pass = 0, fail = 0;
 const ok = (c, m) => { if (c) { pass++; } else { fail++; console.log('FAIL:', m); } };
 
-const d = fs.mkdtempSync(path.join(os.tmpdir(), 'soulupd-'));
+const d = makeTmp('soulupd-');
 fs.mkdirSync(path.join(d, '.autodev'), { recursive: true });
 const soul = path.join(d, 'SOUL.md');
 const marker = path.join(d, '.autodev', '.soul-seen');
@@ -69,7 +70,7 @@ ok(soulUpdatedReminder(d) === '', 'silent after the second edit is acknowledged'
 // (d) Legacy marker migration: a pre-hash gate left an mtime INTEGER in .soul-seen.
 // First turn after upgrade must migrate it to a hash SILENTLY — not fire a bogus
 // "was just UPDATED" just because the stored value isn't the new hash.
-const d2 = fs.mkdtempSync(path.join(os.tmpdir(), 'soulupd-legacy-'));
+const d2 = makeTmp('soulupd-legacy-');
 fs.mkdirSync(path.join(d2, '.autodev'), { recursive: true });
 fs.writeFileSync(path.join(d2, 'SOUL.md'), '# Soul\nName: Legacy\n');
 fs.writeFileSync(path.join(d2, '.autodev', '.soul-seen'), '1700000000000'); // old mtime marker

@@ -17,16 +17,17 @@
 // Fully offline/deterministic. Run: node test/resumeSessionLoopDefault.smoke.mjs (after build).
 import assert from 'node:assert';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { hasExplicitSetting, hasExplicitUserSetting, markExplicitSetting, settingsWritePath, loadSettingsForRoot } from '../out/core/settingsLoader.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let passed = 0;
 const ok = (cond, msg) => { assert.ok(cond, msg); console.log('  ok:', msg); passed++; };
 
 /** Make a throwaway workspace whose .autodev/settings.json is `raw` (or none). */
 function mkWorkspace(raw) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-resume-'));
+  const root = makeTmp('autodev-resume-');
   fs.mkdirSync(path.join(root, '.autodev'), { recursive: true });
   if (raw !== undefined) {
     fs.writeFileSync(path.join(root, '.autodev', 'settings.json'), JSON.stringify(raw, null, 2), 'utf8');

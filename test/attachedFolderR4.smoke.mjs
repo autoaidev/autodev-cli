@@ -10,13 +10,14 @@
 // Key values are never printed. Run: node test/attachedFolderR4.smoke.mjs (after build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
 
-const TMPROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-att4-'));
+
+const TMPROOT = makeTmp('autodev-att4-');
 const FAKE_HOME = path.join(TMPROOT, 'home');
 fs.mkdirSync(path.join(FAKE_HOME, '.autodev'), { recursive: true });
 process.env.HOME = FAKE_HOME;

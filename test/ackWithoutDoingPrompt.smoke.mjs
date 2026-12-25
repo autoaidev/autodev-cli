@@ -12,8 +12,9 @@
 // Run: node test/ackWithoutDoingPrompt.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 const { buildMessage } = await import('../out/messageBuilder.js');
 
@@ -22,7 +23,7 @@ const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 
 console.log('messageBuilder: ACK-without-doing hardening lands in the messageFile');
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-ackprompt-'));
+const root = makeTmp('autodev-ackprompt-');
 fs.mkdirSync(path.join(root, '.autodev'), { recursive: true });
 fs.writeFileSync(path.join(root, 'TODO.md'), '# TODO\n\n- [ ] Build the widget and save it to widget.js\n', 'utf8');
 

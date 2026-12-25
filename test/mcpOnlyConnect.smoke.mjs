@@ -12,8 +12,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
 
-const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-bridge-home-'));
+
+const HOME = makeTmp('autodev-bridge-home-');
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
@@ -232,7 +234,7 @@ if (process.platform !== 'win32') {
 }
 
 ok('Windows PATHEXT finds autodev.cmd and still writes the command as autodev', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-winext-'));
+  const dir = makeTmp('autodev-winext-');
   fs.writeFileSync(path.join(dir, 'autodev.cmd'), '@echo off\r\n');
   const home = path.join(dir, 'home');
   const got = resolveOfficeBridgeLaunch({
@@ -261,7 +263,7 @@ ok('Windows PATHEXT finds autodev.cmd and still writes the command as autodev', 
 });
 
 ok('a Windows .bat named autodev is not this CLI', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-winbat-'));
+  const dir = makeTmp('autodev-winbat-');
   fs.writeFileSync(path.join(dir, 'autodev.bat'), '@echo off\r\n');
   const home = path.join(dir, 'home');
   const got = resolveOfficeBridgeLaunch({
@@ -379,7 +381,7 @@ fs.mkdirSync(npxOnlyBin, { recursive: true });
 fs.symlinkSync(path.join(npxOnlyBin, '..', '..', 'autodev-cli', 'bin', 'autodev.js'), path.join(npxOnlyBin, 'autodev'));
 
 function workspace(extra = {}) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-bridge-ws-')));
+  const root = fs.realpathSync(makeTmp('autodev-bridge-ws-'));
   fs.mkdirSync(path.join(root, '.autodev'), { recursive: true });
   fs.writeFileSync(path.join(root, '.autodev', 'settings.json'), JSON.stringify({
     serverBaseUrl: 'wss://example.test/ws',
@@ -606,12 +608,12 @@ try {
 }
 
 ok('a normal bind turns the loop on; an attached folder stays off', () => {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-bridge-bind-')));
+  const dir = fs.realpathSync(makeTmp('autodev-bridge-bind-'));
   applyWsUrl(dir, URL);
   const on = readJson(path.join(dir, '.autodev', 'settings.json'));
   assert.strictEqual(on.autoStartLoop, true);
   assert.notStrictEqual(on.mcpOnly, true);
-  const attached = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-bridge-att-')));
+  const attached = fs.realpathSync(makeTmp('autodev-bridge-att-'));
   applyWsUrl(attached, URL, { attached: true });
   const off = readJson(path.join(attached, '.autodev', 'settings.json'));
   assert.strictEqual(off.attachedFolder, true);
@@ -642,7 +644,7 @@ function run(args, env) {
 }
 
 function freshDir() {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-bridge-cli-')));
+  return fs.realpathSync(makeTmp('autodev-bridge-cli-'));
 }
 
 function readSettings(dir) {

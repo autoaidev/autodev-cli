@@ -9,9 +9,10 @@
 // Run: node test/grokAcpDurableSteer.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { isolateHome, startFakeLoop, sleep } from './fixtures/fakeLoop.mjs';
+import { makeTmp } from './_tmp.mjs';
+
 
 isolateHome();
 process.env.AUTODEV_GROK_PERSISTENT = 'off'; // grok-cli/grok-tui legacy path; grok-acp is ACP regardless
@@ -23,7 +24,7 @@ const ok = async (name, fn) => { await fn(); console.log('  ✓', name); pass++;
 console.log('grokAcpDurableSteer smoke');
 
 function runnerFor(provider) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-acp-steer-'));
+  const root = makeTmp('grok-acp-steer-');
   const r = new TaskLoopRunner();
   const logs = [];
   r._workspaceRoot = root;

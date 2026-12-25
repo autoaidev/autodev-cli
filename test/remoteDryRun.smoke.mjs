@@ -10,6 +10,8 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { pickGitAuthor, consentKinds, DEFAULT_AUTHOR_NAME, DEFAULT_AUTHOR_EMAIL } from '../out/remote/credentials.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'autodev.js');
@@ -17,7 +19,7 @@ let passed = 0;
 const ok = (name) => { passed++; console.log(`  ✓ ${name}`); };
 console.log('remote dry-run / login smoke');
 
-const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-remote-dry-')));
+const TMP = fs.realpathSync(makeTmp('autodev-remote-dry-'));
 const HOME = path.join(TMP, 'home');
 fs.mkdirSync(HOME);
 // A `gh` that is never logged in, so no real GitHub login is read.

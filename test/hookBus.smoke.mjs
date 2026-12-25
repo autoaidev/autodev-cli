@@ -8,9 +8,9 @@ import { HookBus, PROCESS_HB_NONCE, HOOK_LINE_KEYS } from '../out/core/hookBus.j
 import { readCurrentTurn } from '../out/harness/currentTurn.js';
 import { spawn, spawnSync } from 'child_process';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
+import { makeTmp } from './_tmp.mjs';
 
 let failures = 0;
 const ok = (cond, msg) => { if (!cond) { failures++; console.error('  ✗ ' + msg); } else { console.log('  ✓ ' + msg); } };
@@ -23,7 +23,7 @@ async function waitFor(pred, ms = 10_000) {
 const OUT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'out');
 const SECRET = 'sk-' + 'ant-' + 'abc123def456ghi789jklmno';
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hookbus-'));
+const root = makeTmp('hookbus-');
 const dir = path.join(root, '.autodev');
 const file = path.join(dir, 'hooks-events.jsonl');
 fs.mkdirSync(dir, { recursive: true });
@@ -110,7 +110,8 @@ bus.record({ hook_event_name: 'PreToolUse', event_type: 'tool_start', tool_name:
 // The child stamps from current-turn.json at WRITE time (what hook-append will do);
 // spawnSync blocks this process so the bus cannot tail before task B starts.
 const stampCode = `
-import * as fs from 'fs'; import * as path from 'path';
+import * as fs from 'fs';
+import * as path from 'path';
 const root = process.argv[1];
 const cur = JSON.parse(fs.readFileSync(path.join(root, '.autodev', 'current-turn.json'), 'utf8'));
 const f = path.join(root, '.autodev', 'hooks-events.jsonl');

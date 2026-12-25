@@ -13,11 +13,12 @@
 // Run: node test/claudeMcpAllowList.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 // Isolate HOME so we never touch the real ~/.claude / ~/.claude.json.
-const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mcpallow-home-')));
+const HOME = fs.realpathSync(makeTmp('autodev-mcpallow-home-'));
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
@@ -27,7 +28,7 @@ let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 
 function workspace() {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mcpallow-')));
+  const root = fs.realpathSync(makeTmp('autodev-mcpallow-'));
   // Seed .mcp.json with a user/creative server (blender, enabled) and a disabled one.
   fs.writeFileSync(path.join(root, '.mcp.json'), JSON.stringify({
     mcpServers: {

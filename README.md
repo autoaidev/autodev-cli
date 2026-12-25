@@ -15,7 +15,7 @@ npm i -g autodev-cli
 autodev --version
 ```
 
-Requires Node.js. Provider CLIs are **not** bundled: install and log in to the one you
+Requires Node.js 22.12 or newer. Provider CLIs are **not** bundled: install and log in to the one you
 plan to use (`claude`, `grok`, `opencode` or `copilot`). Check what this machine has:
 
 ```bash

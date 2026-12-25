@@ -143,6 +143,9 @@ export const TESTS = [
   "test/rootLock.smoke.mjs",
   "test/startTodoAndSigterm.smoke.mjs",
   "test/packageEntry.smoke.mjs",
+  "test/nodeEngine.smoke.mjs",
+  "test/mcpDoctorBundle.smoke.mjs",
+  "test/htmlMailText.smoke.mjs",
   "test/hookBus.smoke.mjs",
   "test/harnessRing.smoke.mjs",
   "test/harnessNormalize.parity.smoke.mjs",
@@ -176,7 +179,8 @@ export const TESTS = [
   "test/machineIdentity.smoke.mjs",
   "test/opencodeServeReaper.smoke.mjs",
   "test/opencodeServer.smoke.mjs",
-  "test/messagesPrune.smoke.mjs"
+  "test/messagesPrune.smoke.mjs",
+  "test/packDomutils.smoke.mjs"
 ];
 
 const filter = process.argv[2];

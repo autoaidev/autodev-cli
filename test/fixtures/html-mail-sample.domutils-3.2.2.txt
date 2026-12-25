@@ -1,0 +1,10 @@
+PUMP STATUS
+
+Hello team,
+
+Levels are fine & stable.
+
+ * North: 12 m
+ * South: 9 m
+
+See the chart [https://example.com/pumps].

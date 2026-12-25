@@ -1,5 +1,5 @@
 import { ImapFlow } from 'imapflow';
-import { simpleParser, type ParsedMail } from 'mailparser';
+import type { ParsedMail } from 'mailparser';
 import { saveAttachment } from './messageBuilder';
 import { shortId } from './todo';
 import { todoWriter } from './todoWriteManager';
@@ -90,6 +90,17 @@ export function emailPassesAuth(arLines: string[], senderDomain: string, authSer
   return false;
 }
 
+/**
+ * mailparser → html-to-text → htmlparser2, and htmlparser2 require()s domutils.
+ * Load it only when a message is parsed so starting the CLI (including
+ * `autodev --version`) does not pull that graph in.
+ */
+function parseMail(source: Buffer): Promise<ParsedMail> {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { simpleParser } = require('mailparser') as typeof import('mailparser');
+  return simpleParser(source);
+}
+
 export class EmailTaskPoller {
   private client: ImapFlow | null = null;
   private connecting: Promise<void> | null = null;
@@ -157,7 +168,7 @@ export class EmailTaskPoller {
               await this.client.messageFlagsAdd({ uid }, ['\\Seen'], { uid: true });
               continue;
             }
-            const parsed: ParsedMail = await simpleParser(msg.source);
+            const parsed: ParsedMail = await parseMail(msg.source);
             const senderAddr = parsed.from?.value?.[0]?.address ?? msg.envelope?.from?.[0]?.address;
             if (!this._senderAllowed(senderAddr)) {
               // Don't \Seen — leave for the human user to read.

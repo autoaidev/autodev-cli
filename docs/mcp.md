@@ -321,7 +321,7 @@ each AutoDev and npx entry it reports `ok`, `warn` or `error` with the reason an
   | `--no-worker` | 1.9.2 |
 
   An older CLI stops with `error: unknown option '<arg>'`.
-- **`node` and `npx` on PATH** (Node.js 18 or newer).
+- **`node` and `npx` on PATH** (Node.js 22.12 or newer).
 - **What Claude Code logged.** It reads Claude Code's MCP logs for sessions started in the
   folder (`~/.cache/claude-cli-nodejs/<folder>/mcp-logs-<server>/`, the newest few files
   per server from the last seven days) and reports `CONNECT_TIMEOUT`s from the last three,

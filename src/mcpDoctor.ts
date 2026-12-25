@@ -86,8 +86,39 @@ export const MIN_CLI_VERSIONS: ReadonlyArray<{ arg: string; since: string }> = [
   { arg: '--no-worker', since: '1.9.2' },
 ];
 
-/** The oldest Node.js the CLI runs on (package.json engines). */
-export const MIN_NODE_MAJOR = 18;
+/**
+ * Major of {@link MIN_NODE}. Not a sufficient floor by itself: Node 22.0
+ * through 22.11 are too old. Compare the full version.
+ */
+export const MIN_NODE_MAJOR = 22;
+
+/** Oldest Node.js this package accepts (`package.json` engines.node). */
+export const MIN_NODE = '22.12';
+
+interface NodeEngine {
+  nodeIsOlderThan: (version: string, min: string) => boolean;
+  minNodeFromEngines: (enginesNode: string | undefined) => string;
+}
+
+// Static require so esbuild inlines the helper. The VS Code extension bundles
+// `autodev-cli/mcp-doctor`; a path computed from __dirname is not in that
+// bundle, and the doctor then throws "Cannot find module …/bin/node-engine.js"
+// on every run that sees `node` on PATH.
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const nodeEngine = require('../bin/node-engine.js') as NodeEngine;
+
+/** Full floor from `engines.node`, e.g. `22.12`. */
+function minimumNode(): string {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')) as { name?: string; engines?: { node?: string } };
+    // Bundled, __dirname is the bundle file. A neighbouring package.json is
+    // not this CLI. Keep MIN_NODE unless the file is autodev-cli itself.
+    if (pkg.name !== 'autodev-cli') return MIN_NODE;
+    return nodeEngine.minNodeFromEngines(pkg.engines?.node);
+  } catch {
+    return MIN_NODE;
+  }
+}
 
 export type DoctorStatus = 'ok' | 'warn' | 'error';
 
@@ -735,10 +766,11 @@ async function check(ctx: Ctx, opts: DoctorOptions): Promise<DoctorReport> {
   const probeNode = nodePath && !insideDir(nodePath, root) ? nodePath : (!process.versions.electron ? process.execPath : null);
 
   const needsNode = mine.some((c) => !!c.l.npx || c.canon?.how === 'node');
+  const minNode = minimumNode();
   if (needsNode && !nodePath) {
-    findings.push({ status: 'error', reason: 'Node.js (`node`) is not on PATH, so the npx/node MCP servers here can\'t start.', fix: `Install Node.js ${MIN_NODE_MAJOR} or newer (it includes npx), then restart the editor.` });
-  } else if (needsNode && nodeVersion && Number(nodeVersion.split('.')[0]) < MIN_NODE_MAJOR) {
-    findings.push({ status: 'error', reason: `Node.js ${nodeVersion} on PATH is too old (AutoDev needs ${MIN_NODE_MAJOR} or newer).`, fix: `Install Node.js ${MIN_NODE_MAJOR} or newer, then restart the editor.` });
+    findings.push({ status: 'error', reason: 'Node.js (`node`) is not on PATH, so the npx/node MCP servers here can\'t start.', fix: `Install Node.js ${minNode} or newer (it includes npx), then restart the editor.` });
+  } else if (needsNode && nodeVersion && nodeEngine.nodeIsOlderThan(nodeVersion, minNode)) {
+    findings.push({ status: 'error', reason: `Node.js ${nodeVersion} on PATH is too old (AutoDev needs ${minNode} or newer).`, fix: `Install Node.js ${minNode} or newer, then restart the editor.` });
   }
   if (mine.some((c) => !!c.l.npx) && !npxPath && nodePath) {
     findings.push({ status: 'error', reason: '`npx` is not on PATH, so the npx MCP servers here can\'t start.', fix: 'Reinstall Node.js (npx ships with npm), then restart the editor.' });

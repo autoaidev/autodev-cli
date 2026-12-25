@@ -31,6 +31,16 @@ import { ConfigManager } from './configManager';
 import { ATTACHED_ENV } from './core/attachedFolder';
 import { log } from './logger';
 
+// bin/autodev.js checks first, before this file is loaded. This covers
+// `node out/cli.js`, which never goes through the bin. The mail parser is
+// not loaded yet (it is required only when an email is parsed).
+// A static require, not a path built at runtime: esbuild follows this when
+// the VS Code extension bundles CLI modules. A path.join(__dirname, …) is
+// invisible to the bundler.
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { enforceSupportedNode } = require('../bin/node-engine.js') as { enforceSupportedNode: () => void };
+enforceSupportedNode();
+
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { version } = require('../package.json') as { version: string };
 

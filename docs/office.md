@@ -181,7 +181,7 @@ office settings. This is an office-side feature:
 - Messages sent to the office Room go to the leader.
 - The leader delegates work to other characters. When an assignee finishes or fails, the
   result is reported back to the leader.
-- Agents learn who the leader is from the office MCP (`whoami`, `get_agents`, `get_office`).
+- Agents learn who the leader is from the office MCP (the `initialize` instructions, `whoami`, `list_agents`).
 
 ### `autodev office --leader` / `--no-leader`
 
@@ -263,10 +263,10 @@ when `autodev` is a real install on PATH, and
 `npx -y autodev-cli@latest connect --mcp-only`, which does not leave `autodev` on
 PATH). `connect` prints one line naming the form it wrote. The bridge:
 
-- proxies the office operator MCP (`/api/office-mcp`): `whoami`, `get_tasks`,
-  `start_task`, `complete_task`, `update_task`, `create_task`, `check_messages`,
-  `send_message`, `set_status`, `get_events`, `get_office`, `get_agents`,
-  `create_choice_request`, `get_choice_answer`;
+- proxies the office operator MCP (`/api/office-mcp`) and passes its tool list through
+  unchanged (`whoami`, `get_tasks`, `start_task`, `complete_task`, `report_activity`,
+  `set_status`, `check_messages`, `send_message`, `get_events`, `create_choice_request`,
+  `get_choice_answer` and the rest the office offers);
 - adds `wait_for_events` (long-poll for steers, messages and tasks; 25 seconds by default,
   55 at most; see [below](#hearing-from-the-office-in-an-idle-session)), `ask_user` (ask the human a question or a multi-step wizard and block for the
   answer), and the project-graph `graph_*` tools;

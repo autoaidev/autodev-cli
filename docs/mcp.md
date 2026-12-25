@@ -100,10 +100,11 @@ such an entry.
 and adds tools of its own. Outbound text is passed through `redactSecrets` before it
 leaves the machine.
 
-The office owns these tools. The bridge proxies them: `whoami`, `get_tasks`,
-`start_task`, `complete_task`, `update_task`, `create_task`, `check_messages`,
-`send_message`, `set_status`, `get_events`, `get_office`, `get_agents`,
-`create_choice_request` and `get_choice_answer`.
+The office owns the rest. The bridge passes the office's own `tools/list` through
+unchanged, so the set is whatever `/api/office-mcp` offers, for example `whoami`,
+`get_tasks`, `start_task`, `complete_task`, `report_activity`, `post_message`,
+`set_status`, `check_messages`, `send_message`, `list_agents`, `get_room`,
+`get_events`, `assign_task`, `create_choice_request` and `get_choice_answer`.
 
 The bridge adds these itself:
 

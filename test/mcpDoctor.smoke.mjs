@@ -24,11 +24,12 @@
 import assert from 'node:assert';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 if (process.platform === 'win32') { console.log('mcp doctor smoke: skipped on Windows'); process.exit(0); }
 
@@ -91,7 +92,7 @@ console.error("error: unknown option '" + process.argv[2] + "'"); process.exit(1
 `;
 
 function world({ globalVersion = null } = {}) {
-  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mcpdoctor-')));
+  const tmp = fs.realpathSync(makeTmp('autodev-mcpdoctor-'));
   const w = {
     tmp, home: path.join(tmp, 'home'), cache: path.join(tmp, 'npm-cache'), bin: path.join(tmp, 'bin'),
     ws: path.join(tmp, 'ws'), registry: path.join(tmp, 'registry'), tmpdir: path.join(tmp, 'tmp'), npxLog: path.join(tmp, 'npx.log'),

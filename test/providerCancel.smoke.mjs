@@ -16,7 +16,6 @@
 // Run: node test/providerCancel.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -29,6 +28,8 @@ import { AcpSession, decodeAcpUpdateStandard } from '../out/providers/acp/AcpSes
 import { CANCELLED_EXIT_CODE } from '../out/providers/base/cancel.js';
 import { providerRegistry } from '../out/providers/base/ProviderRegistry.js';
 import { PROVIDERS } from '../out/providers.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(__dirname, 'fixtures', 'fakeAcpCancelAgent.mjs');
@@ -36,7 +37,7 @@ const FAKE = path.join(__dirname, 'fixtures', 'fakeAcpCancelAgent.mjs');
 let pass = 0;
 const ok = async (name, fn) => { await fn(); console.log('  ✓', name); pass++; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
+const tmp = (p) => makeTmp(p);
 const log = () => {};
 
 console.log('provider cancel smoke');

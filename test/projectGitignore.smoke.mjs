@@ -3,13 +3,14 @@
 // Run: node test/projectGitignore.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 const { ensureProjectGitignore, PROJECT_GITIGNORE_ENTRIES } = await import('../out/core/projectGitignore.js');
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
-const ws = () => fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-gi-'));
+const ws = () => makeTmp('autodev-gi-');
 const lines = (root) => fs.readFileSync(path.join(root, '.gitignore'), 'utf8').split('\n');
 
 console.log('projectGitignore');

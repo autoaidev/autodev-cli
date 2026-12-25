@@ -4,10 +4,11 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'bin', 'autodev.js');
@@ -15,7 +16,7 @@ let passed = 0;
 const ok = (name) => { passed++; console.log(`  ✓ ${name}`); };
 console.log('remote run --cancel-stdin smoke');
 
-const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-remote-cancel-')));
+const TMP = fs.realpathSync(makeTmp('autodev-remote-cancel-'));
 const HOME = path.join(TMP, 'home');
 fs.mkdirSync(HOME);
 const BIN = path.join(TMP, 'bin');

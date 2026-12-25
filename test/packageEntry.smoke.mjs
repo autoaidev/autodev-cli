@@ -16,10 +16,11 @@
 // Run: node test/packageEntry.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.join(HERE, '..');
@@ -99,7 +100,7 @@ ok('autodev-cli/mcp-secrets: public entry adds a secret-bearing MCP server (no a
   assert.equal(pkg.exports['./mcp-secrets'], './out/mcpSecrets.js');
   const keys = Object.keys(pkg.exports);
   assert.ok(keys.indexOf('./mcp-secrets') < keys.indexOf('./*'), './mcp-secrets listed before the ./* pattern');
-  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mcpsecrets-')));
+  const tmp = fs.realpathSync(makeTmp('autodev-mcpsecrets-'));
   const ws = path.join(tmp, 'ws'); const home = path.join(tmp, 'home');
   fs.mkdirSync(ws, { recursive: true }); fs.mkdirSync(home, { recursive: true });
   try {
@@ -133,7 +134,7 @@ ok('autodev-cli/mcp-doctor: public entry resolves and checks a workspace', () =>
   const keys = Object.keys(pkg.exports);
   assert.ok(keys.indexOf('./mcp-doctor') < keys.indexOf('./*'), './mcp-doctor listed before the ./* pattern');
   assert.ok(fs.existsSync(path.join(PKG_ROOT, 'out', 'mcpDoctor.d.ts')), 'types emitted');
-  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mcpdoctor-entry-')));
+  const tmp = fs.realpathSync(makeTmp('autodev-mcpdoctor-entry-'));
   try {
     const r = spawnSync(process.execPath, ['-e', `
       const m = require(${JSON.stringify(pkg.name + '/mcp-doctor')});

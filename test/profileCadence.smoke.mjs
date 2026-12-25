@@ -16,8 +16,9 @@
 // Run: node test/profileCadence.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 const {
   decideProfileInclusion, loadProfileTurns, saveProfileTurns, resetProfileTurns,
@@ -30,7 +31,7 @@ let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 
 function tmpRoot() {
-  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-profcad-')));
+  const d = fs.realpathSync(makeTmp('autodev-profcad-'));
   fs.mkdirSync(path.join(d, '.autodev'), { recursive: true });
   return d;
 }

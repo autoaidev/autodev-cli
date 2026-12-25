@@ -10,6 +10,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as cp from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(__dirname, 'fixtures', 'fakeAcpAgent.mjs');
@@ -22,7 +24,7 @@ let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 const okAsync = async (name, fn) => { await fn(); console.log('  ✓', name); pass++; };
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-function tmpRoot() { return fs.mkdtempSync(path.join(os.tmpdir(), 'grok-leader-')); }
+function tmpRoot() { return makeTmp('grok-leader-'); }
 
 console.log('grokLeader: Layer B leader daemon');
 

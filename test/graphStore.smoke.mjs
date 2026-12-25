@@ -22,12 +22,13 @@
 //   (o) graph_rollup — deterministic-id summary node upserts, links members, members stay addressable
 
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import {
   GraphStore, GraphInvariantError, canonicalKey, estimateTokens, parseSourcePath,
 } from '../out/graphStore.js';
 import { fmtNode, renderNeighbors, renderMap, renderSearch, renderToc } from '../out/graphRender.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let failures = 0;
 const ok = (cond, msg) => { if (!cond) { failures++; console.error('  ✗ ' + msg); } else { console.log('  ✓ ' + msg); } };
@@ -40,7 +41,7 @@ const throws = (fn, rx, msg) => {
   }
 };
 
-const mkWorkspace = () => fs.mkdtempSync(path.join(os.tmpdir(), 'graph-smoke-'));
+const mkWorkspace = () => makeTmp('graph-smoke-');
 const mkStore = (root, agent) => new GraphStore(root, { agentId: agent, runId: 'run-' + agent + '-' + Math.random().toString(16).slice(2, 8) });
 
 // Snapshot the full observable state of a store via its PUBLIC api, so tail-apply

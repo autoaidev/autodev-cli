@@ -18,17 +18,18 @@
 // Run: node test/loopGuardReset.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isolateHome, startFakeLoop, sleep, waitFor } from './fixtures/fakeLoop.mjs';
+import { makeTmp } from './_tmp.mjs';
+
 
 isolateHome();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 process.env.GROK_BIN = path.join(__dirname, 'fixtures', 'fakeGrokAcpBin.sh');
 process.env.FAKE_NODE = process.execPath;
 for (const k of ['AUTODEV_GROK_LEADER', 'AUTODEV_GROK_PERSISTENT', 'AUTODEV_NO_PROGRESS_PAUSE_TURNS', 'GROK_HOME']) { delete process.env[k]; }
-const METHODS = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'loop-guard-log-')), 'methods.log');
+const METHODS = path.join(makeTmp('loop-guard-log-'), 'methods.log');
 process.env.FAKE_ACP_LOG = METHODS;
 
 const TL = await import('../out/taskLoop.js');
@@ -42,7 +43,7 @@ const tui = await import('../out/providers/grok/tui.js');
 
 let pass = 0;
 const ok = async (name, fn) => { await fn(); console.log('  ✓', name); pass++; };
-const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
+const tmp = (p) => makeTmp(p);
 const hookLines = (root) => {
   try { return fs.readFileSync(path.join(root, '.autodev', 'hooks-events.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; }
 };

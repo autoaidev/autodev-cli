@@ -24,7 +24,6 @@
 // (after npm run build).
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
 import { buildClaudeCliCommand, claudeProjectFolder, listClaudeSessions } from '../out/providers/claudeCliProvider.js';
@@ -38,13 +37,15 @@ import { __setClaudeCliPersistentForTest } from '../out/providers/claudeTuiProvi
 import { __setCopilotCliPersistentForTest } from '../out/providers/copilotSdkProvider.js';
 import { __setOpencodeCliPersistentForTest } from '../out/providers/opencodeSdkProvider.js';
 import { getSessionId, saveSessionId } from '../out/sessionState.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 const isWin = process.platform === 'win32';
 
 function tmpRoot(tag) {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `autodev-pcfg-${tag}-`)));
+  return fs.realpathSync(makeTmp(`autodev-pcfg-${tag}-`));
 }
 
 const PROFILE = '/ws/.autodev/AGENT_PROFILE.md';
@@ -258,7 +259,7 @@ ok('session lookup prefers the Claude Code folder over a pre-fix collapsed one',
   // (old encoder, dot kept). When both directories exist, the real one must win
   // even if readdir returns the legacy name first.
   const prev = process.env.CLAUDE_CONFIG_DIR;
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-proj-'));
+  const dir = makeTmp('claude-proj-');
   const legacyName = (p) => p.replace(/[:\\/]/g, '-').replace(/-+/g, '-').replace(/-$/g, '');
   try {
     process.env.CLAUDE_CONFIG_DIR = dir;

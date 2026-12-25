@@ -4,12 +4,13 @@
 // Run: node test/providerTelemetry.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
 
-const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'prov-telemetry-')));
+
+const home = fs.realpathSync(makeTmp('prov-telemetry-'));
 process.env.HOME = process.env.USERPROFILE = home;
 const CLAUDE = ['DISABLE_ERROR_REPORTING', 'DISABLE_FEEDBACK_COMMAND', 'CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY'];
 const BLOCKS_REMOTE_CONTROL = ['DISABLE_TELEMETRY', 'DO_NOT_TRACK', 'DISABLE_GROWTHBOOK', 'CLAUDE_CODE_DISABLE_FEATURE_FLAGS', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'];

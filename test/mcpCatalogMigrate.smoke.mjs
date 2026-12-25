@@ -12,10 +12,11 @@
 // Run: node test/mcpCatalogMigrate.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
 
-const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mig-home-'));
+
+const HOME = makeTmp('autodev-mig-home-');
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
@@ -29,7 +30,7 @@ const ok = (name, cond) => { assert.ok(cond, name); console.log('  ✓', name); 
 const eqArgs = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 function mkRoot() {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mig-')));
+  return fs.realpathSync(makeTmp('autodev-mig-'));
 }
 function writeMcp(root, servers) {
   fs.writeFileSync(path.join(root, '.mcp.json'), JSON.stringify({ mcpServers: servers }, null, 2));

@@ -7,7 +7,7 @@ same text in your terminal.
 Unless noted, `[path]` is the workspace directory and defaults to the current directory.
 
 - [Top-level shortcut](#top-level-shortcut)
-- Workspace: [`init`](#autodev-init-path) · [`start`](#autodev-start-path) · [`pr`](#autodev-pr-preparepublishstatus-path) · [`status`](#autodev-status-path) · [`config`](#autodev-config-path) · [`tail-output`](#autodev-tail-output-path)
+- Workspace: [`init`](#autodev-init-path) · [`start`](#autodev-start-path) · [`pr`](#autodev-pr-preparepublishstatus-path) · [`status`](#autodev-status-path) · [`config`](#autodev-config-path) · [`tail-output`](#autodev-tail-output-path) · [`cleanup`](#autodev-cleanup)
 - Office: [`login`](#autodev-login) · [`office`](#autodev-office-slug) · [`connect`](#autodev-connect-path) · [`mcp-operate`](#autodev-mcp-operate-path) · [`deprovision`](#autodev-deprovision-path)
 - Runners and models: [`providers`](#autodev-providers) · [`defaults`](#autodev-defaults) · [`models`](#autodev-models)
 - MCP: [`mcp list|add|remove|resync|enable|disable|catalog|demo-key|gimp-install-plugin|detect|doctor`](#autodev-mcp)
@@ -250,6 +250,44 @@ found through `<provider>.latest`).
 | Flag | Effect |
 |---|---|
 | `--raw` | Print raw bytes (no BOM stripping) |
+
+### `autodev cleanup`
+
+List stale AutoDev temp directories in the system temp folder, or delete them
+with `--yes`. The default is a dry run: one line per prefix with the directory
+count and total size, then a short summary. Exit 0.
+
+Only direct children of the temp directory are considered, and only names
+AutoDev itself creates (`autodev-*`, including `autodev-pr-`,
+`autodev-mcp-doctor-`, `autodev-remote-`, `autodev-harness-`, and
+`autodev-grok-`). Other names are left alone, including other users' directories
+and anything that is not a real directory. Symlinks are never followed, so a
+link that points outside the temp directory cannot delete that target. A single
+directory that is deeper or wider than the walk cap is skipped rather than
+partially removed.
+
+A directory is removed only when it is owned by the current user and is at
+least `--older-than` old (default `24h`: `30m`, `2d`, `0s` also work). On
+Linux a directory that is the working directory of a live process, or that has
+a file or Unix socket open from one, is skipped. The check reads `/proc`
+(cwd, open files, and `net/unix` for socket paths) and compares those paths
+with the directory's canonical path, so a temp directory reached through a
+symlink is still protected. macOS and Windows have no equivalent check and
+rely on age only.
+
+`autodev mcp doctor` checks that MCP servers start. It is a different command;
+cleanup is not part of it.
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--older-than <duration>` | `24h` | Minimum age (`Ns`, `Nm`, `Nh`, `Nd`) |
+| `--yes` | off | Delete the matches. Without it, nothing is removed |
+
+```bash
+autodev cleanup                 # dry run
+autodev cleanup --older-than 2d
+autodev cleanup --yes           # delete matches older than 24h
+```
 
 ---
 

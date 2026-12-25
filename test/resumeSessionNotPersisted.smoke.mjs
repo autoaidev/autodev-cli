@@ -21,7 +21,6 @@
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -29,18 +28,20 @@ import {
   loadSettingsForRoot, markExplicitSetting, settingsWritePath, applyLoopResumeDefault,
   DEPRECATED_SETTINGS, deprecatedSettingWarning,
 } from '../out/core/settingsLoader.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const cliJs = path.join(here, '..', 'bin', 'autodev.js');
 // Isolate user-level config writes (applyWsUrl also touches ~/.claude etc.).
-const fakeHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-home-')));
+const fakeHome = fs.realpathSync(makeTmp('autodev-home-'));
 process.env.HOME = fakeHome;
 process.env.USERPROFILE = fakeHome;
 const { applyWsUrl } = await import('../out/connect.js');
 
 let passed = 0;
 const ok = (cond, msg) => { assert.ok(cond, msg); console.log('  ok:', msg); passed++; };
-const tmp = (tag) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `autodev-${tag}-`)));
+const tmp = (tag) => fs.realpathSync(makeTmp(`autodev-${tag}-`));
 const readRaw = (root) => JSON.parse(fs.readFileSync(settingsWritePath(root), 'utf8'));
 function writeRaw(root, raw) {
   fs.mkdirSync(path.join(root, '.autodev'), { recursive: true });

@@ -4,12 +4,13 @@
 // entry + stale perms). Run: node test/deprovisionCleans.smoke.mjs  (after build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { Command } from 'commander';
+import { makeTmp } from './_tmp.mjs';
+
 
 // Isolate HOME so we operate only on this sandbox.
-const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-deprov-home-')));
+const HOME = fs.realpathSync(makeTmp('autodev-deprov-home-'));
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
@@ -21,7 +22,7 @@ const w = (p, obj) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.w
 const r = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 
 // ── Seed a fully-infected environment ──────────────────────────────────────
-const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-deprov-ws-')));
+const ws = fs.realpathSync(makeTmp('autodev-deprov-ws-'));
 
 const claudeJson = path.join(HOME, '.claude.json');
 w(claudeJson, {

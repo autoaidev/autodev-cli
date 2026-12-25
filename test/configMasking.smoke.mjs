@@ -6,10 +6,11 @@
 // Run: node test/configMasking.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const {
   redactUrl, maskSettingValue, maskSettings, isSecretKey, redactSecrets, SECRET_MASK,
@@ -86,8 +87,8 @@ ok('redactSecrets (outbound) behaviour unchanged for plain prose', () => {
 });
 
 // ── end to end: the real CLI against a temp workspace + temp HOME ────────────
-const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-cfgmask-')));
-const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-cfgmask-home-')));
+const ws = fs.realpathSync(makeTmp('autodev-cfgmask-'));
+const home = fs.realpathSync(makeTmp('autodev-cfgmask-home-'));
 fs.mkdirSync(path.join(ws, '.autodev'), { recursive: true });
 fs.writeFileSync(path.join(ws, '.autodev', 'settings.json'), JSON.stringify({
   wsUrl: WS,

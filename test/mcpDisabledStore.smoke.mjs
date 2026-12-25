@@ -13,10 +13,11 @@
 // Run: node test/mcpDisabledStore.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
 
-const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mcpdis-home-')));
+
+const HOME = fs.realpathSync(makeTmp('autodev-mcpdis-home-'));
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
@@ -25,7 +26,7 @@ const { ConfigManager } = await import('../out/configManager.js');
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
-const ws = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mcpdis-')));
+const ws = () => fs.realpathSync(makeTmp('autodev-mcpdis-'));
 const readJson = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
 const mcpServers = (root) => readJson(path.join(root, '.mcp.json')).mcpServers;
 const sideFile = (root) => path.join(root, '.autodev', 'mcp-disabled.json');

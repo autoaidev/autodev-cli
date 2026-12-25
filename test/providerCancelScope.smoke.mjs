@@ -15,7 +15,6 @@
 // Run after `npm run build`.
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -25,6 +24,8 @@ import { grokCancelSettled, readGrokTurnEndSince, GROK_CANCEL_QUIET_MS } from '.
 import { createRequire } from 'node:module';
 import { sendClaudeTuiPrompt, cancelClaudeTui, isClaudeTuiBusy, __setClaudeTuiClientForTest } from '../out/providers/claude/tui.js';
 import { sendCopilotSdkPrompt, cancelCopilotSdk, isCopilotSdkBusy, __setCopilotSdkForTest, closeAllCopilotSdkSessions } from '../out/providers/copilot/sdk.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(__dirname, 'fixtures', 'fakeAcpCancelAgent.mjs');
@@ -38,7 +39,7 @@ const deferred = () => { let resolve; const promise = new Promise((r) => { resol
 
 let pass = 0;
 const ok = async (name, fn) => { await fn(); console.log('  ✓', name); pass++; };
-const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-cancelscope-')));
+const TMP = fs.realpathSync(makeTmp('autodev-cancelscope-'));
 const log = () => {};
 
 console.log('provider cancel scope / bounds smoke');

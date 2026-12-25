@@ -16,8 +16,9 @@
 // Run: node test/programMdCaseGuard.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 const { rebuildProfile, isCanonicalProfileCollision } = await import('../out/messageBuilder.js');
 
@@ -25,7 +26,7 @@ let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 
 function tmpRoot() {
-  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-pmcase-')));
+  const d = fs.realpathSync(makeTmp('autodev-pmcase-'));
   fs.mkdirSync(path.join(d, '.autodev'), { recursive: true });
   fs.writeFileSync(path.join(d, 'TODO.md'), '- [ ] do the thing\n');
   return d;

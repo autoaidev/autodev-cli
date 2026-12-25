@@ -19,8 +19,9 @@
 // Run: node test/copilotModelAndPersistentArgs.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 const {
   CopilotCliProvider, CopilotSdkProvider, __setCopilotCliSenderForTest, __setCopilotSdkSenderForTest,
@@ -38,7 +39,7 @@ const ctx = { log: () => {}, launcher: { launch() {} }, showOutput: () => {} };
 console.log('copilot: model + session name + per-workspace MCP on every spawn path');
 
 // A workspace whose MCP sync has written .autodev/copilot-mcp.json.
-const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-copilot-args-')));
+const ROOT = fs.realpathSync(makeTmp('autodev-copilot-args-'));
 const MCP_FILE = copilotMcpConfigPath(ROOT);
 fs.mkdirSync(path.dirname(MCP_FILE), { recursive: true });
 const SERVERS = {

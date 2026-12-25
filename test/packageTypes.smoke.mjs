@@ -14,10 +14,11 @@
 // Run: node test/packageTypes.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(HERE, '..');
@@ -28,7 +29,7 @@ let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 console.log('package types smoke');
 
-const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-pkgtypes-')));
+const TMP = fs.realpathSync(makeTmp('autodev-pkgtypes-'));
 try {
   fs.mkdirSync(path.join(TMP, 'node_modules'), { recursive: true });
   fs.symlinkSync(PKG_ROOT, path.join(TMP, 'node_modules', 'autodev-cli'), 'dir');

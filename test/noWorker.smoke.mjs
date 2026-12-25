@@ -12,13 +12,14 @@ import assert from 'node:assert';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const CLI = process.env.AUTODEV_TEST_CLI || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'out', 'cli.js');
-const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-noworker-'));
+const TMP = makeTmp('autodev-noworker-');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const until = async (f, ms) => { const end = Date.now() + ms; while (Date.now() < end) { if (f()) { return true; } await sleep(50); } return false; };
 

@@ -13,14 +13,15 @@ import assert from 'node:assert';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(HERE, '..', 'bin', 'autodev.js');
-const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-consent-')));
+const TMP = fs.realpathSync(makeTmp('autodev-consent-'));
 process.env.HOME = process.env.USERPROFILE = path.join(TMP, 'home');
 fs.mkdirSync(process.env.HOME);
 const imp = (p) => import(path.join(HERE, '..', 'out', p));

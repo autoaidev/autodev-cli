@@ -7,8 +7,9 @@
 // Run: node test/controlSpec.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 const { loadControlSpec, isGateActive, parseControlYaml, isMechanicalFailure, matchesAnyGlob } =
   await import('../out/core/controlSpec.js');
@@ -17,7 +18,7 @@ let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 
 function ws() {
-  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-ctrl-')));
+  const d = fs.realpathSync(makeTmp('autodev-ctrl-'));
   fs.mkdirSync(path.join(d, '.autodev'), { recursive: true });
   return d;
 }

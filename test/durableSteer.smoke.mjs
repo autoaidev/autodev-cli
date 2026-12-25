@@ -15,9 +15,10 @@
 // Run: node test/durableSteer.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(__dirname, 'fixtures', 'fakeAcpAgent.mjs');
@@ -33,7 +34,7 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 async function waitFor(pred, ms = 4000) { const end = Date.now() + ms; while (Date.now() < end) { if (pred()) return true; await sleep(10); } return false; }
 
 function tmpRoot() {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'durable-steer-'));
+  const d = makeTmp('durable-steer-');
   return d;
 }
 

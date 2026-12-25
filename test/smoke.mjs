@@ -20,6 +20,8 @@ import { buildWsUpgradeRequest } from '../out/wsHandshake.js';
 import { __setOpencodeCliPersistentForTest } from '../out/providers/opencode/sdk.js';
 import { LiveNarrationStreamer, buildNotificationEvent, stripAnsi } from '../out/core/liveNarration.js';
 import { createRequire } from 'node:module';
+import { makeTmp } from './_tmp.mjs';
+
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
@@ -63,7 +65,7 @@ ok('parseTodoContent + countRemaining', () => {
 
 // .mcp.json preserves remote (http/sse) entries alongside stdio ones.
 ok('projectMcp preserves remote (http) builtin entries', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mcp-'));
+  const root = makeTmp('autodev-mcp-');
   try {
     replaceProjectBuiltinMcp(root, {
       'pixel-office': { type: 'http', url: 'https://h/api/mcp', headers: { Authorization: 'Bearer agt_x' } },
@@ -80,7 +82,7 @@ ok('projectMcp preserves remote (http) builtin entries', () => {
 
 // Malformed user entries (neither command nor url) are dropped, not written broken.
 ok('projectMcp drops malformed user entries', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mcp-'));
+  const root = makeTmp('autodev-mcp-');
   try {
     saveProjectUserMcp(root, {
       bogus: { args: ['x'] },              // no command, no url → dropped
@@ -110,7 +112,7 @@ ok('describePush maps task/message pushes, ignores noise', () => {
 
 // resetToTodo / markInProgress must work on id-prefixed task lines (the real format).
 ok('resetToTodo flips an id-prefixed [~] task back to [ ]', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-todo-'));
+  const root = makeTmp('autodev-todo-');
   try {
     const f = path.join(root, 'TODO.md');
     fs.writeFileSync(f, '## Todo\n\n');
@@ -132,7 +134,7 @@ ok('resetToTodo flips an id-prefixed [~] task back to [ ]', () => {
 
 // saveAttachment must never escape the attachments dir via a traversal filename.
 ok('saveAttachment contains path-traversal filenames', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-att-'));
+  const root = makeTmp('autodev-att-');
   try {
     const rel = saveAttachment(root, '../../../../evil.sh', Buffer.from('x'), 'grp');
     assert.ok(!rel.includes('..'), 'returned path should not contain ..');
@@ -276,7 +278,7 @@ ok('sanitizeRemoteMcpEntries drops unsafe stdio + non-http remotes', () => {
 
 // File-browser containment: lexical + realpath, so a workspace symlink can't escape.
 ok('resolveWithinRoot canonicalizes symlinks and rejects escapes', () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-fb-')));
+  const root = fs.realpathSync(makeTmp('autodev-fb-'));
   try {
     fs.writeFileSync(path.join(root, 'inside.txt'), 'hi');
     fs.symlinkSync('/etc/passwd', path.join(root, 'pwn'));           // file symlink escape

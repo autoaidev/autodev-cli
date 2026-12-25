@@ -17,17 +17,18 @@
 // Run: node test/steerQueueBounds.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isolateHome, startFakeLoop, sleep, waitFor } from './fixtures/fakeLoop.mjs';
+import { makeTmp } from './_tmp.mjs';
+
 
 isolateHome();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 process.env.GROK_BIN = path.join(__dirname, 'fixtures', 'fakeGrokAcpBin.sh');
 process.env.FAKE_NODE = process.execPath;
 for (const k of ['AUTODEV_GROK_LEADER', 'AUTODEV_GROK_PERSISTENT', 'AUTODEV_STEER_TTL_MIN', 'GROK_HOME']) { delete process.env[k]; }
-const PROMPTS = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'steer-bounds-log-')), 'prompts.jsonl');
+const PROMPTS = path.join(makeTmp('steer-bounds-log-'), 'prompts.jsonl');
 process.env.FAKE_ACP_PROMPT_LOG = PROMPTS;
 const FAKE_AGENT = path.join(__dirname, 'fixtures', 'fakeAcpAgent.mjs');
 
@@ -39,7 +40,7 @@ const { AcpSession, decodeAcpUpdateStandard } = await import('../out/providers/a
 
 let pass = 0;
 const ok = async (name, fn) => { await fn(); console.log('  ✓', name); pass++; };
-const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
+const tmp = (p) => makeTmp(p);
 const prompts = () => { try { return fs.readFileSync(PROMPTS, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
 const resetPrompts = () => { try { fs.rmSync(PROMPTS, { force: true }); } catch { /* */ } };
 const HOUR = 3_600_000;

@@ -12,16 +12,17 @@
 // Run: node test/deprovisionPersists.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
+import { makeTmp } from './_tmp.mjs';
+
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(HERE, '..', 'bin', 'autodev.js');
 
-const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-deprovp-home-')));
+const HOME = fs.realpathSync(makeTmp('autodev-deprovp-home-'));
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
@@ -36,7 +37,7 @@ const r = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 const FAKE_WS_URL = 'wss://office.example.invalid/ws?token=agt_FAKE_PLACEHOLDER_TOKEN&endpoint=fake-agent';
 
 function boundWorkspace(extra = {}) {
-  const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-deprovp-ws-')));
+  const ws = fs.realpathSync(makeTmp('autodev-deprovp-ws-'));
   fs.mkdirSync(path.join(ws, '.autodev'), { recursive: true });
   fs.writeFileSync(path.join(ws, '.autodev', 'settings.json'),
     JSON.stringify({ wsUrl: FAKE_WS_URL, gitEnabled: true, someUnmodelledKey: 'keep-me', ...extra }, null, 2));
@@ -121,7 +122,7 @@ ok('--no-workspace leaves the workspace settings alone', () => {
   assert.strictEqual(settings(ws2).disabledBuiltinMcp, undefined);
 });
 
-const unbound = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-deprovp-unbound-')));
+const unbound = fs.realpathSync(makeTmp('autodev-deprovp-unbound-'));
 await deprovision(unbound);
 ok('an unbound workspace gets no settings file written', () => {
   assert.ok(!fs.existsSync(path.join(unbound, '.autodev', 'settings.json')));

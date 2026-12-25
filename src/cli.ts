@@ -25,6 +25,7 @@ import { grokKeepaliveCommand } from './commands/grokKeepalive';
 import { harnessCommand } from './commands/harness';
 import { prCommand } from './commands/pr';
 import { remoteCommand } from './commands/remote';
+import { cleanupCommand } from './commands/cleanup';
 import { applyWsUrl, applySetupUrl } from './connect';
 import { ConfigManager } from './configManager';
 import { ATTACHED_ENV } from './core/attachedFolder';
@@ -140,6 +141,7 @@ grokKeepaliveCommand(program);
 harnessCommand(program);
 prCommand(program);
 remoteCommand(program);
+cleanupCommand(program);
 
 // AUTODEV_ATTACHED is a RUNTIME marker for an attached loop and everything it
 // spawns (`autodev start`, its harness host, the mcp-operate bridges its

@@ -12,9 +12,10 @@
 // Run: node test/loopControlEnqueue.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { isolateHome, startFakeLoop, sleep } from './fixtures/fakeLoop.mjs';
+import { makeTmp } from './_tmp.mjs';
+
 
 isolateHome();
 const { TaskEnqueuer } = await import('../out/core/loopControl.js');
@@ -29,7 +30,7 @@ const X = 'task-2026-12-11-111111';
 const Y = 'task-2026-12-11-222222';
 const H = 'task-2026-12-11-aaaaaa';
 function tmpTodo(lines) {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'lc-enqueue-'));
+  const d = makeTmp('lc-enqueue-');
   const p = path.join(d, 'TODO.md');
   fs.writeFileSync(p, ['# TODO', '', '## Todo', ...lines, '', '## Done', '- [x] 2026-12-01 old', ''].join('\n'));
   return p;

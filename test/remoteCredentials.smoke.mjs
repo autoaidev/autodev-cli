@@ -2,9 +2,10 @@
 // Pure logic + a throwaway HOME; no network, no real logins, no gh on PATH.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { accessOnlyLogin, gatherLocalCredentials } from '../out/remote/credentials.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let passed = 0;
 const ok = (name) => { passed++; console.log(`  ✓ ${name}`); };
@@ -54,9 +55,9 @@ const inMin = (m) => NOW + m * 60_000;
 
 // ── gatherLocalCredentials against a fake HOME (no gh on PATH) ─────────────────
 {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-remote-home-'));
+  const home = makeTmp('autodev-remote-home-');
   const savedPath = process.env.PATH;
-  process.env.PATH = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-empty-path-'));
+  process.env.PATH = makeTmp('autodev-empty-path-');
   try {
     fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
     fs.writeFileSync(path.join(home, '.claude', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fake-access', refreshToken: 'fake-refresh', expiresAt: Date.now() + 5 * 3600_000 } }));

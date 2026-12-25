@@ -8,11 +8,12 @@
 // Run: node test/provisionNoGlobalMcp.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 // Isolate HOME so any "global" write lands in this sandbox, not the real one.
-const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-noglobal-home-')));
+const HOME = fs.realpathSync(makeTmp('autodev-noglobal-home-'));
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 delete process.env.CLAUDE_CONFIG_DIR;
@@ -22,7 +23,7 @@ const { applyWsUrl } = await import('../out/connect.js');
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 
-const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-noglobal-ws-')));
+const ws = fs.realpathSync(makeTmp('autodev-noglobal-ws-'));
 applyWsUrl(ws, 'wss://autodev.code.aioffice.works/ws?token=agt_FAKEKEY123456&endpoint=noglobal-agent');
 
 console.log('provision writes no global MCP smoke');

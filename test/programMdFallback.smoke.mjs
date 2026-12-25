@@ -10,12 +10,13 @@
 // PROGRAM.md yields the message-only combined file, never a throw.
 import assert from 'node:assert';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 const { writeCombinedFile } = await import('../out/core/commandHelpers.js');
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-programmd-'));
+const root = makeTmp('autodev-programmd-');
 try {
   // Arrange: a real message file, but NO PROGRAM.md on disk.
   const msgDir = path.join(root, '.autodev', 'messages');

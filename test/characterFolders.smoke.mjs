@@ -8,7 +8,6 @@
 // Run: node test/characterFolders.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
@@ -19,10 +18,12 @@ import {
 import {
   gitExcludeFile, ensureGitExclude, ensureProjectIgnore, gitIgnoreModeOf, ATTACHED_EXCLUDE_ENTRIES,
 } from '../out/core/projectGitignore.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  \u2713', name); pass++; };
-const tmp = (p = 'autodev-cf-') => fs.mkdtempSync(path.join(os.tmpdir(), p));
+const tmp = (p = 'autodev-cf-') => makeTmp(p);
 
 console.log('characterFolders smoke');
 

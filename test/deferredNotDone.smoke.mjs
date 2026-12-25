@@ -6,6 +6,8 @@
 // Run: node test/deferredNotDone.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import { isolateHome, startFakeLoop } from './fixtures/fakeLoop.mjs';
+import { makeTmp } from './_tmp.mjs';
+
 
 isolateHome();
 let pass = 0;
@@ -47,7 +49,7 @@ const os = await import('node:os');
 const todo = await import('../out/todo.js');
 
 await ok('pruneTodoToArchive keepNewest: keeps the newest N [x], never (failed: …) lines', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'todo-keep-'));
+  const root = makeTmp('todo-keep-');
   const tp = path.join(root, 'TODO.md');
   const lines = ['# TODO', '', '## Todo'];
   for (let i = 1; i <= 8; i++) { lines.push(`- [x] old ${i}`); }

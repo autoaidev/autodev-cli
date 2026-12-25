@@ -16,9 +16,10 @@
 // Run: node test/rebuildProfileRobust.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { makeTmp } from './_tmp.mjs';
+
 
 const require = createRequire(import.meta.url);
 // CommonJS build: messageBuilder calls (0, protocolSections_1.applyAllSkills)(root)
@@ -38,7 +39,7 @@ let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 
 function tmpRoot() {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-rebuild-')));
+  return fs.realpathSync(makeTmp('autodev-rebuild-'));
 }
 const prog = (d) => path.join(d, '.autodev', 'PROGRAM.md');
 const soul = (d) => path.join(d, 'SOUL.md');

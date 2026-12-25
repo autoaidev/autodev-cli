@@ -6,6 +6,8 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { createRequire } from 'module';
+import { makeTmp, trackTmp } from './_tmp.mjs';
+
 const require = createRequire(import.meta.url);
 
 const { createAgentBackup, restoreAgentBackup } = require('../out/agentBackup/index.js');
@@ -16,9 +18,9 @@ const AdmZip = require('adm-zip');
 let pass = 0, fail = 0;
 const ok = (c, m) => { if (c) { pass++; } else { fail++; console.log('FAIL:', m); } };
 
-const SRC = fs.mkdtempSync(path.join(os.tmpdir(), 'bk-src-'));
-const DEST = fs.mkdtempSync(path.join(os.tmpdir(), 'bk-dest-'));
-const zip = path.join(os.tmpdir(), `bk-${process.pid}.zip`);
+const SRC = makeTmp('bk-src-');
+const DEST = makeTmp('bk-dest-');
+const zip = trackTmp(path.join(os.tmpdir(), `bk-${process.pid}.zip`));
 const ad = path.join(SRC, '.autodev');
 fs.mkdirSync(ad, { recursive: true });
 

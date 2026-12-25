@@ -18,8 +18,9 @@
 // Run: node test/grokSeedDir.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 const { newestGrokSessionDir, grokSessionDirFor } = await import('../out/providers/grok/sessions.js');
 
@@ -39,7 +40,7 @@ function mkSession(grokHome, cwd, id, mtimeMs, body) {
   return dir;
 }
 
-const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-seed-'));
+const tmpRoot = makeTmp('grok-seed-');
 const grokHome = path.join(tmpRoot, 'grokhome');
 const cwd = path.join(tmpRoot, 'ws');
 fs.mkdirSync(cwd, { recursive: true });

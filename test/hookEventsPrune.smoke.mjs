@@ -6,11 +6,12 @@
 //     partial line; a tailer can map its offset through the prune sidecar.
 // Run after `npm run build`.
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { spawn, spawnSync } from 'child_process';
+import { makeTmp } from './_tmp.mjs';
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hookprune-'));
+
+const tmp = makeTmp('hookprune-');
 process.env.HOME = path.join(tmp, 'home');
 process.env.USERPROFILE = process.env.HOME;
 fs.mkdirSync(path.join(process.env.HOME, '.autodev'), { recursive: true });

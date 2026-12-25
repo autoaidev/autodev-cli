@@ -19,14 +19,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(HERE, '..', 'bin', 'autodev.js');
-const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mcpaddpt-home-')));
+const HOME = fs.realpathSync(makeTmp('autodev-mcpaddpt-home-'));
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
-const ws = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mcpaddpt-')));
+const ws = () => fs.realpathSync(makeTmp('autodev-mcpaddpt-'));
 const mcpFile = (root) => path.join(root, '.mcp.json');
 const servers = (root) => JSON.parse(fs.readFileSync(mcpFile(root), 'utf8')).mcpServers;
 const cli = (cwd, ...args) => spawnSync(process.execPath, [BIN, ...args], {

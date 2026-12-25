@@ -18,14 +18,15 @@
 // Run: node test/attachedFolder.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn, execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
+import { makeTmp } from './_tmp.mjs';
 
-const TMPROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-att-'));
+
+const TMPROOT = makeTmp('autodev-att-');
 const FAKE_HOME = path.join(TMPROOT, 'home');
 fs.mkdirSync(FAKE_HOME, { recursive: true });
 // In-process units below must never touch the real ~/.claude.json etc.

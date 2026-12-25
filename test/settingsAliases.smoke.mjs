@@ -13,8 +13,9 @@
 // Run: node test/settingsAliases.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 const { loadSettingsForRoot } = await import('../out/core/settingsLoader.js');
 
@@ -22,7 +23,7 @@ let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 
 function workspace(settings) {
-  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-alias-')));
+  const d = fs.realpathSync(makeTmp('autodev-alias-'));
   fs.mkdirSync(path.join(d, '.autodev'), { recursive: true });
   fs.writeFileSync(path.join(d, '.autodev', 'settings.json'), JSON.stringify(settings, null, 2));
   return d;
@@ -100,7 +101,7 @@ ok('empty or non-string aliases are ignored', () => {
 });
 
 ok('a workspace with no settings file still returns defaults', () => {
-  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-alias-none-')));
+  const d = fs.realpathSync(makeTmp('autodev-alias-none-'));
   const s = loadSettingsForRoot(d);
   assert.strictEqual(s.wsUrl, '');
   assert.strictEqual(s.serverApiKey, '');

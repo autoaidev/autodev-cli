@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const TESTS = [
   "test/smoke.mjs",
+  "test/cleanup.smoke.mjs",
   "test/liveNarration.smoke.mjs",
   "test/liveNarration.edge.smoke.mjs",
   "test/normalizer.parity.smoke.mjs",
@@ -187,14 +188,38 @@ const env = { ...process.env, TMPDIR: runTmp, TMP: runTmp, TEMP: runTmp };
 // inherited FORCE_COLOR so the suite is deterministic in either environment.
 delete env.FORCE_COLOR;
 let code = 0;
-const cleanup = () => { try { fs.rmSync(runTmp, { recursive: true, force: true }); } catch { /* best-effort */ } };
-process.on("SIGINT", () => { cleanup(); process.exit(130); });
-process.on("SIGTERM", () => { cleanup(); process.exit(143); });
+// Remove this run's temp directory without following a symlink a test left
+// behind (unlink the link itself; rm a real child). Direct children go first
+// so a leftover that is still busy is reported, then the directory itself.
+const countEntries = (dir) => { try { return fs.readdirSync(dir).length; } catch { return 0; } };
+const sweep = (dir) => {
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return; }
+  for (const name of names) {
+    const p = path.join(dir, name);
+    let st;
+    try { st = fs.lstatSync(p); } catch { continue; }
+    try {
+      if (st.isSymbolicLink()) { fs.unlinkSync(p); }
+      else { fs.rmSync(p, { recursive: true, force: true }); }
+    } catch { /* best-effort */ }
+  }
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best-effort */ }
+};
+process.on("SIGINT", () => { sweep(runTmp); process.exit(130); });
+process.on("SIGTERM", () => { sweep(runTmp); process.exit(143); });
+let tmpBefore = 0;
+let tmpAfter = 0;
 try {
   for (const t of tests) {
     const r = spawnSync(process.execPath, [t], { cwd: repo, env, stdio: "inherit" });
     if (r.status !== 0) { code = r.status ?? 1; console.error(`\n✗ ${t} failed (exit ${r.status ?? r.signal})`); break; }
   }
-} finally { cleanup(); }
+} finally {
+  tmpBefore = countEntries(runTmp);
+  sweep(runTmp);
+  tmpAfter = countEntries(runTmp);
+}
+console.log(`test tmp leftovers: ${tmpBefore} before cleanup, ${tmpAfter} after`);
 if (code === 0) { console.log(`\n✓ all ${tests.length} test file(s) passed`); }
 process.exit(code);

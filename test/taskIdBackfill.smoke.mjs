@@ -8,9 +8,10 @@
 // Run: node test/taskIdBackfill.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { isolateHome, startFakeLoop } from './fixtures/fakeLoop.mjs';
+import { makeTmp } from './_tmp.mjs';
+
 
 isolateHome();
 const todo = await import('../out/todo.js');
@@ -26,7 +27,7 @@ await ok('stableTaskId + assignTaskId', async () => {
   assert.notEqual(a0, todo.stableTaskId('write docs', 1), 'duplicate text → distinct id');
   assert.match(a0, /^[a-f0-9]{16}$/);
   assert.equal(todo.isValidTaskId(a0), true);
-  const p = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'idfill-')), 'TODO.md');
+  const p = path.join(makeTmp('idfill-'), 'TODO.md');
   fs.writeFileSync(p, '## Todo\n- [ ] write docs\n- [~] in flight\n- [ ] [task-2026-12-11-abcdef] has id\n');
   assert.equal(todo.assignTaskId(p, { text: 'write docs', line: 2 }, a0), true);
   assert.equal(todo.assignTaskId(p, { text: 'in flight', line: 3 }, 'b'.repeat(16)), true);

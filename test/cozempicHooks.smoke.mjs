@@ -11,6 +11,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { makeTmp } from './_tmp.mjs';
+
 
 const require = createRequire(import.meta.url);
 const { removeCozempicHooks, removeCozempicHooksFromFile } = require('../out/cozempicHooks.js');
@@ -19,7 +21,7 @@ let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 
 function tmp(prefix) {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  return fs.realpathSync(makeTmp(prefix));
 }
 function writeJson(p, obj) {
   fs.mkdirSync(path.dirname(p), { recursive: true });

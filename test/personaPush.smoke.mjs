@@ -12,19 +12,20 @@
 //   empty set removes the whole block, and re-syncing the same set is idempotent.
 
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import assert from 'assert';
 
 import { WebSocketPoller } from '../out/webSocketPoller.js';
 import { applySkillsToSoul } from '../out/connect.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 const PERSONA_BEGIN = '<!-- autodev:persona:begin -->';
 const PERSONA_END   = '<!-- autodev:persona:end -->';
 const SKILLS_BEGIN  = '<!-- autodev:skills:begin -->';
 const SKILLS_END    = '<!-- autodev:skills:end -->';
 
-function tmpdir(tag) { return fs.mkdtempSync(path.join(os.tmpdir(), `${tag}-`)); }
+function tmpdir(tag) { return makeTmp(`${tag}-`); }
 function esc(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 function count(s, marker) { return (s.match(new RegExp(esc(marker), 'g')) || []).length; }
 

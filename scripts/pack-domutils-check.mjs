@@ -17,6 +17,9 @@ import { fileURLToPath } from 'node:url';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8'));
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-pack-domutils-'));
+// npm and npx turn on Node's module compile cache, which defaults to the temp
+// directory. Keep it inside `work` so the run leaves TMPDIR empty.
+process.env.NODE_COMPILE_CACHE = path.join(work, 'node-compile-cache');
 
 function die(msg) {
   const err = new Error(msg);

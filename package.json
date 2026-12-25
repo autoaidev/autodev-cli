@@ -16,7 +16,7 @@
     "autodev": "./bin/autodev.js"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22.12"
   },
   "main": "./out/index.js",
   "types": "./out/index.d.ts",
@@ -98,6 +98,9 @@
     "test-exclude": {
       "glob": "^15.0.9",
       "minimatch": "^11.0.19"
+    },
+    "htmlparser2": {
+      "domutils": "^4.1.0"
     }
   }
 }

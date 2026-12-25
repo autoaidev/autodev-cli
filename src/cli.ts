@@ -1,3 +1,4 @@
+import { createRequire } from 'module';
 import * as path from 'path';
 import { Command } from 'commander';
 import { startCommand }  from './commands/start';
@@ -29,6 +30,14 @@ import { applyWsUrl, applySetupUrl } from './connect';
 import { ConfigManager } from './configManager';
 import { ATTACHED_ENV } from './core/attachedFolder';
 import { log } from './logger';
+
+// bin/autodev.js checks first, before this file is loaded. This covers
+// `node out/cli.js`, which never goes through the bin. The mail parser is
+// not loaded yet (it is required only when an email is parsed).
+const { enforceSupportedNode } = createRequire(__filename)(
+  path.join(__dirname, '..', 'bin', 'node-engine.js'),
+) as { enforceSupportedNode: () => void };
+enforceSupportedNode();
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { version } = require('../package.json') as { version: string };

@@ -142,6 +142,8 @@ export const TESTS = [
   "test/rootLock.smoke.mjs",
   "test/startTodoAndSigterm.smoke.mjs",
   "test/packageEntry.smoke.mjs",
+  "test/nodeEngine.smoke.mjs",
+  "test/htmlMailText.smoke.mjs",
   "test/hookBus.smoke.mjs",
   "test/harnessRing.smoke.mjs",
   "test/harnessNormalize.parity.smoke.mjs",

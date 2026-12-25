@@ -1,0 +1,22 @@
+From: Ada Lovelace <ada@example.com>
+To: Dev Team <dev@example.com>
+Subject: Pump status
+Date: Thu, 01 Jan 2026 12:00:00 +0000
+Message-ID: <synthetic-html-1@example.com>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+<!DOCTYPE html>
+<html>
+<body>
+<h1>Pump status</h1>
+<p>Hello <strong>team</strong>,</p>
+<p>Levels are fine &amp; stable.</p>
+<ul>
+<li>North: 12 m</li>
+<li>South: 9 m</li>
+</ul>
+<p>See <a href="https://example.com/pumps">the chart</a>.</p>
+</body>
+</html>

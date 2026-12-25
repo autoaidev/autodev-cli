@@ -3,10 +3,11 @@
 // API with plain fetch / node:http, and read SSE streams.
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from '../_tmp.mjs';
+
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const CLI = path.join(HERE, '..', '..', 'out', 'cli.js');
@@ -24,7 +25,7 @@ export async function waitFor(pred, ms, what) {
 
 /** A temp dir + isolated HOME. Short base path (unix socket paths are ≤ 107 bytes). */
 export function makeSandbox(prefix) {
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  const base = fs.realpathSync(makeTmp(prefix));
   const home = path.join(base, 'home');
   fs.mkdirSync(home, { recursive: true });
   process.env.HOME = home;

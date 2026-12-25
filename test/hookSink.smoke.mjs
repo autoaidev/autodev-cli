@@ -12,8 +12,9 @@ import { HookBus } from '../out/core/hookBus.js';
 import { appendHookEventLine, buildNotificationEvent } from '../out/core/liveNarration.js';
 import { ProviderEvents } from '../out/providers/base/ProviderEvents.js';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
+import { makeTmp } from './_tmp.mjs';
+
 
 let failures = 0;
 const ok = (cond, msg) => { if (!cond) { failures++; console.error('  ✗ ' + msg); } else { console.log('  ✓ ' + msg); } };
@@ -24,7 +25,7 @@ async function waitFor(pred, ms = 5_000) {
   return pred();
 }
 const tmpDirs = [];
-const mkTmp = (prefix) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); tmpDirs.push(d); return d; };
+const mkTmp = (prefix) => { const d = makeTmp(prefix); tmpDirs.push(d); return d; };
 const readLines = (root) => {
   try { return fs.readFileSync(hookEventsFile(root), 'utf8').split('\n').filter(Boolean); } catch { return []; }
 };

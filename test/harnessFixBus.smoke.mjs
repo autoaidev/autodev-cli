@@ -14,7 +14,6 @@
 // Run after `npm run build`.
 import { spawn, spawnSync } from 'child_process';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 
 import { HookBus, RING_LEAN_MAX_EVENTS, RING_LEAN_MAX_BYTES } from '../out/core/hookBus.js';
@@ -27,12 +26,14 @@ import { processIdentity } from '../out/core/rootLock.js';
 import { isOperateForwardableHook } from '../out/commands/mcpOperate.js';
 import hm from '../out/hooksManager.js';
 import oc from '../out/openCodeHooksManager.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let failures = 0;
 const ok = (cond, msg) => { if (!cond) { failures++; console.error('  ✗ ' + msg); } else { console.log('  ✓ ' + msg); } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tmpDirs = [];
-const mk = (p) => { const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), p))); tmpDirs.push(d); return d; };
+const mk = (p) => { const d = fs.realpathSync(makeTmp(p)); tmpDirs.push(d); return d; };
 const SECRET = 'sk-' + 'ant-' + 'abc123def456ghi789jklmno';
 const readLines = (f) => fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
 

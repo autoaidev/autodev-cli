@@ -6,10 +6,11 @@
 // Run: node test/configSetCoerce.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const { coerceSettingValue } = await import('../out/core/settingsCoerce.js');
 
@@ -88,8 +89,8 @@ ok('unknown key (no default): JSON-looking parsed, else string', () => {
 });
 
 // ── end to end ────────────────────────────────────────────────────────────────
-const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-cfgset-')));
-const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-cfgset-home-')));
+const ws = fs.realpathSync(makeTmp('autodev-cfgset-'));
+const home = fs.realpathSync(makeTmp('autodev-cfgset-home-'));
 const env = { ...process.env, HOME: home, USERPROFILE: home, NO_COLOR: '1' };
 const run = (...args) => {
   const r = spawnSync(process.execPath, [BIN, ...args], { cwd: ws, env, encoding: 'utf8', timeout: 60_000 });

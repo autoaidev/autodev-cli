@@ -7,7 +7,6 @@
 // Run: node test/providers.services.smoke.mjs  (after npm run build).
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
 import { providerRegistry } from '../out/providers/base/ProviderRegistry.js';
@@ -38,6 +37,8 @@ import { DummyProviderSessions } from '../out/providers/dummy/ProviderSessions.j
 import { DummyProviderState } from '../out/providers/dummy/ProviderState.js';
 import { DummyProviderNormalizer } from '../out/providers/dummy/ProviderNormalizer.js';
 import { friendlyModelName } from '../out/providers/base/ProviderModels.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
@@ -136,7 +137,7 @@ ok('claude/cli manager dispatch still builds a claude command (persistent off)',
   // to assert the legacy per-turn command builder is intact for fallback.
   __setClaudeCliPersistentForTest(false);
   try {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-svc-'));
+    const root = makeTmp('autodev-svc-');
     const req = DispatchRequestFactory.make({ root, settings: { hooksEnabled: false, claudeModel: 'sonnet' } });
     const out = await providerRegistry.get('claude-cli').dispatch(req, DispatchRequestFactory.context());
     assert.ok(out.command.includes('claude '));
@@ -153,7 +154,7 @@ ok('dummy manager is registered as sdk and has service objects', () => {
 });
 
 ok('dummy sessions persist + read transcript via factory-like records', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-dsess-'));
+  const root = makeTmp('autodev-dsess-');
   const sessions = new DummyProviderSessions();
   const rec = sessions.create(root, 'office-test');
   sessions.appendMessages(root, rec.id, SessionFactory.transcript({ user: 'hello' }));
@@ -175,7 +176,7 @@ ok('dummy state busy/idle', () => {
 });
 
 ok('dummy events emit writes hooks-events.jsonl', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-devt-'));
+  const root = makeTmp('autodev-devt-');
   const ev = new DummyProviderEvents();
   ev.emit(root, 'SessionStart', { source: 'startup' });
   const all = ev.readAll(root);

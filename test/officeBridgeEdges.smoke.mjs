@@ -9,8 +9,10 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { makeTmp, trackTmp } from './_tmp.mjs';
 
-const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-bridge-edges-'));
+
+const HOME = makeTmp('autodev-bridge-edges-');
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
@@ -27,7 +29,7 @@ const ok = (name, fn) => {
   try { fn(); console.log('  ✓', name); pass++; } catch (e) { console.log('  ✗', name, '\n     ', String(e.message).split('\n')[0]); failed.push(name); }
 };
 const readJson = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
-const fresh = (tag) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `autodev-bridge-${tag}-`)));
+const fresh = (tag) => fs.realpathSync(makeTmp(`autodev-bridge-${tag}-`));
 function writeExe(file) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, '#!/bin/sh\nexit 0\n');
@@ -40,7 +42,7 @@ function bind(dir, extra = {}) {
   }));
 }
 const savedPath = process.env.PATH;
-const emptyBin = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-bridge-empty-'));
+const emptyBin = makeTmp('autodev-bridge-empty-');
 
 console.log('office bridge edge cases');
 
@@ -52,7 +54,10 @@ if (process.platform !== 'win32') {
     fs.mkdirSync(localBin, { recursive: true });
     fs.symlinkSync(path.join(proj, 'node_modules', 'autodev-cli', 'bin', 'autodev.js'), path.join(localBin, 'autodev'));
     // An ancestor's node_modules/.bin (npm exec in a workspace package) too.
-    const parentBin = path.join(path.dirname(proj), path.basename(proj) + '-mono', 'node_modules', '.bin');
+    // The sibling sits next to the mkdtemp dir, so track it on its own.
+    const mono = path.join(path.dirname(proj), path.basename(proj) + '-mono');
+    trackTmp(mono);
+    const parentBin = path.join(mono, 'node_modules', '.bin');
     writeExe(path.join(parentBin, 'autodev'));
     for (const dir of [localBin, parentBin]) {
       const got = resolveOfficeBridgeLaunch({
@@ -90,7 +95,7 @@ if (hasGit) {
   // The sync asks git whether .mcp.json is tracked, so git must be on PATH; autodev must not.
   let gitOnly = emptyBin;
   if (process.platform !== 'win32') {
-    gitOnly = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-bridge-gitbin-'));
+    gitOnly = makeTmp('autodev-bridge-gitbin-');
     const gitPath = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
     fs.symlinkSync(gitPath, path.join(gitOnly, 'git'));
   }

@@ -15,15 +15,16 @@
 // Run: node test/startTodoAndSigterm.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const OUT = path.join(HERE, '..', 'out');
 const CLI = path.join(OUT, 'cli.js');
-const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-start-g10-')));
+const TMP = fs.realpathSync(makeTmp('autodev-start-g10-'));
 const HOME = path.join(TMP, 'home');
 fs.mkdirSync(HOME, { recursive: true });
 process.env.HOME = HOME;

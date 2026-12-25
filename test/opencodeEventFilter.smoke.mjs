@@ -19,10 +19,11 @@
 // Run: node test/opencodeEventFilter.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
 import hooks from '../out/openCodeHooksManager.js';
+import { makeTmp } from './_tmp.mjs';
+
 const { installOpenCodeHooks, isOpenCodeHooksInstalled } = hooks;
 
 let pass = 0;
@@ -31,7 +32,7 @@ const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 console.log('opencode event filter smoke');
 
 // Emit the plugin into a throwaway workspace and read what opencode would run.
-const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-ocfilter-')));
+const root = fs.realpathSync(makeTmp('autodev-ocfilter-'));
 installOpenCodeHooks(root);
 assert.ok(isOpenCodeHooksInstalled(root), 'plugin installed into the temp workspace');
 

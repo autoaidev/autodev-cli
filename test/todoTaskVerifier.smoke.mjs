@@ -14,8 +14,9 @@
 // Run: node test/todoTaskVerifier.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 const { TodoTaskVerifier } = await import('../out/todoTaskVerifier.js');
 const { appendTaskIfAbsent, appendTask, parseTodo } = await import('../out/todo.js');
@@ -167,7 +168,7 @@ ok('stop() clears tracked tasks', () => {
 
 // --- 7. real appendTaskIfAbsent is idempotent by id on a real file ----------
 ok('appendTaskIfAbsent: idempotent by id against a real TODO.md', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'todo-verify-'));
+  const dir = makeTmp('todo-verify-');
   const file = path.join(dir, 'TODO.md');
   fs.writeFileSync(file, '## Todo\n', 'utf8');
   const id = 'task-2026-10-31-aaaaaa';

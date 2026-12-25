@@ -11,13 +11,14 @@ import assert from 'node:assert';
 import { spawn, execSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { DummyProvider } from '../out/providers/dummy/ProviderManager.js';
 import { HookEventFactory } from '../out/providers/base/factories.js';
 import { DispatchRequestFactory } from '../out/providers/base/factories.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(__dirname, '..');
@@ -254,7 +255,7 @@ ok('office roster lists the dummy agent after WS connect', () => {
 });
 
 // ── 2. Dummy dispatch still works while the socket is up ────────────────────
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-dws-'));
+const root = makeTmp('autodev-dws-');
 fs.mkdirSync(path.join(root, '.autodev', 'messages'), { recursive: true });
 const combined = path.join(root, '.autodev', 'messages', 'temp.md');
 fs.writeFileSync(combined, 'hello from the office', 'utf8');
@@ -274,7 +275,7 @@ dummy.office.disconnect();
 // ── 3. `autodev office <slug> -p dummy --no-watch` ──────────────────────────
 const cliJs = path.join(REPO, 'out', 'cli.js');
 assert.ok(fs.existsSync(cliJs), 'out/cli.js missing — run npm run build');
-const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-office-'));
+const baseDir = makeTmp('autodev-office-');
 let officeOut = '';
 const officeChild = spawn(process.execPath, [
   cliJs, 'office', office.slug,

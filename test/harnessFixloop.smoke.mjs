@@ -21,10 +21,11 @@
 // Run: node test/harnessFixloop.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { isolateHome, startFakeLoop, sleep, waitFor } from './fixtures/fakeLoop.mjs';
+import { makeTmp } from './_tmp.mjs';
+
 
 isolateHome();
 const require = createRequire(import.meta.url);
@@ -38,7 +39,7 @@ let pass = 0;
 const ok = async (name, fn) => { if (process.env.ONLY && !name.startsWith(process.env.ONLY)) { return; } await fn(); console.log('  ✓', name); pass++; };
 console.log('harnessFixloop smoke');
 
-const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'fixloop-'));
+const tmpDir = () => makeTmp('fixloop-');
 const tmpTodo = (content) => { const p = path.join(tmpDir(), 'TODO.md'); fs.writeFileSync(p, content); return p; };
 const hookLine = (root, obj) => fs.appendFileSync(path.join(root, '.autodev', 'hooks-events.jsonl'), JSON.stringify({ ...obj, timestamp: new Date().toISOString() }) + '\n');
 const ID = (n) => `task-2026-12-11-${String(n).padStart(6, '0').replace(/[^a-f0-9]/g, 'a')}`;

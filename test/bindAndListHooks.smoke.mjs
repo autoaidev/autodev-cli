@@ -15,15 +15,16 @@
 // never touched. Run: node test/bindAndListHooks.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(HERE, '..', 'bin', 'autodev.js');
 
-const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-bindhooks-home-')));
+const HOME = fs.realpathSync(makeTmp('autodev-bindhooks-home-'));
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
@@ -38,7 +39,7 @@ const FAKE_TOKEN = 'agt_FAKE_PLACEHOLDER_TOKEN_123';
 const FAKE_WS_URL = `wss://office.example.invalid/ws?token=${FAKE_TOKEN}&endpoint=fake-agent`;
 
 function workspace(raw) {
-  const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-bindhooks-ws-')));
+  const ws = fs.realpathSync(makeTmp('autodev-bindhooks-ws-'));
   fs.mkdirSync(path.join(ws, '.autodev'), { recursive: true });
   if (raw) { fs.writeFileSync(path.join(ws, '.autodev', 'settings.json'), JSON.stringify(raw, null, 2)); }
   return ws;

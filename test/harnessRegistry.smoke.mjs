@@ -6,15 +6,16 @@
 // Run: node test/harnessRegistry.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 const { TaskRegistry, HarnessError, stableTaskIdForText, tailBytes } = await import('../out/harness/registry.js');
 const { parseTodoContent } = await import('../out/todo.js');
 
 let pass = 0;
 const ok = async (name, fn) => { await fn(); console.log('  ✓', name); pass++; };
-const tmpRoot = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-harness-reg-')));
+const tmpRoot = () => fs.realpathSync(makeTmp('autodev-harness-reg-'));
 
 /** Fake clock + manual timers. */
 function env() {

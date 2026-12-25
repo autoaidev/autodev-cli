@@ -10,11 +10,12 @@
 //   (d) a general/empty-prompt persona injects no block (and clears a prior one).
 
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import assert from 'assert';
 
 import { applyPersonaToSoul } from '../out/connect.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 const BEGIN = '<!-- autodev:persona:begin -->';
 const END   = '<!-- autodev:persona:end -->';
@@ -25,7 +26,7 @@ function countBlocks(s) {
 }
 
 function tmpdir() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'persona-smoke-'));
+  return makeTmp('persona-smoke-');
 }
 
 let passed = 0;
@@ -118,7 +119,7 @@ function ok(cond, msg) {
 // (e) User custom data preservation — rich hand-written SOUL.md must survive
 // persona apply / swap / remove UNTOUCHED; only the delimited block is written.
 {
-  const rootU = fs.mkdtempSync(path.join(os.tmpdir(), 'soul-user-'));
+  const rootU = makeTmp('soul-user-');
   const soulU = path.join(rootU, 'SOUL.md');
   const USER = '# SOUL.md\n\n## My Identity\nName: Nova\nEmail: nova@team.dev\n\n## Communication History\n- hand-written note the user must keep\n\n## Custom Section\nsecret personal data\n';
   fs.writeFileSync(soulU, USER);

@@ -10,10 +10,11 @@
 import assert from 'node:assert';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(HERE, '..', 'out', 'cli.js');
@@ -234,7 +235,7 @@ try {
   });
 
   // ── end-to-end: the real command against the mock ─────────────────────────
-  const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-office-leader-'));
+  const TMP = makeTmp('autodev-office-leader-');
   const HOME = path.join(TMP, 'home');
   fs.mkdirSync(HOME, { recursive: true });
   const runCli = (extra) => new Promise((resolve, reject) => {

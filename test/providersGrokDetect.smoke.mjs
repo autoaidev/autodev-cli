@@ -13,10 +13,11 @@
 // Run: node test/providersGrokDetect.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const { listProviderStatus } = await import('../out/core/providerStatus.js');
@@ -25,7 +26,7 @@ const { resolveGrokBin } = await import('../out/core/binDetect.js');
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 
-const tmp = (p) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), p)));
+const tmp = (p) => fs.realpathSync(makeTmp(p));
 /** A fake executable `grok` — a placeholder script, never run by this test. */
 function fakeGrok(dir) {
   fs.mkdirSync(dir, { recursive: true });

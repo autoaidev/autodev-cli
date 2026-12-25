@@ -7,12 +7,13 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
 
-const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-resolve-home-'));
-const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-resolve-tmp-'));
+
+const HOME = makeTmp('autodev-resolve-home-');
+const TMP = makeTmp('autodev-resolve-tmp-');
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 delete process.env.ELECTRON_RUN_AS_NODE;

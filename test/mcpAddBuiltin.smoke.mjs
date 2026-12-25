@@ -15,17 +15,18 @@
 // Run: node test/mcpAddBuiltin.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(HERE, '..', 'bin', 'autodev.js');
 
 // Isolated HOME: the sync writes ~/.claude.json (enabledMcpjsonServers) — never
 // touch the real one.
-const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mcpaddbi-home-')));
+const HOME = fs.realpathSync(makeTmp('autodev-mcpaddbi-home-'));
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
@@ -34,7 +35,7 @@ const { ConfigManager } = await import('../out/configManager.js');
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
-const ws = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-mcpaddbi-')));
+const ws = () => fs.realpathSync(makeTmp('autodev-mcpaddbi-'));
 const mcpFile = (root) => path.join(root, '.mcp.json');
 const servers = (root) => JSON.parse(fs.readFileSync(mcpFile(root), 'utf8')).mcpServers;
 

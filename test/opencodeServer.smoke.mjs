@@ -3,10 +3,11 @@
 import assert from 'node:assert';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createOpencode, opencodeServeCommand } from '../out/providers/opencode/server.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let pass = 0;
 const ok = async (name, fn) => { await fn(); console.log('  ✓', name); pass++; };
@@ -23,7 +24,7 @@ await ok('win32 runs a constant command line through cmd.exe, others no shell', 
   for (const bad of ['4096 & calc', NaN, -1, 70000, 1.5]) { assert.throws(() => opencodeServeCommand(bad, 'win32'), /invalid opencode port/); }
 });
 
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-server-'));
+const dir = makeTmp('oc-server-');
 const fake = path.join(dir, 'fake.js');
 fs.writeFileSync(fake, `
 const http = require('http');

@@ -13,10 +13,11 @@
 // Run: node test/steerDeliveryAck.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isolateHome } from './fixtures/fakeLoop.mjs';
+import { makeTmp } from './_tmp.mjs';
+
 
 isolateHome();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -44,7 +45,7 @@ const acks = (poller) => poller._pendingFrames
   .map((f) => f.statusUpdate.metadata.messageId);
 
 function setup(provider) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'steer-ack-'));
+  const root = makeTmp('steer-ack-');
   const poller = new WebSocketPoller('wss://x/ws?token=t&endpoint=e', 'key', 'lead');
   poller._workspaceRoot = root;
   const r = new TaskLoopRunner();
@@ -123,7 +124,7 @@ await ok('withdraw: the model read it via check_messages → durable and buffere
 });
 
 await ok('AcpSession: a steer held behind the running prompt can be withdrawn unsent; others still run', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'steer-hold-'));
+  const root = makeTmp('steer-hold-');
   const sess = new AcpSession({
     root, bin: process.execPath,
     spec: { buildArgs: () => [FAKE], narrationTitle: 'test', decodeUpdate: decodeAcpUpdateStandard },
@@ -147,7 +148,7 @@ await ok('AcpSession: a steer held behind the running prompt can be withdrawn un
 });
 
 await ok('AcpSession: Stop (cancelled primary prompt) does NOT send held steers — they stay unsent', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'steer-stop-'));
+  const root = makeTmp('steer-stop-');
   const sess = new AcpSession({
     root, bin: process.execPath,
     spec: { buildArgs: () => [FAKE], narrationTitle: 'test', decodeUpdate: decodeAcpUpdateStandard },

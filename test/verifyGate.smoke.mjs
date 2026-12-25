@@ -9,9 +9,10 @@
 // Run: node test/verifyGate.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
+import { makeTmp } from './_tmp.mjs';
+
 
 const { runVerify, loadControlSpec, isGateActive } = await import('../out/core/controlSpec.js');
 
@@ -19,7 +20,7 @@ let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 
 function gitRepo() {
-  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-gate-')));
+  const d = fs.realpathSync(makeTmp('autodev-gate-'));
   const g = (c) => execSync(c, { cwd: d, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
   g('git init -q');
   g('git config user.email t@t.t');

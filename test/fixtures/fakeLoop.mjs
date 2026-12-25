@@ -10,8 +10,9 @@
 // marks [x] only, exit(code), hardFail() writes a StopFailure hook + exit 1.
 // cancelProviderTurn is wired so the "provider" observes the abort (turn.aborted).
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from '../_tmp.mjs';
+
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -25,7 +26,7 @@ export async function waitFor(pred, ms, what) {
 const made = [];
 process.on('exit', () => { for (const d of made) { try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* still in use */ } } });
 function tempDir(prefix) {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const d = makeTmp(prefix);
   made.push(d);
   return d;
 }

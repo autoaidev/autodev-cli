@@ -12,11 +12,12 @@
 // Key values are never printed. Run: node test/fileBrowserSecrets.smoke.mjs (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
 
-const TMPROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-fbsec-'));
+
+const TMPROOT = makeTmp('autodev-fbsec-');
 const FAKE_HOME = path.join(TMPROOT, 'home');
 fs.mkdirSync(FAKE_HOME, { recursive: true });
 // consent.json lives under HOME: never the real one.

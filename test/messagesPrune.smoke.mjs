@@ -2,12 +2,13 @@
 // < 30 min old), MESSAGE_* keep newest MESSAGE_FILES_KEEP (300), attachments/ and other files untouched.
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { pruneMessagesDir, writeCombinedFile, TEMP_COMBINED_KEEP, MESSAGE_FILES_KEEP } from '../out/core/commandHelpers.js';
 import { writeMessageFile } from '../out/messageBuilder.js';
+import { makeTmp } from './_tmp.mjs';
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'msgprune-'));
+
+const root = makeTmp('msgprune-');
 try {
   const dir = path.join(root, '.autodev', 'messages');
   fs.mkdirSync(path.join(dir, 'attachments', 'g1'), { recursive: true });

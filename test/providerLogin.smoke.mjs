@@ -4,11 +4,12 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { makeTmp } from './_tmp.mjs';
 
-const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'signin-'));
+
+const HOME = makeTmp('signin-');
 process.env.HOME = HOME; process.env.USERPROFILE = HOME;
 delete process.env.GROK_HOME; delete process.env.GROK_BIN; delete process.env.CLAUDE_CONFIG_DIR;
 const BIN = path.join(HOME, 'bin');

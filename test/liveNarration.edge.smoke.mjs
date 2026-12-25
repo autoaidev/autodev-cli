@@ -17,9 +17,10 @@
 // Run: node test/liveNarration.edge.smoke.mjs (after npm run build).
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { LiveNarrationStreamer, appendHookEventLine } from '../out/core/liveNarration.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
@@ -27,7 +28,7 @@ const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 const REPLACEMENT = '�'; // the mojibake char a naive per-chunk decode would emit
 
 function tmpRoot(tag) {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `autodev-narr-edge-${tag}-`)));
+  return fs.realpathSync(makeTmp(`autodev-narr-edge-${tag}-`));
 }
 function readEvents(root) {
   const f = path.join(root, '.autodev', 'hooks-events.jsonl');

@@ -12,7 +12,6 @@
 // Run: node test/grokTrust.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {
   escapeTomlKey,
@@ -20,6 +19,8 @@ import {
   storeNeedsRepair,
   ensureGrokTrustAt
 } from '../out/providers/grok/trustStore.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  \u2713', name); pass++; };
@@ -92,7 +93,7 @@ ok('the OLD raw fixture proves the bug: grok-style parser rejects it', () => {
 });
 
 ok('fresh store: key is escaped, valid TOML, round-trips to the exact Windows path', () => {
-  const tf = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'grok-trust-')), 'trusted_folders.toml');
+  const tf = path.join(makeTmp('grok-trust-'), 'trusted_folders.toml');
   const r = ensureGrokTrustAt(tf, WIN);
   assert.equal(r, 'appended');
   const text = fs.readFileSync(tf, 'utf8');
@@ -105,7 +106,7 @@ ok('fresh store: key is escaped, valid TOML, round-trips to the exact Windows pa
 });
 
 ok('corrupt store is REPAIRED: valid TOML, all 3 originals preserved + new added once', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-trust-'));
+  const dir = makeTmp('grok-trust-');
   const tf = path.join(dir, 'trusted_folders.toml');
   fs.writeFileSync(tf, CORRUPT, 'utf8');
   const r = ensureGrokTrustAt(tf, WIN);
@@ -130,7 +131,7 @@ ok('corrupt store is REPAIRED: valid TOML, all 3 originals preserved + new added
 });
 
 ok('idempotent: repair then re-run does not duplicate or re-corrupt', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-trust-'));
+  const dir = makeTmp('grok-trust-');
   const tf = path.join(dir, 'trusted_folders.toml');
   fs.writeFileSync(tf, CORRUPT, 'utf8');
   ensureGrokTrustAt(tf, WIN);                 // repaired

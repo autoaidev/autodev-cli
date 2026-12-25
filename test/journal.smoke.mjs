@@ -7,15 +7,16 @@
 // Run: node test/journal.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 const { appendJournalRow, tallyJournal, journalDateStr, journalFilePath } =
   await import('../out/journal.js');
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
-const root = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-journal-')));
+const root = () => fs.realpathSync(makeTmp('autodev-journal-'));
 
 console.log('journal smoke');
 

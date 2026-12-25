@@ -16,6 +16,8 @@ import path from 'node:path';
 import {
   resolveOfficeRoot, resolveOfficeLocation, prepareOfficeDir, OFFICE_MARKER, safeSeg, appSafeSeg,
 } from '../out/core/officeRoot.js';
+import { makeTmp } from './_tmp.mjs';
+
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  \u2713', name); pass++; };
@@ -152,7 +154,7 @@ ok('app-shared roots use the app slug; default root keeps the legacy CLI slug', 
 // Sticky lookup across known roots + the app's .autodev-office marker contract,
 // on real temp dirs.
 {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-sticky-'));
+  const tmp = makeTmp('autodev-sticky-');
   const cur = path.join(tmp, 'new-root');
   const old1 = path.join(tmp, 'old-root-1');
   const old2 = path.join(tmp, 'old-root-2');
@@ -286,7 +288,7 @@ ok('app-shared roots use the app slug; default root keeps the legacy CLI slug', 
 // userConfig: workspaceRoot is read, and `autodev login` (saveUserConfig) does not
 // wipe the app-written key. os.homedir() honours $HOME on POSIX.
 if (process.platform !== 'win32') {
-  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-officeroot-'));
+  const tmpHome = makeTmp('autodev-officeroot-');
   const prevHome = process.env.HOME;
   process.env.HOME = tmpHome;
   try {

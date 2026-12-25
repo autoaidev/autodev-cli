@@ -5,14 +5,15 @@
 import assert from 'node:assert';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'autodev.js');
-const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-bgwait-'));
+const HOME = makeTmp('autodev-bgwait-');
 const TASK = 'wait-' + 'a'.repeat(24);
 
 // The office: the newer protocol only for requests that carry its header.

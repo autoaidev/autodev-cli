@@ -6,13 +6,14 @@
 // Run: node test/hooksElectronSafe.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 
-const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-hooks-elec-home-')));
+const HOME = fs.realpathSync(makeTmp('autodev-hooks-elec-home-'));
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
@@ -33,7 +34,7 @@ function claudeHookCmd(root) {
 console.log('hooks electron-safe smoke');
 
 ok('normal (plain-node) install bakes a node runtime, no editor risk', () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-hooks-node-')));
+  const root = fs.realpathSync(makeTmp('autodev-hooks-node-'));
   installHooks('project', root);
   const cmd = claudeHookCmd(root);
   // execPath here IS node → the command should reference it and never carry a
@@ -51,7 +52,7 @@ ok('simulated Electron host: hook is forced into node mode / uses a real node', 
     Object.defineProperty(process, 'execPath', { value: '/usr/share/code/code', configurable: true, writable: true });
     process.versions.electron = '30.0.0-test';
 
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-hooks-elec-')));
+    const root = fs.realpathSync(makeTmp('autodev-hooks-elec-'));
     installHooks('project', root);
     const cmd = claudeHookCmd(root);
 

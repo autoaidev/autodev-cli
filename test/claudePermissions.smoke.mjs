@@ -6,21 +6,22 @@
 // Run: node test/claudePermissions.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 
 // Isolate HOME so we don't touch the real ~/.claude.
-const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-claudeperm-')));
+const HOME = fs.realpathSync(makeTmp('autodev-claudeperm-'));
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
 const { ConfigManager } = await import('../out/configManager.js');
 
 function project(seed) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-cp-')));
+  const root = fs.realpathSync(makeTmp('autodev-cp-'));
   if (seed !== undefined) {
     fs.mkdirSync(path.join(root, '.claude'), { recursive: true });
     fs.writeFileSync(path.join(root, '.claude', 'settings.json'), JSON.stringify(seed));

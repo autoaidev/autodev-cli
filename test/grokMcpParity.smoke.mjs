@@ -6,9 +6,10 @@
 // Run: node test/grokMcpParity.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { makeTmp } from './_tmp.mjs';
+
 
 const require = createRequire(import.meta.url);
 const { ConfigManager } = require('../out/configManager.js');
@@ -18,7 +19,7 @@ let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 
 function tmpRoot() {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'grok-parity-')));
+  return fs.realpathSync(makeTmp('grok-parity-'));
 }
 function grokNames(root) {
   const p = path.join(root, '.grok', 'config.toml');

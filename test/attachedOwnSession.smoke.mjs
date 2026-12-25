@@ -4,10 +4,11 @@
 // Run: node test/attachedOwnSession.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
 
-const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-attsess-')));
+
+const TMP = fs.realpathSync(makeTmp('autodev-attsess-'));
 process.env.HOME = TMP; process.env.USERPROFILE = TMP;
 process.env.GROK_HOME = path.join(TMP, '.grok');
 process.env.CLAUDE_CONFIG_DIR = path.join(TMP, '.claude');

@@ -15,9 +15,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { makeTmp } from './_tmp.mjs';
+
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-runner-defaults-'));
+const TMP = makeTmp('autodev-runner-defaults-');
 const HOME = path.join(TMP, 'home');
 fs.mkdirSync(HOME, { recursive: true });
 process.env.HOME = HOME;            // os.homedir() → scratch HOME (config.json lives here)

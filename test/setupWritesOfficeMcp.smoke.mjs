@@ -10,8 +10,9 @@
 // Run: node test/setupWritesOfficeMcp.smoke.mjs   (after npm run build)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { makeTmp } from './_tmp.mjs';
+
 
 const { applyWsUrl } = await import('../out/connect.js');
 
@@ -19,7 +20,7 @@ let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 
 function bind() {
-  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-setup-mcp-')));
+  const d = fs.realpathSync(makeTmp('autodev-setup-mcp-'));
   // A real bind URL: token + endpoint embedded (what the office hands out).
   applyWsUrl(d, 'wss://example.test/ws?token=agt_TESTKEY1234567890&endpoint=demo');
   return { mcp: JSON.parse(fs.readFileSync(path.join(d, '.mcp.json'), 'utf8')), root: d };

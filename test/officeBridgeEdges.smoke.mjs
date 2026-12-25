@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { makeTmp } from './_tmp.mjs';
+import { makeTmp, trackTmp } from './_tmp.mjs';
 
 
 const HOME = makeTmp('autodev-bridge-edges-');
@@ -54,7 +54,10 @@ if (process.platform !== 'win32') {
     fs.mkdirSync(localBin, { recursive: true });
     fs.symlinkSync(path.join(proj, 'node_modules', 'autodev-cli', 'bin', 'autodev.js'), path.join(localBin, 'autodev'));
     // An ancestor's node_modules/.bin (npm exec in a workspace package) too.
-    const parentBin = path.join(path.dirname(proj), path.basename(proj) + '-mono', 'node_modules', '.bin');
+    // The sibling sits next to the mkdtemp dir, so track it on its own.
+    const mono = path.join(path.dirname(proj), path.basename(proj) + '-mono');
+    trackTmp(mono);
+    const parentBin = path.join(mono, 'node_modules', '.bin');
     writeExe(path.join(parentBin, 'autodev'));
     for (const dir of [localBin, parentBin]) {
       const got = resolveOfficeBridgeLaunch({

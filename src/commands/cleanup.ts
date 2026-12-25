@@ -23,5 +23,6 @@ export function cleanupCommand(program: Command): void {
       }
       const result = runCleanup({ olderThanMs, yes: opts.yes === true });
       process.stdout.write(formatCleanupReport(result));
+      if (result.errors.length > 0) { process.exitCode = 1; }
     });
 }

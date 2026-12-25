@@ -255,25 +255,62 @@ found through `<provider>.latest`).
 
 List stale AutoDev temp directories in the system temp folder, or delete them
 with `--yes`. The default is a dry run: one line per prefix with the directory
-count and total size, then a short summary. Exit 0.
+count and total size, then a short summary. With `--yes` the table lists only
+directories that were actually removed.
 
-Only direct children of the temp directory are considered, and only names
-AutoDev itself creates (`autodev-*`, including `autodev-pr-`,
-`autodev-mcp-doctor-`, `autodev-remote-`, `autodev-harness-`, and
-`autodev-grok-`). Other names are left alone, including other users' directories
-and anything that is not a real directory. Symlinks are never followed, so a
-link that points outside the temp directory cannot delete that target. A single
-directory that is deeper or wider than the walk cap is skipped rather than
-partially removed.
+Exit 0 when the scan and any deletes succeed. Exit 1 when `--older-than` is
+not a duration, when the temp directory cannot be read, when `TMPDIR` is
+refused, or when a delete fails.
 
-A directory is removed only when it is owned by the current user and is at
-least `--older-than` old (default `24h`: `30m`, `2d`, `0s` also work). On
-Linux a directory that is the working directory of a live process, or that has
-a file or Unix socket open from one, is skipped. The check reads `/proc`
-(cwd, open files, and `net/unix` for socket paths) and compares those paths
-with the directory's canonical path, so a temp directory reached through a
-symlink is still protected. macOS and Windows have no equivalent check and
-rely on age only.
+`TMPDIR` must be an absolute path and must not be `/`, your home directory, or
+any directory that contains your home directory. A relative `TMPDIR` is refused
+before anything is listed.
+
+Only direct children of the temp directory are considered, and only the exact
+names AutoDev creates:
+
+| Name | Where it comes from |
+|---|---|
+| `autodev-pr-` + 6 letters or digits | pull-request body files |
+| `autodev-mcp-doctor-` + 6 letters or digits | `autodev mcp doctor` |
+| `autodev-remote-` + 6 letters or digits | `autodev remote run` |
+| `autodev-remote-task-` + 6 letters or digits | the desktop app, one directory per task |
+| `autodev-harness-` + 16 lowercase hex digits | harness socket directory |
+
+`mkdtemp` adds those 6 characters. Anything else is left alone, including a
+checkout named `autodev-cli`, a folder named `autodev-backup`, and names that
+only start with `autodev-`. The grok leader socket (`autodev-grok-<hash>.sock`)
+is a file, not a directory, and is not removed. Test leftovers whose names do
+not match the table (`graph-smoke-*`, `persona-smoke-*`, `grok-*`, `fixloop-*`,
+`mcp-*`, and similar) are not cleaned by this command; sweep those by hand.
+
+Symlinks are never followed. A matching symlink is left in place. A symlink
+inside a removed directory is unlinked as a link; the file it points at stays.
+Before each child is removed, the parent is stat'ed again: if its device, inode,
+or real path changed, or the real path is no longer inside the temp directory,
+the delete stops with an error. On Linux the unlink and rmdir calls use the
+directory file descriptor opened for the walk, so a parent path replaced after
+that check is not followed. On other platforms the last step is still a path
+call, so a swap after the check can be followed; the next check stops the rest
+of the delete. A same-user program can still replace a name inside a directory
+it can write, in the gap between the check and the system call; that call
+removes the name and does not follow a link. Directories another user owns,
+and directories other users can write, are skipped, and that check runs again
+during the delete. A directory that is too deep, too wide, on another device,
+owned by someone else, or outside the temp directory is skipped the same way.
+The report names that reason on the `unsafe` skip. Windows reports a synthetic
+permission mode, so the other-write check is not applied there.
+
+A directory is removed only when the current user owns it and its newest
+modification time, among the directory itself and its direct children, is at
+least `--older-than` old (default `24h`: `30m`, `2d`, `0s` also work). Files
+deeper than those two levels do not refresh the age. On Linux a directory that
+is the working directory of a live process, or that has a file or Unix socket
+open from one, is skipped. The check reads `/proc` (cwd, open files, and
+`net/unix` for socket paths) and compares those paths with the directory's
+canonical path, so a temp directory reached through a symlink is still
+protected. If `/proc` cannot be read, cleanup prints a warning and uses age
+only. macOS and Windows have no equivalent check and rely on age only.
 
 `autodev mcp doctor` checks that MCP servers start. It is a different command;
 cleanup is not part of it.

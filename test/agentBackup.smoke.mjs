@@ -8,6 +8,16 @@ import os from 'os';
 import { createRequire } from 'module';
 import { makeTmp, trackTmp } from './_tmp.mjs';
 
+// node:sqlite (and the compile cache) write into the temp directory. Point
+// both at this test's own directory before any of that loads.
+const sandbox = makeTmp('bk-sandbox-');
+const compileCache = path.join(sandbox, 'node-compile-cache');
+fs.mkdirSync(compileCache, { recursive: true });
+process.env.TMPDIR = sandbox;
+process.env.TMP = sandbox;
+process.env.TEMP = sandbox;
+process.env.NODE_COMPILE_CACHE = compileCache;
+
 const require = createRequire(import.meta.url);
 
 const { createAgentBackup, restoreAgentBackup } = require('../out/agentBackup/index.js');

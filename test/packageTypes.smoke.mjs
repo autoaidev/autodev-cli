@@ -30,6 +30,10 @@ const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
 console.log('package types smoke');
 
 const TMP = fs.realpathSync(makeTmp('autodev-pkgtypes-'));
+const compileCache = path.join(TMP, 'node-compile-cache');
+fs.mkdirSync(compileCache, { recursive: true });
+// Node's module compile cache otherwise lands in the real temp directory.
+process.env.NODE_COMPILE_CACHE = compileCache;
 try {
   fs.mkdirSync(path.join(TMP, 'node_modules'), { recursive: true });
   fs.symlinkSync(PKG_ROOT, path.join(TMP, 'node_modules', 'autodev-cli'), 'dir');
@@ -52,7 +56,18 @@ try {
   const tsc = (file, resolution, module) => spawnSync(process.execPath, [
     TSC, '--noEmit', '--strict', '--skipLibCheck', '--types', 'node', '--target', 'es2022',
     '--module', module, '--moduleResolution', resolution, '--traceResolution', file,
-  ], { cwd: TMP, encoding: 'utf8', timeout: 120_000 });
+  ], {
+    cwd: TMP,
+    encoding: 'utf8',
+    timeout: 120_000,
+    env: {
+      ...process.env,
+      NODE_COMPILE_CACHE: compileCache,
+      TMPDIR: TMP,
+      TMP: TMP,
+      TEMP: TMP,
+    },
+  });
 
   for (const [resolution, module] of [['node10', 'commonjs'], ['node16', 'node16'], ['bundler', 'esnext']]) {
     ok(`moduleResolution ${resolution}: harness, root and ./* subpath types resolve`, () => {

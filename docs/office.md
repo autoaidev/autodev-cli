@@ -142,6 +142,11 @@ You can also add tasks by hand: append `- [ ] something` under `## Todo`.
 ## Steering
 
 A steer is a message for an agent that is already working ("also update the README").
+An **instant** message uses the same frame (`event` `steer` or `instant`). The loop
+tries to inject it into the running turn. It is not a separate office task. When the
+runner cannot take it mid-turn, the cases below apply, and that includes appending the
+text under `## Todo` at the next turn boundary. File parts on the frame are saved in
+the workspace and named in the text the agent sees.
 
 - **Persistent sessions** (grok ACP, opencode ACP): the steer is written to
   `.autodev/pending-steers.jsonl` *before* it is acknowledged, and sent into the running
@@ -174,10 +179,9 @@ An office can have a **leader** character, picked when the office is created or 
 office settings. This is an office-side feature:
 
 - Messages sent to the office Room go to the leader.
-- The leader delegates with the office MCP tool `assign_task`. When the assignee finishes
-  or fails, the result is reported back to the leader automatically; `my_assigned_tasks`
-  lists delegations and their results.
-- Agents learn who the leader is from the office MCP (`whoami`, `list_agents`, `get_room`).
+- The leader delegates work to other characters. When an assignee finishes or fails, the
+  result is reported back to the leader.
+- Agents learn who the leader is from the office MCP (the `initialize` instructions, `whoami`, `list_agents`).
 
 ### `autodev office --leader` / `--no-leader`
 
@@ -259,9 +263,10 @@ when `autodev` is a real install on PATH, and
 `npx -y autodev-cli@latest connect --mcp-only`, which does not leave `autodev` on
 PATH). `connect` prints one line naming the form it wrote. The bridge:
 
-- proxies the office operator MCP (`/api/office-mcp`): `get_tasks`, `start_task`,
-  `complete_task`, `report`, `set_status`, `check_messages`, `send_message`, `list_agents`,
-  `assign_task`, `get_room`, …;
+- proxies the office operator MCP (`/api/office-mcp`) and passes its tool list through
+  unchanged (`whoami`, `get_tasks`, `start_task`, `complete_task`, `report_activity`,
+  `set_status`, `check_messages`, `send_message`, `get_events`, `create_choice_request`,
+  `get_choice_answer` and the rest the office offers);
 - adds `wait_for_events` (long-poll for steers, messages and tasks; 25 seconds by default,
   55 at most; see [below](#hearing-from-the-office-in-an-idle-session)), `ask_user` (ask the human a question or a multi-step wizard and block for the
   answer), and the project-graph `graph_*` tools;

@@ -85,6 +85,18 @@ only when `fallbackProviderEnabled` is `true`) and puts the task back to todo, o
 until the reported reset time plus 15 minutes (5 minutes if no reset time is given). The
 main provider is restored at the next task boundary.
 
+## Provider outages
+
+A down provider is not a rate limit and not a failed task. HTTP 5xx (including 503
+Service Unavailable), "overloaded", bad gateway, connection errors and a non-auth 429
+keep the task `[~]`. The loop waits and probes again. The wait starts at 5 seconds and
+doubles up to a 5-minute cap. It keeps doing that until the provider answers, or until
+`providerOutageMaxMinutes` (default `360`, six hours) passes. Only then the task moves
+to `## Failed` with reason `provider_unavailable`. Outage waits do not spend
+`maxProviderRetries`. Sign-in failures stay on the reauth path and are not retried as
+outages. A task failed this way can be put back on the queue within 24 hours once the
+provider is back.
+
 ## Hook events
 
 Every provider ends up writing tool activity to `<workspace>/.autodev/hooks-events.jsonl`,
@@ -236,3 +248,10 @@ An in-process fake agent with no binary and no login. It understands a few comma
 (hello, list, read, write, bash, todo, complete, lifecycle), emits deterministic hook
 events, and stores sessions in `.autodev/dummy/sessions/`. It is hidden from
 `autodev providers` unless you pass `--all`.
+
+## Codex
+
+There is no Codex runner. `-p` accepts only the ids in the table at the top of this
+page, and `autodev providers` does not list Codex. A provider id that merely starts
+with `codex` is labeled "Codex" in an outage message; that does not launch the Codex
+CLI, and there is no `codexModel` setting. Use Claude, Grok, OpenCode or Copilot.

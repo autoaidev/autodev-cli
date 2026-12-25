@@ -44,7 +44,6 @@
 // ---------------------------------------------------------------------------
 
 import { spawn } from 'child_process';
-import { createRequire } from 'module';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -101,15 +100,21 @@ interface NodeEngine {
   minNodeFromEngines: (enginesNode: string | undefined) => string;
 }
 
-function nodeEngine(): NodeEngine {
-  return createRequire(__filename)(path.join(__dirname, '..', 'bin', 'node-engine.js')) as NodeEngine;
-}
+// Static require so esbuild inlines the helper. The VS Code extension bundles
+// `autodev-cli/mcp-doctor`; a path computed from __dirname is not in that
+// bundle, and the doctor then throws "Cannot find module …/bin/node-engine.js"
+// on every run that sees `node` on PATH.
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const nodeEngine = require('../bin/node-engine.js') as NodeEngine;
 
 /** Full floor from `engines.node`, e.g. `22.12`. */
 function minimumNode(): string {
   try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')) as { engines?: { node?: string } };
-    return nodeEngine().minNodeFromEngines(pkg.engines?.node);
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')) as { name?: string; engines?: { node?: string } };
+    // Bundled, __dirname is the bundle file. A neighbouring package.json is
+    // not this CLI. Keep MIN_NODE unless the file is autodev-cli itself.
+    if (pkg.name !== 'autodev-cli') return MIN_NODE;
+    return nodeEngine.minNodeFromEngines(pkg.engines?.node);
   } catch {
     return MIN_NODE;
   }
@@ -764,7 +769,7 @@ async function check(ctx: Ctx, opts: DoctorOptions): Promise<DoctorReport> {
   const minNode = minimumNode();
   if (needsNode && !nodePath) {
     findings.push({ status: 'error', reason: 'Node.js (`node`) is not on PATH, so the npx/node MCP servers here can\'t start.', fix: `Install Node.js ${minNode} or newer (it includes npx), then restart the editor.` });
-  } else if (needsNode && nodeVersion && nodeEngine().nodeIsOlderThan(nodeVersion, minNode)) {
+  } else if (needsNode && nodeVersion && nodeEngine.nodeIsOlderThan(nodeVersion, minNode)) {
     findings.push({ status: 'error', reason: `Node.js ${nodeVersion} on PATH is too old (AutoDev needs ${minNode} or newer).`, fix: `Install Node.js ${minNode} or newer, then restart the editor.` });
   }
   if (mine.some((c) => !!c.l.npx) && !npxPath && nodePath) {

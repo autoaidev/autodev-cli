@@ -7,7 +7,6 @@
 // Run: node test/nodeEngine.smoke.mjs   (after npm run build, for --version)
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +16,7 @@ import {
   minimumNode,
   nodeTooOldMessage,
 } from '../bin/node-engine.js';
+import { makeTmp } from './_tmp.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PKG = path.join(HERE, '..');
@@ -37,6 +37,18 @@ ok('domutils override is nested under htmlparser2, not global', () => {
   assert.equal(pkg.overrides?.htmlparser2?.domutils, '^4.1.0');
   assert.equal(pkg.overrides?.domutils, undefined);
   assert.equal(Object.prototype.hasOwnProperty.call(pkg.overrides, 'domutils'), false);
+});
+
+ok('mailparser is bundled so the patched tree ships in the published tarball', () => {
+  assert.deepEqual(pkg.bundleDependencies, ['mailparser']);
+});
+
+ok('cli and the doctor load the Node helper with a static require', () => {
+  for (const rel of ['out/cli.js', 'out/mcpDoctor.js']) {
+    const js = fs.readFileSync(path.join(PKG, rel), 'utf8');
+    assert.match(js, /require\(["']\.\.\/bin\/node-engine\.js["']\)/, rel);
+    assert.doesNotMatch(js, /path\.join\(__dirname,\s*["']\.\.["'],\s*["']bin["'],\s*["']node-engine\.js["']\)/, rel);
+  }
 });
 
 ok('version compare: 22.11 is too old, 22.12 and newer are not', () => {
@@ -85,7 +97,7 @@ ok('mailparser is not a top-level import of the email poller', () => {
 });
 
 function spawnVersion(nodeVersion, entry = 'bin/autodev.js') {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-node-floor-'));
+  const dir = makeTmp('autodev-node-floor-');
   const preload = path.join(dir, 'preload.cjs');
   fs.writeFileSync(preload, `'use strict';
 Object.defineProperty(process.versions, 'node', {

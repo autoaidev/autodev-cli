@@ -45,6 +45,10 @@ function minimumNode() {
   try {
     const pkgPath = path.join(__dirname, '..', 'package.json');
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    // A bundle's __dirname is the bundle file, so ../package.json can be some
+    // other package (the extension's, for example). Only this package's
+    // engines field is the floor. Anything else keeps the known floor.
+    if (!pkg || pkg.name !== 'autodev-cli') return '22.12';
     return minNodeFromEngines(pkg.engines && pkg.engines.node);
   } catch {
     return '22.12';

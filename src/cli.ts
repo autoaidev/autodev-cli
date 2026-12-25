@@ -1,4 +1,3 @@
-import { createRequire } from 'module';
 import * as path from 'path';
 import { Command } from 'commander';
 import { startCommand }  from './commands/start';
@@ -35,9 +34,11 @@ import { log } from './logger';
 // bin/autodev.js checks first, before this file is loaded. This covers
 // `node out/cli.js`, which never goes through the bin. The mail parser is
 // not loaded yet (it is required only when an email is parsed).
-const { enforceSupportedNode } = createRequire(__filename)(
-  path.join(__dirname, '..', 'bin', 'node-engine.js'),
-) as { enforceSupportedNode: () => void };
+// A static require, not a path built at runtime: esbuild follows this when
+// the VS Code extension bundles CLI modules. A path.join(__dirname, …) is
+// invisible to the bundler.
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { enforceSupportedNode } = require('../bin/node-engine.js') as { enforceSupportedNode: () => void };
 enforceSupportedNode();
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires

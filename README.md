@@ -15,8 +15,13 @@ npm i -g autodev-cli
 autodev --version
 ```
 
-Requires Node.js 22.12 or newer. Provider CLIs are **not** bundled: install and log in to the one you
-plan to use (`claude`, `grok`, `opencode` or `copilot`). Check what this machine has:
+Requires **Node.js 22.12** or newer. The HTML mail parser depends on domutils 4, which
+is ESM-only from that version. The published package bundles that parser and points it
+at domutils 4, so a global or `npx` install does not fetch the older copy.
+
+Provider CLIs are **not** bundled: install and log in to the one you
+plan to use (`claude`, `grok`, `opencode` or `copilot`). There is no Codex runner.
+Check what this machine has:
 
 ```bash
 autodev providers
@@ -47,6 +52,13 @@ autodev start --once        # exit when the list is empty
 
 The loop sends one task at a time to the provider and waits for it to change the task to
 `- [x]`, then moves on. Ctrl+C stops it. `autodev status` shows progress.
+
+```bash
+autodev sessions --all          # sessions on this machine, every workspace
+autodev session-show <id>       # one transcript
+autodev cleanup                 # stale temp directories (dry run; --yes deletes)
+autodev mcp doctor              # will this folder's MCP servers start?
+```
 
 ## Quick start: a whole office
 
@@ -83,6 +95,9 @@ autodev models                                   # model ids per family
 | [docs/mcp.md](https://github.com/autoaidev/autodev-cli/blob/main/docs/mcp.md) | MCP servers: `.mcp.json`, enable/disable, sync to every provider, `autodev mcp` |
 | [docs/office.md](https://github.com/autoaidev/autodev-cli/blob/main/docs/office.md) | Pixel Office: login, `autodev office`, tasks, steering, leader, MCP-only agents |
 | [docs/architecture.md](https://github.com/autoaidev/autodev-cli/blob/main/docs/architecture.md) | Source map: task loop, providers, hook events, how the extension and app use the CLI |
+| [docs/HARNESS-API.md](https://github.com/autoaidev/autodev-cli/blob/main/docs/HARNESS-API.md) | Local harness API: submit, cancel, steer, events (`autodev harness`) |
+| [docs/remote.md](https://github.com/autoaidev/autodev-cli/blob/main/docs/remote.md) | One task on a cloud VM, pull request opened as you (`autodev remote run`) |
+| [docs/pr-mode.md](https://github.com/autoaidev/autodev-cli/blob/main/docs/pr-mode.md) | Local PR flow: prepare, publish, status (`autodev pr`) |
 
 ## Develop
 

@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const TESTS = [
+  "test/commandsDocs.smoke.mjs",
   "test/smoke.mjs",
   "test/cleanup.smoke.mjs",
   "test/liveNarration.smoke.mjs",

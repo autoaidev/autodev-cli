@@ -790,7 +790,7 @@ Read stderr, or redirect it to a file, so a chatty provider cannot fill the pipe
 
 ## 10. Kill switch and limitations
 
-**Kill switch.** Set `AUTODEV_HARNESS_ENGINE=0` (or `false`, `off`, `no`) to run the loop without the harness engine. The loop then behaves as it did before the harness existed: no task registry, no event stream, no task id write-back to `TODO.md` and no `## Failed` section. `harness serve` still starts, but every task and event endpoint answers 503 because there is no engine to attach to. Use this only to rule the harness out when you debug the loop. It does not turn off the root lock; `AUTODEV_ROOT_LOCK=0` does that for `autodev start` (see §11).
+**Kill switch.** Set `AUTODEV_HARNESS_ENGINE=0` (or `false`, `off`, `no`) to run the loop without the harness engine. The loop then behaves as it did before the harness existed: no task registry, no event stream, and no task id write-back to `TODO.md`. A blocked task stays `[~]` instead of moving to `## Failed`. `reauth_required` stays `[~]` even with the engine on: an expired token is not a task failure. A PR-mode prepare that cannot create its branch still moves the task to `## Failed` with reason `pr prepare failed`. `harness serve` still starts, but every task and event endpoint answers 503 because there is no engine to attach to. Use this only to rule the harness out when you debug the loop. It does not turn off the root lock; `AUTODEV_ROOT_LOCK=0` does that for `autodev start` (see §11).
 
 **Limitations.**
 

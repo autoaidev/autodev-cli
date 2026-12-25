@@ -94,6 +94,30 @@ You can't `mcp add` a server under a built-in name (the four core names, `pixel-
 any entry tagged `builtin`): the command exits 1, because the sync would drop or overwrite
 such an entry.
 
+### Tools on the office bridge
+
+`autodev mcp-operate` is the `pixel-office` server. It proxies the office operator MCP
+and adds tools of its own. Outbound text is passed through `redactSecrets` before it
+leaves the machine.
+
+The office owns these tools. The bridge proxies them: `whoami`, `get_tasks`,
+`start_task`, `complete_task`, `update_task`, `create_task`, `check_messages`,
+`send_message`, `set_status`, `get_events`, `get_office`, `get_agents`,
+`create_choice_request` and `get_choice_answer`.
+
+The bridge adds these itself:
+
+| Tool | What it does |
+|---|---|
+| `wait_for_events` | Block until office activity arrives (steers, messages, tasks, status). `timeout_seconds` defaults to 25 and caps at 55. Buffered events return immediately. On a client that can run MCP calls as background tasks, the office's own `wait_for_events` is used instead and the call is proxied |
+| `ask_user` | Ask the user a question, or a multi-step wizard (`title` plus `steps`), and block for the answer. Options are strings or `{label, description}`. `allow_other` allows free text. `multi_select` allows several choices. If the result says "Still waiting…", call `ask_user` again with the same `request_id`. Handled on the bridge; the office stores the question |
+| `graph_add_node`, `graph_add_edge`, `graph_query`, `graph_map`, `graph_search`, `graph_neighbors`, `graph_toc`, `graph_rollup`, `graph_pin`, `graph_supersede`, `graph_stats` | The project graph under `.autodev/graph/`. Structured facts shared across sessions, separate from prose memory. Handled on the bridge, not proxied |
+
+`ask_user` with `steps` is the launch-style wizard: each step has its own question and
+options, and the office chat collects the answers. See
+[office.md](office.md#mcp-only-agents) for how a chat client becomes the character.
+`autodev mcp doctor` (below) checks that the server entries themselves can start.
+
 ## Enabling and disabling
 
 - **User servers:** `autodev mcp disable <name>` moves the entry, credentials included, to

@@ -65,6 +65,19 @@ default (below) reads it. Don't delete `_explicit`.
 
 `0` disables an `…EveryNTasks` action.
 
+### Workspace layout
+
+| Key | Default | Meaning |
+|---|---|---|
+| `gitIgnoreMode` | `gitignore` | Where AutoDev's ignore entries go. `gitignore` appends them to `.gitignore`. `exclude` writes `.git/info/exclude` (an attached folder). `off` writes no ignore file |
+| `attachedFolder` | `false` | This workspace is the user's own project an office character was attached to. AutoDev keeps what it writes under `.autodev/` and does not edit tracked files. Set by the desktop app and `autodev office` |
+
+### Hook delivery
+
+| Key | Default | Meaning |
+|---|---|---|
+| `hookForwarder` | `poll` | How hook events reach the office. `poll` tails `.autodev/hooks-events.jsonl` every 10 seconds. `bus` forwards each line as the harness [HookBus](architecture.md#hook-events) records it |
+
 ### Provider and model
 
 | Key | Default | Meaning |

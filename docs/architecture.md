@@ -23,13 +23,14 @@ Both share the provider layer, settings, the MCP fan-out and the office wiring.
 |---|---|
 | `bin/autodev.js` | Launch shim. Exits 1 unless `out/cli.js` exists, so run `npm run build` when working from source |
 | `src/cli.ts` | Builds the commander program: the top-level connect + init + launch action and all subcommands |
-| `src/commands/` | One file per command: `init`, `start`, `up` (+ `launch`), `connect`, `config`, `status`, `sessions` (+ `session-show`), `resume`, `export`, `import`, `mcpOperate`, `office`, `login`, `providers` (+ `defaults`), `models`, `mcp`, `deprovision`, `tailOutput`, and the hidden `killTree`, `leaderStop`, `grokKeepalive` |
+| `bin/node-engine.js` | Refuses to start when Node is older than 22.12 (domutils 4, used by the mail parser, is ESM-only) |
+| `src/commands/` | One file per command: `init`, `start`, `up` (+ `launch`), `connect`, `config`, `hooks`, `status`, `sessions` (+ `session-show`), `resume`, `export`, `import`, `mcpOperate`, `office`, `login`, `providers` (+ `defaults`), `models`, `mcp`, `deprovision`, `tailOutput`, `cleanup`, `harness` (+ `harnessClient`), `pr`, `remote` (+ `logout`), and the hidden `killTree`, `leaderStop`, `grokKeepalive` |
 | `src/sdk/index.ts` | Programmatic entry: `AutoDev.loop.start({cwd, provider, once, log})` with Node adapters |
 | `src/core/adapters.ts` | `IFileWatcher` / `IProcessLauncher` interfaces and their Node implementations; the VS Code extension supplies its own |
 
 ## The task loop
 
-`src/taskLoop.ts` (~4.1k lines) is the engine. One iteration of `_runLoop`:
+`src/taskLoop.ts` is the engine. One iteration of `_runLoop`:
 
 1. **Housekeeping.** Restore the main provider after a rate-limit fallback; drain buffered
    steers into `TODO.md`; replay durable steers from `.autodev/pending-steers.jsonl`.
@@ -49,7 +50,18 @@ Both share the provider layer, settings, the MCP fan-out and the office wiring.
 6. **Wait.** `_waitForTaskCompletion` watches `TODO.md` for the task to become `[x]` and
    scans output for rate-limit, context-length and auth errors. When the provider exits,
    `cliExit.ts` decides between done, retry with backoff, rate-limit pause, give up, or a
-   reminder turn. No `TODO.md` change for `taskTimeoutMinutes` is a timeout.
+   reminder turn. No `TODO.md` change for `taskTimeoutMinutes` is a timeout. A provider
+   outage (HTTP 5xx, including 503, plus overloaded, gateway and connection errors) is
+   not one of those retries: `src/core/providerOutage.ts` keeps the task `[~]` and waits,
+   backing off from 5 seconds up to 5 minutes, until the provider answers or
+   `providerOutageMaxMinutes` (default 6 hours) passes. Past that ceiling, and for other
+   hard failures (retries exhausted, stranded, no progress), `moveTaskToFailed` in
+   `src/todo.ts` moves the line to a `## Failed` section as
+   `- [x] <date> [id] text (failed: <reason>)`, so a restart does not pick it up again.
+   A cancelled task stays where it is, rewritten as `- [x] … (cancelled)`.
+   `AUTODEV_HARNESS_ENGINE=0` turns those loop moves off (a blocked task stays `[~]`).
+   A PR-mode prepare that cannot create its branch still moves the task to `## Failed`
+   with reason `pr prepare failed`.
 7. **Verify** (optional). With a `CONTROL.md` `verify` command: run it, keep the change on
    green, send a fix turn on red, reset to the pre-task commit when the budget runs out.
 8. **Report and repeat.** Send `task_done` with the output and run due periodic actions
@@ -113,11 +125,32 @@ Tool activity from every provider ends up in `<workspace>/.autodev/hooks-events.
 maps every source onto one schema: `hook_event_name`, `event_type`, `provider`,
 `tool_name`, `tool_input`, `tool_output`, `success`, `session_id`, `message`, `timestamp`.
 
-Every 10 seconds the loop reads new lines (starting from the file size at startup, so a
-restart doesn't replay), drops duplicates seen in the last 30 seconds, redacts secrets
-(`src/core/redactSecrets.ts`), and sends `hook_event` frames over the WebSocket. The loop
-claims `.autodev/hook-forwarder.lock` so a co-located `mcp-operate` bridge doesn't forward
-the same events again.
+In-process writers go through `src/core/hookBus.ts` (`HookBus`). It redacts, stamps the
+harness task on the line, assigns a sequence number, appends one JSON line, and fans the
+event out to subscribers (the harness event stream, and the office forwarder when
+`hookForwarder` is `bus`). Hook scripts that run in another process still only append to
+the file; the bus tails that file from EOF and skips lines it wrote itself.
+
+Every 10 seconds the default `poll` forwarder reads new lines (starting from the file
+size at startup, so a restart doesn't replay), drops duplicates seen in the last 30
+seconds, redacts secrets (`src/core/redactSecrets.ts`), and sends `hook_event` frames
+over the WebSocket. The loop claims `.autodev/hook-forwarder.lock` so a co-located
+`mcp-operate` bridge doesn't forward the same events again. `redactSecrets` also runs on
+office-bound text from the bridge (tool output, narration, task results).
+
+## Harness, cleanup and remote runs
+
+`src/harness/` is the local control API used by `autodev harness serve` (HTTP + SSE on
+127.0.0.1, or a unix socket) and `autodev harness stdio` (JSON-RPC). Client subcommands
+in `src/commands/harnessClient.ts` submit, cancel, steer, answer and watch tasks. Cancel
+stops a queued or running task and leaves the loop running. The contract is
+[HARNESS-API.md](HARNESS-API.md).
+
+`src/cleanup.ts` (`autodev cleanup`) lists AutoDev temp directories and deletes them only
+with `--yes`. `src/remote/` (`autodev remote run`, and `autodev start --remote`) runs one
+task on a cloud VM and opens a pull request. `src/commands/pr.ts` is the local PR flow
+(prepare, publish, status). `autodev office <slug>` is the launch that binds a workspace
+per character and starts a loop for each; the leader step runs before the first spawn.
 
 ## Office connection
 
@@ -132,7 +165,7 @@ the same events again.
   `src/core/userConfig.ts`: `autodev office` / `login`, the office root and the preflight.
 - `src/pendingSteers.ts`, `src/presenceGuard.ts`, `src/core/stopMarker.ts`: durable steers,
   the duplicate-loop guard, the "stay stopped" marker.
-- `src/commands/mcpOperate.ts` (~1.7k lines): the operator MCP bridge (proxy,
+- `src/commands/mcpOperate.ts`: the operator MCP bridge (proxy,
   `wait_for_events`, `ask_user`, `graph_*`, activity forwarding, presence, single-instance
   lock). `src/officeSocket.ts` is its presence socket.
 
@@ -165,8 +198,9 @@ the same events again.
 
 ## How the other AutoDev apps use the CLI
 
-`package.json` exports `.` → `out/cli.js` and `./*` → `out/*.js`, so any compiled module
-can be imported as `autodev-cli/<path>`.
+`package.json` exports `.` → `out/index.js` (the library entry, not the CLI) and `./*` →
+`out/*.js`, so any compiled module can be imported as `autodev-cli/<path>`. The `autodev`
+bin is `bin/autodev.js`, which loads `out/cli.js`.
 
 - **VS Code extension: in process.** It depends on `autodev-cli` (a local `file:` link at
   build time), maps `autodev-cli/*` to `out/*`, and bundles it with esbuild. It imports the
@@ -189,14 +223,20 @@ Keep the `--json` shapes of those commands stable; the app parses them.
 
 ```bash
 npm install
-npm run build     # tsc -p ./ → out/
-npm run dev       # tsc --watch
-npm test          # chained Node smoke tests (test/*.smoke.mjs)
+npm run build           # tsc -p ./ → out/, then the skill generator
+npm run docs:commands   # regenerate docs/commands.md from autodev --help
+npm run dev             # tsc --watch
+npm test                # chained Node smoke tests (test/*.smoke.mjs)
 ```
 
 Each smoke test runs on its own: `node test/<name>.smoke.mjs`. Most import from `out/`, so
-build first. A few smoke tests exist but aren't in the `npm test` chain in
-`package.json`.
+build first. `test/commandsDocs.smoke.mjs` fails when a command or option from the live
+CLI is missing in `docs/commands.md`.
+
+`prepack` runs `scripts/patch-bundled-domutils.mjs`, which rewrites the bundled
+htmlparser2 dependency onto domutils `^4.1.0`. npm overrides apply only in this
+repository; a global or npx install would otherwise fetch domutils 3, which is not the
+ESM build Node 22.12 loads. `postpack` restores the file.
 
 ## Gotchas
 

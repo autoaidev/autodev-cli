@@ -60,6 +60,7 @@
   "scripts": {
     "gen:gimp": "node scripts/gen-gimp-plugin-source.mjs",
     "gen:skill": "node scripts/gen-autodev-skill.mjs",
+    "docs:commands": "node scripts/gen-commands-md.mjs",
     "prebuild": "node scripts/gen-gimp-plugin-source.mjs",
     "build": "tsc -p ./ && node scripts/gen-autodev-skill.mjs",
     "dev": "tsc -p ./ --watch",

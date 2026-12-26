@@ -590,6 +590,10 @@ export class TaskLoopRunner implements LoopControl {
   private _taskCompletionAbort: (() => void) | null = null;
   private _retryScheduler = new RetryScheduler();
   private _resumeResolve: (() => void) | null = null;
+  /** Referenced interval for a pause that has no resume timer. A pending promise
+   *  does not keep the process alive, and the login watcher is absent for providers
+   *  whose sign-in is not a file. Cleared when the pause ends. */
+  private _pauseHold: ReturnType<typeof setInterval> | null = null;
   /** Resolves the idle no-task sleep early when a poller appends a new task. */
   private _idleSleepWake: (() => void) | null = null;
   private _resumeAt: Date | undefined;
@@ -5383,7 +5387,8 @@ export class TaskLoopRunner implements LoopControl {
       // Written a moment ago: the login command may not be finished yet.
       if (now?.present && now.writtenAt !== before.writtenAt && Date.now() - now.writtenAt > 1500) { this._loginRestored(family, 'signed in on this computer'); }
     }, 2000);
-    timer.unref?.();
+    // Stay referenced. unref() dropped the only handle on a reauth pause, so the
+    // process exited 0 while the log still said it was waiting to sign in.
     return () => clearInterval(timer);
   }
 
@@ -5397,6 +5402,10 @@ export class TaskLoopRunner implements LoopControl {
     this.retry();
   }
 
+  private _clearPauseHold(): void {
+    if (this._pauseHold) { clearInterval(this._pauseHold); this._pauseHold = null; }
+  }
+
   /**
    * Suspend the loop in 'paused' state.
    * Resolves when retry() is called or (optionally) the timer fires.
@@ -5404,13 +5413,21 @@ export class TaskLoopRunner implements LoopControl {
    */
   private _pauseLoop(resumeAfterMs?: number): Promise<void> {
     this._setState('paused');
+    this._clearPauseHold();
     return new Promise<void>(resolve => {
-      this._resumeResolve = resolve;
+      this._resumeResolve = () => {
+        this._clearPauseHold();
+        resolve();
+      };
       if (resumeAfterMs !== undefined && resumeAfterMs > 0) {
         this._retryScheduler.schedule(resumeAfterMs, () => {
           this._cb?.log('Rate limit timer expired — resuming loop automatically');
           this.retry();
         });
+      } else {
+        // No resume timer. The login watcher does not run for every provider
+        // (and used to be unref'd), so this interval is what keeps Node up.
+        this._pauseHold = setInterval(() => { /* hold the event loop while paused */ }, 60_000);
       }
     });
   }

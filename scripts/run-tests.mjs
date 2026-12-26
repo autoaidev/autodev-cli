@@ -88,6 +88,7 @@ export const TESTS = [
   "test/retryBackoff.smoke.mjs",
   "test/providerOutage.smoke.mjs",
   "test/providerLogin.smoke.mjs",
+  "test/reauthPauseHold.smoke.mjs",
   "test/programMdFallback.smoke.mjs",
   "test/grokAuthClassify.smoke.mjs",
   "test/grokEvents.smoke.mjs",

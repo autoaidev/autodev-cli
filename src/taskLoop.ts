@@ -5402,15 +5402,15 @@ export class TaskLoopRunner implements LoopControl {
     this.retry();
   }
 
+  private _clearPauseHold(): void {
+    if (this._pauseHold) { clearInterval(this._pauseHold); this._pauseHold = null; }
+  }
+
   /**
    * Suspend the loop in 'paused' state.
    * Resolves when retry() is called or (optionally) the timer fires.
    * MUST be called only from _runLoop.
    */
-  private _clearPauseHold(): void {
-    if (this._pauseHold) { clearInterval(this._pauseHold); this._pauseHold = null; }
-  }
-
   private _pauseLoop(resumeAfterMs?: number): Promise<void> {
     this._setState('paused');
     this._clearPauseHold();

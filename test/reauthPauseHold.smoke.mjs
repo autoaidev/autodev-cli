@@ -28,8 +28,8 @@ function timeoutCount() {
 
 await ok('a pause with no resume timer holds a referenced timer, and retry clears it', async () => {
   const loop = new TaskLoopRunner();
-  const stop = loop._watchLogin('opencode');
   const before = timeoutCount();
+  const stop = loop._watchLogin('opencode');
   assert.equal(timeoutCount(), before, 'opencode has no login file to watch');
   const pending = loop._pauseLoop();
   assert.ok(timeoutCount() > before, 'the pause itself must hold the event loop');
@@ -68,6 +68,9 @@ await ok('a visible login watcher stays referenced', () => {
 });
 
 await ok('the process stays alive through a pause and exits once it resumes', async () => {
+  // The only other handle is an unref'd timer that resumes the pause, so the
+  // pause hold alone must keep the child up until then. Without it, Node exits 0
+  // while still paused and "resumed" is never printed.
   const childPath = path.join(HOME, 'hold.cjs');
   const taskLoop = path.join(process.cwd(), 'out', 'taskLoop.js');
   fs.writeFileSync(childPath, `
@@ -75,19 +78,22 @@ await ok('the process stays alive through a pause and exits once it resumes', as
     const loop = new TaskLoopRunner();
     const stop = loop._watchLogin('copilot');
     const pending = loop._pauseLoop();
-    setTimeout(() => { loop.retry(); stop(); }, 800);
-    pending.then(() => { /* hold is gone; nothing else should keep us up */ });
+    process.stdout.write('paused\\n');
+    setTimeout(() => { loop.retry(); stop(); }, 1000).unref();
+    pending.then(() => { process.stdout.write('resumed\\n'); });
   `);
   const child = spawn(process.execPath, [childPath], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
   let err = '';
+  child.stdout.on('data', (d) => { out += d; });
   child.stderr.on('data', (d) => { err += d; });
-  await sleep(300);
-  assert.equal(child.exitCode, null, `exited early: ${err}`);
   const code = await new Promise((resolve) => {
-    const t = setTimeout(() => { child.kill('SIGKILL'); resolve('timeout'); }, 4000);
+    const t = setTimeout(() => { child.kill('SIGKILL'); resolve('timeout'); }, 60_000);
     child.on('exit', (c) => { clearTimeout(t); resolve(c); });
   });
   assert.equal(code, 0, `expected a clean exit after resume, got ${code}: ${err}`);
+  assert.match(out, /paused\n/, `never paused: ${out}${err}`);
+  assert.match(out, /resumed\n/, `exited while still paused: ${out}${err}`);
 });
 
 console.log(`reauth pause hold: ${n} ok`);

@@ -55,12 +55,12 @@ import { CANCELLED_EXIT_CODE, cancelBudget, cancelGraceMs, waitUntil } from '../
 import { classifyGrokTurn, GROK_AUTH_MARKERS, GROK_REAUTH_MESSAGE, isGrokAuthFailure } from './authClassify';
 import { scanGrokTurnEnd, scanGrokFirstToken, scanGrokTurnStart, grokLoopForwardHooks } from '../../core/grokEvents';
 import { newestGrokSessionDir, grokSessionDirFor, getGrokLatestSessionId } from './sessions';
-import { redactSecrets, redactDeep } from '../../core/redactSecrets';
+import { redactSecrets, redactDeep, redactThenTruncate } from '../../core/redactSecrets';
 import { GrokAcpSession } from './GrokAcpSession';
 import { AcpSession } from '../acp/AcpSession';
 import type { AcpHostHooks } from './GrokAcpSession';
 import type { ProviderId } from '../../providers';
-import { leaderModeEnabled, ensureLeader, stopLeader, stopLeaderGraceful, readLeaderInfo, isPidAlive, leaderSocketPath, leaderRetryDelayMs } from './leader';
+import { leaderModeEnabled, ensureLeader, stopLeader, stopLeaderGraceful, killLeaderClients, readLeaderInfo, isPidAlive, leaderSocketPath, leaderRetryDelayMs } from './leader';
 import type { LeaderFailureKind } from './leader';
 import { grokSpawnEnv, applyGrokTracePolicyToProcess, GROK_TRACE_ENV } from './tracePolicy';
 import { currentRecycleLimits, decideRecycle, decideHardCap, processTreeMem, listProcsLinux, selectStrayLeaderClients } from './recycle';
@@ -2141,7 +2141,7 @@ function makeAcpHooks(root: string, log: (msg: string) => void): AcpHostHooks {
       // Office memory signal: at most once a minute (and on every turn end) carry
       // the backend's RSS on the event as `usage.rssMb` (+ the recycle limit), so
       // the office status line can show "RAM 1.2 GB" per agent.
-      const mem = backendMemoryUsage(root, name === 'Stop' || name === 'StopFailure');
+      const mem = backendMemoryUsage(root, name === 'Stop' || name === 'StopFailure', log);
       if (mem) { extra = { ...extra, usage: { ...(extra['usage'] as Record<string, unknown> | undefined ?? {}), ...mem } }; }
       if ((name === 'Notification' || name === 'AgentThought') && typeof extra['message'] === 'string') {
         // AgentThought (opt-in reasoning) gets the same redaction; its cap is the
@@ -2311,8 +2311,12 @@ function recoverLeaderPoison(root: string, providerId: GrokPersistentProviderId,
 const _backendStats = new Map<string, { key: string; bornAt: number; turns: number }>();
 /** Roots with a pending explicit restart (office restart_agent / `/restart`). */
 const _recycleRequested = new Set<string>();
-/** Last memory reading per root: RSS+swap total (`mb`) and the swap part. */
-const _lastRss = new Map<string, { at: number; mb: number | null; swapMb?: number }>();
+/** Last memory reading per root: grok's own RSS+swap (`mb`, what the limits
+ *  compare), the whole counted tree (`totalMb`), the swap part and the rest of
+ *  the tree (`childrenMb`: MCP servers, tool commands). */
+const _lastRss = new Map<string, { at: number; mb: number | null; totalMb?: number; swapMb?: number; childrenMb?: number }>();
+/** Detached (own-session) descendants already reported per root — logged once. */
+const _detachedLogged = new Map<string, Set<number>>();
 const RSS_SIGNAL_EVERY_MS = 60_000;
 
 interface BackendIdentity { key: string; pids: Array<number | undefined>; bornAt: number; leader: boolean }
@@ -2336,30 +2340,50 @@ function backendIdentity(root: string): BackendIdentity | null {
   return null;
 }
 
-/** Backend tree memory, RSS + swap, MB (cached `maxAgeMs`). */
-function backendRssMb(root: string, id: BackendIdentity, maxAgeMs: number): number | null {
+/** Memory of grok's OWN processes in the backend tree, RSS + swap, MB (cached
+ *  `maxAgeMs`). Children grok started (MCP servers, tool commands) are measured
+ *  too but kept apart: they are not what a recycle can shrink. */
+function backendRssMb(root: string, id: BackendIdentity, maxAgeMs: number, log?: (msg: string) => void): number | null {
   const now = Date.now();
   const c = _lastRss.get(root);
   if (c && now - c.at < maxAgeMs) { return c.mb; }
   const m = processTreeMem(id.pids);
-  _lastRss.set(root, { at: now, mb: m ? m.totalMb : null, swapMb: m ? m.swapMb : undefined });
-  return m ? m.totalMb : null;
+  _lastRss.set(root, m
+    ? { at: now, mb: m.grokMb, totalMb: m.totalMb, swapMb: m.swapMb, childrenMb: m.childrenMb }
+    : { at: now, mb: null });
+  if (m && m.detachedPids.length) { noteDetached(root, m.detachedPids, log); }
+  return m ? m.grokMb : null;
 }
 
-/** `{ rssMb, swapMb, rssLimitMb }` for the office status line, at most once a
- *  minute (or `force`, at a turn end); null when not due / not measurable.
- *  `rssMb` is RSS + swap (what the limit is compared to); `swapMb` the swap part. */
-function backendMemoryUsage(root: string, force: boolean): Record<string, number> | null {
+/** Log (once per pid) the detached processes the agent left running under grok. */
+function noteDetached(root: string, pids: number[], log?: (msg: string) => void): void {
+  if (!log) { return; }
+  let seen = _detachedLogged.get(root);
+  if (!seen) { seen = new Set(); _detachedLogged.set(root, seen); }
+  const fresh = pids.filter((p) => !seen!.has(p));
+  if (!fresh.length) { return; }
+  for (const p of fresh) { seen.add(p); }
+  const msg = `grok: ${fresh.length} detached process(es) started by the agent are still running (pids ${fresh.join(', ')}) — not counted against grok's memory limit and left running when grok is recycled`;
+  try { log(msg); } catch { /* ignore */ }
+}
+
+/** `{ rssMb, grokMb, childrenMb, swapMb, rssLimitMb }` for the office status
+ *  line, at most once a minute (or `force`, at a turn end); null when not due /
+ *  not measurable. `rssMb` is the whole counted tree, RSS + swap (kept for
+ *  older readers); `grokMb` grok's own processes (what the limits compare);
+ *  `childrenMb` the rest (MCP servers, tool commands); `swapMb` the swap part. */
+function backendMemoryUsage(root: string, force: boolean, log?: (msg: string) => void): Record<string, number> | null {
   try {
     const c = _lastRss.get(root);
     if (!force && c && Date.now() - c.at < RSS_SIGNAL_EVERY_MS) { return null; }
     const id = backendIdentity(root);
     if (!id) { return null; }
-    const mb = backendRssMb(root, id, force ? 2_000 : 0);
+    const mb = backendRssMb(root, id, force ? 2_000 : 0, log);
     if (mb === null) { return null; }
     const lim = currentRecycleLimits();
-    const out: Record<string, number> = { rssMb: Math.round(mb) };
-    const sw = _lastRss.get(root)?.swapMb;
+    const last = _lastRss.get(root);
+    const out: Record<string, number> = { rssMb: Math.round(last?.totalMb ?? mb), grokMb: Math.round(mb), childrenMb: Math.round(last?.childrenMb ?? 0) };
+    const sw = last?.swapMb;
     if (typeof sw === 'number') { out['swapMb'] = Math.round(sw); }
     if (lim.enabled && lim.maxRssMb > 0) { out['rssLimitMb'] = lim.maxRssMb; }
     if (lim.enabled && lim.hardMaxMb > 0) { out['rssHardLimitMb'] = lim.hardMaxMb; }
@@ -2384,12 +2408,13 @@ async function stopBackend(root: string, id: BackendIdentity, log: (msg: string)
     const pid = s.pid;
     // A thin leader client holds nothing: SIGKILL. The non-leader process IS the
     // backend: SIGTERM first so grok can flush its session.
+    // keepDetached: a daemon the agent detached (setsid) is left running.
     if (pid && !id.leader) {
-      await terminateProcessTree(pid, { graceMs, onEscalate: (v) => { if (v.length) { log(`grok: SIGKILLed ${v.length} process(es) still alive ${Math.round(graceMs / 1000)}s after SIGTERM (pids ${v.join(', ')})`); } } });
-    } else if (pid) { try { killProcessTree(pid); } catch { /* ignore */ } }
+      await terminateProcessTree(pid, { graceMs, keepDetached: true, onEscalate: (v) => { if (v.length) { log(`grok: SIGKILLed ${v.length} process(es) still alive ${Math.round(graceMs / 1000)}s after SIGTERM (pids ${v.join(', ')})`); } } });
+    } else if (pid) { try { killProcessTree(pid, { keepDetached: true }); } catch { /* ignore */ } }
     try { s.close(); } catch { /* ignore */ }
   }
-  if (id.leader) { try { await stopLeaderGraceful(root, log, { graceMs }); } catch { /* ignore */ } }
+  if (id.leader) { try { await stopLeaderGraceful(root, log, { graceMs, keepDetached: true }); } catch { /* ignore */ } }
 }
 
 /**
@@ -2409,13 +2434,13 @@ async function maybeRecycleBackend(root: string, log: (msg: string) => void, opt
     const limits = currentRecycleLimits();
     const busy = !!opts.busy || !!_acpSessions.get(root)?.isBusy();
     if (busy) { return false; }
-    const rssMb = (limits.enabled && limits.maxRssMb > 0) || requested ? backendRssMb(root, id, 2_000) : null;
+    const rssMb = (limits.enabled && limits.maxRssMb > 0) || requested ? backendRssMb(root, id, 2_000, log) : null;
     const verdict = opts.force
       ? { recycle: true, reason: opts.force }
       : decideRecycle({ rssMb, ageMs: Date.now() - st.bornAt, turns: st.turns, busy, requested }, limits);
     if (!verdict.recycle) { return false; }
     const what = id.leader ? 'leader backend' : 'process';
-    const mem = rssMb !== null ? `, ${Math.round(rssMb)} MB RSS+swap` : '';
+    const mem = rssMb !== null ? `, grok ${Math.round(rssMb)} MB RSS+swap` : '';
     const turns = st.turns;
     _recycleRequested.delete(root);
     await stopBackend(root, id, log);
@@ -2491,7 +2516,7 @@ function startHardCapMonitor(root: string, log: (msg: string) => void): () => vo
       if (!limits.enabled || !(limits.hardMaxMb > 0)) { return; }
       const id = backendIdentity(root);
       if (!id) { return; }
-      const mb = backendRssMb(root, id, 0);
+      const mb = backendRssMb(root, id, 0, log);
       let first = _hardCapFirst.get(root);
       if (!first || first.key !== id.key) {
         // Only a process the hard cap itself just restarted can be paused: an
@@ -2538,6 +2563,73 @@ export function __grokRecycleStateForTest(root: string): { turns: number; key?: 
   const st = _backendStats.get(root);
   return { turns: st?.turns ?? 0, key: st?.key, requested: _recycleRequested.has(root) };
 }
+
+// ── INSTANT-FAILURE self-heal ───────────────────────────────────────────────
+// A backend can get into a state where every session/prompt fails within a
+// second, before any output (a broken leader or client state). Retrying the
+// same task on the same backend just repeats it. After 2 such turns in a row
+// the backend is stopped, the session ids are cleared and the prompt is retried
+// once on a fresh session; from the 3rd in a row the leader is also paused for
+// 10 min so the non-leader path is used. AUTODEV_GROK_INSTANT_FAIL_HEAL=off
+// disables it. A clean turn resets the count.
+
+/** A failed turn shorter than this, with no output, counts as an instant failure. */
+export const INSTANT_FAIL_MS = 15_000;
+/** Instant failures in a row before the backend is restarted. */
+export const INSTANT_FAIL_HEAL_AT = 2;
+/** From this many in a row the leader is paused (non-leader path). */
+export const INSTANT_FAIL_NO_LEADER_AT = 3;
+/** How long the leader stays paused after repeated instant failures. */
+export const INSTANT_FAIL_LEADER_PAUSE_MS = 10 * 60_000;
+
+/** Consecutive instant failures per root. */
+const _instantFails = new Map<string, number>();
+
+/** Self-heal on (default) unless AUTODEV_GROK_INSTANT_FAIL_HEAL=off|0|false. */
+export function instantFailHealEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return !/^(0|off|false|no|disabled?)$/i.test(String(env['AUTODEV_GROK_INSTANT_FAIL_HEAL'] ?? '').trim());
+}
+
+/**
+ * PURE: is this turn result an INSTANT failure — not clean, not cancelled, not
+ * a sign-in failure, shorter than INSTANT_FAIL_MS and without any assistant text
+ * or tool call?
+ */
+export function isInstantFailure(res: { clean: boolean; stopReason: string; error?: string; durationMs?: number; hadActivity?: boolean }): boolean {
+  if (res.clean || res.stopReason === 'cancelled') { return false; }
+  if (res.hadActivity) { return false; }
+  if (typeof res.durationMs !== 'number' || !(res.durationMs < INSTANT_FAIL_MS)) { return false; }
+  if (res.error && isGrokAuthFailure(res.error)) { return false; }
+  return true;
+}
+
+/**
+ * Restart the grok backend of `root` after `count` instant failures in a row:
+ * tell the office why, close the held client, stop the leader (clients, then
+ * keepalive, then leader), clear the session ids and the per-backend
+ * bookkeeping. From INSTANT_FAIL_NO_LEADER_AT on, pause the leader too.
+ */
+async function healInstantFailure(root: string, count: number, res: { stopReason: string; error?: string }, log: (msg: string) => void): Promise<void> {
+  const why = redactThenTruncate(res.error || res.stopReason, 300);
+  const pauseLeader = count >= INSTANT_FAIL_NO_LEADER_AT && leaderModeEnabled();
+  const msg = `🩹 grok self-heal: ${count} turns in a row failed within seconds without any output (${why}) — restarting grok on a fresh session${pauseLeader ? `; leader mode paused for ${Math.round(INSTANT_FAIL_LEADER_PAUSE_MS / 60_000)} min` : ''}`;
+  log(msg);
+  _emitGrokHook(root, 'Notification', { message: msg, title: 'grok self-heal' });
+  try { dropAcpSession(root); } catch { /* ignore */ }
+  if (leaderModeEnabled() || readLeaderInfo(root)) {
+    try { await stopLeaderGraceful(root, log, { graceMs: grokKillGraceMs(), keepDetached: true }); } catch { /* ignore */ }
+  }
+  for (const id of ['grok-cli', 'grok-tui', 'grok-acp'] as const) {
+    try { clearSessionId(root, id); } catch { /* ignore */ }
+  }
+  _backendStats.delete(root);
+  _lastRss.delete(root);
+  _hardCapFirst.delete(root);
+  if (pauseLeader) { _leaderUnavailable.set(root, Date.now() + INSTANT_FAIL_LEADER_PAUSE_MS); }
+}
+
+/** Test seam: consecutive instant failures recorded for `root`. */
+export function __grokInstantFailsForTest(root: string): number { return _instantFails.get(root) ?? 0; }
 
 /**
  * Fire-and-forget: run ONE turn through the persistent ACP session. Streams
@@ -2618,7 +2710,7 @@ export function sendGrokAcpPrompt(
     // Persist the session id so a restart can session/load it (resume-on-restart).
     if (sess.sessionId) { try { saveSessionId(root, providerId, sess.sessionId); } catch { /* ignore */ } }
     if (_cancelRequested.has(root)) { endCancelled('before the prompt was sent'); return; }
-    const runTurnSafe = async (s: GrokAcpSession, text: string = promptText): Promise<{ clean: boolean; stopReason: string; error?: string }> => {
+    const runTurnSafe = async (s: GrokAcpSession, text: string = promptText): Promise<{ clean: boolean; stopReason: string; error?: string; durationMs?: number; hadActivity?: boolean }> => {
       try { return await s.runTurn(text, sink); }
       catch (err) { return { clean: false, stopReason: 'exception', error: (err as Error)?.message ?? String(err) }; }
     };
@@ -2691,8 +2783,38 @@ export function sendGrokAcpPrompt(
         res = await runTurnSafe(sess, grokContinuePrompt(it.kind, it.reason));
       } catch (err) { res = { clean: false, stopReason: 'interrupt-resume-failed', error: (err as Error)?.message ?? String(err) }; }
     }
+    // INSTANT-FAILURE self-heal (see healInstantFailure).
+    if (_cancelRequested.has(root)) { /* a cancel is neither a failure nor a clean turn */ }
+    else if (res.clean) { _instantFails.delete(root); }
+    else if (isInstantFailure(res)) {
+      let n = (_instantFails.get(root) ?? 0) + 1;
+      _instantFails.set(root, n);
+      if (n >= INSTANT_FAIL_HEAL_AT && instantFailHealEnabled()) {
+        await healInstantFailure(root, n, res, log);
+        try {
+          sess = await ensureAcpSession(root, providerId, model, log, undefined);
+          await sess.ensureReady();
+          if (sess.sessionId) { try { saveSessionId(root, providerId, sess.sessionId); } catch { /* ignore */ } }
+          if (!_cancelRequested.has(root)) {
+            log('Grok ACP: retrying the prompt once on the fresh session');
+            res = await runTurnSafe(sess);
+          }
+        } catch (err) { res = { clean: false, stopReason: 'self-heal-failed', error: (err as Error)?.message ?? String(err), durationMs: 0, hadActivity: false }; }
+        if (res.clean) { _instantFails.delete(root); }
+        else if (!_cancelRequested.has(root) && isInstantFailure(res)) {
+          n++;
+          _instantFails.set(root, n);
+          // Still failing at once: stop it again so the next turn starts clean
+          // (from the 3rd in a row on the non-leader path).
+          if (n >= INSTANT_FAIL_NO_LEADER_AT) { await healInstantFailure(root, n, res, log); }
+        }
+      }
+    } else { _instantFails.delete(root); }
+    if (!res.clean) {
+      const why = res.error ? ` — ${redactThenTruncate(res.error, 500)}` : '';
+      try { fs.appendFileSync(stdoutFile, `\n[Grok ACP: turn ended ${res.stopReason}${why}]\n`, 'utf8'); } catch { /* ignore */ }
+    }
     if (!res.clean && res.error) {
-      try { fs.appendFileSync(stdoutFile, `\n[Grok ACP: turn ended ${res.stopReason} — ${res.error}]\n`, 'utf8'); } catch { /* ignore */ }
       // AUTH failure mid-turn (token expired between turns): surface reauth_required
       // so the loop pauses into 🔑 needs-auth instead of retrying a login it can't
       // satisfy. The stdout line above also feeds the loop's AuthDetector.
@@ -3106,7 +3228,14 @@ export async function steerGrokTui(root: string, text: string, log: (msg: string
  */
 export function resetGrokConversation(root: string, log: (msg: string) => void): void {
   try { dropAcpSession(root); } catch { /* ignore */ }
+  // Stray leader clients first: a client that outlives its leader can start a
+  // replacement leader on the old state, so the reset would not take.
+  try {
+    const stray = killLeaderClients(readLeaderInfo(root)?.socket || leaderSocketPath(root));
+    if (stray.length) { log(`grok: closed ${stray.length} leader client process(es) (pids ${stray.join(', ')})`); }
+  } catch { /* ignore */ }
   try { if (readLeaderInfo(root)) { stopLeader(root, log); } } catch { /* ignore */ }
+  _instantFails.delete(root);
   try { closeGrokTuiSession(root, log); } catch { /* ignore */ }
   _recycleRequested.delete(root);
   _leaderUnavailable.delete(root);

@@ -367,7 +367,7 @@ import { RateLimitError, RateLimitDetector, AuthError, AuthDetector } from './ra
 import { CliExitHandler, recentFailureText, hooksShowToolWorkSince } from './cliExit';
 import { LiveNarrationStreamer, appendHookEventLine, stripAnsi } from './core/liveNarration';
 import { redactDeep, redactSecrets, redactThenTruncate } from './core/redactSecrets';
-import { providerRetryBackoffMs, shouldRetryHardFail } from './core/retryBackoff';
+import { providerRetryBackoffMs, shouldRetryHardFail, turnFailureExcerpt, failureSignature, nextRepeatCount, REPEATED_FAILURE_LIMIT } from './core/retryBackoff';
 import {
   isProviderOutageText, outageExcerpt, outageBackoffMs, outageCeilingMs, providerFamily, outageTimeScale,
   OUTAGE_FAIL_REASON, OUTAGE_REPORT_INTERVAL_MS, OUTAGE_REQUEUE_WINDOW_MS,
@@ -643,6 +643,10 @@ export class TaskLoopRunner implements LoopControl {
    *  [ ] dispatch. `reauth_required` is never counted here (it has its own
    *  pause/resume path). */
   private _hardFailAttempts: Map<string, number> = new MirroredMap((k, v) => this._mirror('hardFailAttempts', k, v));
+  /** Per task: the last hard-failure signature (reason + provider error excerpt)
+   *  and how many times in a row it repeated. The same failure
+   *  REPEATED_FAILURE_LIMIT times ends the retries early. */
+  private _failSigs = new Map<string, { sig: string; n: number }>();
   /** Task keys queued for a provider-hard-failure RETRY: left [~] in-progress
    *  and NON-blocked so the loop re-dispatches them (rather than the
    *  stranded-[~] cleanup auto-marking them done). Consumed when the loop
@@ -964,6 +968,7 @@ export class TaskLoopRunner implements LoopControl {
     this._taskAttempts.clear();
     this._blockedTasks.clear();
     this._hardFailAttempts.clear();
+    this._failSigs.clear();
     this._pendingRetry.clear();
     this._deferredTurn.clear();
     this._deferredCount.clear();
@@ -3109,6 +3114,7 @@ export class TaskLoopRunner implements LoopControl {
   private _forgetTask(key: string): void {
     this._pendingRetry.delete(key);
     this._hardFailAttempts.delete(key);
+    this._failSigs.delete(key);
     this._blockedTasks.delete(key);
     this._taskAttempts.delete(key);
     this._strandCount.delete(key);
@@ -4092,7 +4098,7 @@ export class TaskLoopRunner implements LoopControl {
         // re-dispatch of a [~] task (isRetryRedispatch) must KEEP its hard-fail
         // counter so the backoff/give-up budget keeps advancing.
         this._blockedTasks.delete(taskKey);
-        if (!isRetryRedispatch && !resumeSteer) { this._hardFailAttempts.delete(taskKey); }
+        if (!isRetryRedispatch && !resumeSteer) { this._hardFailAttempts.delete(taskKey); this._failSigs.delete(taskKey); }
         // An interrupt-steer resume is NOT a new attempt (§3.5), and neither is
         // continuing a task the agent deferred ([~], work remains — bounded by
         // MAX_DEFERRED_TURNS and the no-progress escalation instead).
@@ -4782,6 +4788,7 @@ export class TaskLoopRunner implements LoopControl {
         this._compactedTaskLines.delete(task.line); // allow compact again if task re-appears
         this._taskAttempts.delete(task.id ?? task.text); // task done — reset attempt counter
         this._hardFailAttempts.delete(task.id ?? task.text); // task done — reset provider-retry counter
+        this._failSigs.delete(task.id ?? task.text);
         this._pendingRetry.delete(task.id ?? task.text);
         this._outageRecovered('task completed', todoPath);
         this._preTaskCommit.delete(task.id ?? task.text); // gate bookkeeping (no-op without CONTROL.md)
@@ -6262,7 +6269,19 @@ export class TaskLoopRunner implements LoopControl {
           const attempt = (this._hardFailAttempts.get(taskKey) ?? 0) + (outageNote ? 0 : 1);
           this._hardFailAttempts.set(taskKey, attempt);
           const maxRetries = this._settings?.maxProviderRetries ?? 10;
-          if (!outageNote && shouldRetryHardFail(reason, attempt, maxRetries)) {
+          // What the provider said about the failed turn (redacted), and whether
+          // that exact failure keeps repeating: then more backoff will not help.
+          const failExcerpt = turnFailureExcerpt(exitStdout);
+          let repeatedFailure = false;
+          if (!outageNote && failExcerpt) {
+            const rec = nextRepeatCount(this._failSigs.get(taskKey), failureSignature(reason, failExcerpt));
+            this._failSigs.set(taskKey, rec);
+            repeatedFailure = rec.n >= REPEATED_FAILURE_LIMIT;
+          }
+          if (repeatedFailure) {
+            this._cb?.log(`⛔ Provider turn failed the same way ${REPEATED_FAILURE_LIMIT} times in a row (${reason}: ${failExcerpt}) — not retrying again`);
+          }
+          if (!outageNote && !repeatedFailure && shouldRetryHardFail(reason, attempt, maxRetries)) {
             // Reset the SUCCESS-attempt counter so the re-run starts clean and is
             // never force-marked done on its first re-dispatch. (Distinct counter.)
             this._taskAttempts.delete(taskKey);
@@ -6274,14 +6293,15 @@ export class TaskLoopRunner implements LoopControl {
             if (gone()) { return; }
             const backoffMs = providerRetryBackoffMs(attempt);
             const backoffSec = Math.round(backoffMs / 1000);
-            this._cb?.log(`⟳ Provider turn failed (${reason}) — retry ${attempt}/${maxRetries} in ${backoffSec}s: ${discordLabel(task.text)}`);
+            this._cb?.log(`⟳ Provider turn failed (${reason}${failExcerpt ? `: ${failExcerpt}` : ''}) — retry ${attempt}/${maxRetries} in ${backoffSec}s: ${discordLabel(task.text)}`);
             const afterRemainingRetry = countRemaining(parseTodo(todoPath));
             this._notifyWebhook('task_progress', {
               iteration: this._iterations,
               total:     this._iterations + afterRemainingRetry,
               remaining: afterRemainingRetry,
-              note:      `provider turn failed — retrying (${attempt}/${maxRetries})`,
+              note:      `provider turn failed — retrying (${attempt}/${maxRetries})${failExcerpt ? `: ${failExcerpt}` : ''}`,
               reason,
+              ...(failExcerpt ? { detail: failExcerpt } : {}),
               workDir:   this._workspaceRoot,
               gitRepo:   this._gitRepo,
               gitBranch: this._gitBranch,
@@ -6329,7 +6349,9 @@ export class TaskLoopRunner implements LoopControl {
           await lineWrite;
           if (gone()) { return; }
           const duration = Math.round((Date.now() - taskStartTime) / 1000);
-          const errText = `provider hard-failure: ${reason}${retriedNote} (task not completed — needs attention)`;
+          const failDetail = failExcerpt ? ` — ${failExcerpt}` : '';
+          const repeatNote = repeatedFailure ? ` (the same failure ${REPEATED_FAILURE_LIMIT} times in a row — stopped retrying)` : '';
+          const errText = `provider hard-failure: ${reason}${retriedNote}${failDetail}${repeatNote} (task not completed — needs attention)`;
           this._notifyWebhook('task_fail', {
             iteration: this._iterations,
             task:      { text: task.text, id: task.id },

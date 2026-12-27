@@ -11,6 +11,8 @@
  * Math.random for jitter) so they can be unit-tested in isolation and reused.
  */
 
+import { redactThenTruncate } from './redactSecrets';
+
 /** Base delay for the first retry, in ms. */
 export const RETRY_BASE_MS = 2_000;
 /** Growth factor per attempt. */
@@ -79,4 +81,39 @@ export function shouldRetryHardFail(reason: string, attempt: number, max: number
   const r = String(reason ?? '').trim().toLowerCase();
   if (NON_RETRYABLE.has(r)) { return false; }
   return true;
+}
+
+/** The same failure (reason + error excerpt) this many times in a row ends the retries. */
+export const REPEATED_FAILURE_LIMIT = 3;
+
+/**
+ * The provider's own last word on a failed turn: the error part of the LAST
+ * `[<Provider>: turn ended <reason> — <error>]` line the provider wrote to the
+ * turn's stdout (e.g. `[Grok ACP: turn ended error — …]`), redacted first and
+ * then cut to `max` chars. '' when there is none. PURE.
+ */
+export function turnFailureExcerpt(stdout: string | null | undefined, max = 300): string {
+  const lines = String(stdout ?? '').split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = /^\[[^\]:]{1,40}: turn ended (.+)\]\s*$/.exec(lines[i].trim());
+    if (m) { return redactThenTruncate(m[1].trim(), max); }
+  }
+  return '';
+}
+
+/**
+ * Signature of a failure, to see the SAME failure repeat: the reason plus the
+ * error excerpt with digit runs folded (request ids, timings and pids differ
+ * between otherwise identical failures). PURE.
+ */
+export function failureSignature(reason: string, excerpt: string): string {
+  return `${String(reason ?? '').trim().toLowerCase()}|${String(excerpt ?? '').replace(/\d+/g, '#').trim()}`;
+}
+
+/**
+ * Track one failure of a task: returns how many times in a row this exact
+ * signature has now been seen (1 for a new one). `prev` is the last record. PURE.
+ */
+export function nextRepeatCount(prev: { sig: string; n: number } | undefined, sig: string): { sig: string; n: number } {
+  return prev && prev.sig === sig ? { sig, n: prev.n + 1 } : { sig, n: 1 };
 }

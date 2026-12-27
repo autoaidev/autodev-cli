@@ -112,6 +112,36 @@ export function collectDescendants(pid: number): number[] {
 }
 
 /**
+ * Session id (/proc/<pid>/stat field 6) of `pid`, or null (not Linux / gone).
+ * A process that called setsid() (a daemon the agent detached on purpose) has a
+ * different session from the tree it was started in. Never throws.
+ */
+export function processSessionId(pid: number): number | null {
+  if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 0) { return null; }
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    // After the last ')': <state> <ppid> <pgrp> <session> ...
+    const sid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[3]);
+    return Number.isInteger(sid) && sid >= 0 ? sid : null;
+  } catch { return null; }
+}
+
+/**
+ * PURE: which of `descendants` run in a different session than the root
+ * (`sessionOf(root)`)? Unknown sessions (null) are never treated as detached.
+ */
+export function detachedDescendants(root: number, descendants: number[], sessionOf: (pid: number) => number | null = processSessionId): number[] {
+  const rootSid = sessionOf(root);
+  if (rootSid === null) { return []; }
+  const out: number[] = [];
+  for (const d of descendants) {
+    const s = sessionOf(d);
+    if (s !== null && s !== rootSid) { out.push(d); }
+  }
+  return out;
+}
+
+/**
  * Is `pid` still a live process? A ZOMBIE (exited, not yet reaped by its parent)
  * counts as dead — it holds no resources and can do no more work. Never throws.
  */
@@ -214,7 +244,7 @@ export function __resetAncestorCacheForTest(): void { _ancestorCache = null; }
  * process-table snapshot per call (shared by the ancestor check on darwin/BSD
  * and the descendant walk); `opts.table` reuses the caller's.
  */
-export function killProcessTree(pid: number, opts?: { signal?: NodeJS.Signals; table?: ProcessTable | null }): boolean {
+export function killProcessTree(pid: number, opts?: { signal?: NodeJS.Signals; table?: ProcessTable | null; keepDetached?: boolean }): boolean {
   const signal = opts?.signal ?? 'SIGKILL';
   if (!Number.isInteger(pid) || pid <= 1) { return false; }
   let table: ProcessTable | null | undefined = opts?.table;
@@ -237,8 +267,11 @@ export function killProcessTree(pid: number, opts?: { signal?: NodeJS.Signals; t
   // POSIX. Kill descendants FIRST so a killed parent can't re-parent live
   // children to init before we reach them (that is the orphan bug).
   if (table === undefined) { table = snapshotProcessTable(); }
-  for (const d of table ? descendantsIn(table, pid) : []) {
-    if (protectedPids.has(d)) { continue; }
+  const desc = table ? descendantsIn(table, pid) : [];
+  // keepDetached: leave descendants that moved to their own session (setsid) alone.
+  const keep = opts?.keepDetached ? new Set(detachedDescendants(pid, desc)) : null;
+  for (const d of desc) {
+    if (protectedPids.has(d) || keep?.has(d)) { continue; }
     try { process.kill(d, signal); } catch { /* already gone */ }
   }
   // Kill the process GROUP if the child was spawned detached (its own group
@@ -299,7 +332,7 @@ export async function killProcessTreeAndWait(
  */
 export async function terminateProcessTree(
   pid: number,
-  opts?: { graceMs?: number; killWaitMs?: number; onEscalate?: (survivors: number[]) => void },
+  opts?: { graceMs?: number; killWaitMs?: number; onEscalate?: (survivors: number[]) => void; keepDetached?: boolean },
 ): Promise<boolean> {
   try {
     if (!Number.isInteger(pid) || pid <= 1) { return true; }
@@ -308,7 +341,10 @@ export async function terminateProcessTree(
     const table = snapshotProcessTable();
     const protectedPids = selfAndAncestors(table);
     if (protectedPids.has(pid)) { return false; }
-    const tree = [pid, ...(table ? descendantsIn(table, pid) : [])].filter((p) => !protectedPids.has(p));
+    const desc = table ? descendantsIn(table, pid) : [];
+    const keep = opts?.keepDetached ? new Set(detachedDescendants(pid, desc)) : null;
+    const tree = [pid, ...desc].filter((p) => !protectedPids.has(p) && !keep?.has(p));
+    const keepDetached = !!opts?.keepDetached;
     const waitGone = async (ms: number): Promise<boolean> => {
       const deadline = Date.now() + ms;
       for (;;) {
@@ -318,7 +354,7 @@ export async function terminateProcessTree(
       }
     };
     if (graceMs > 0) {
-      killProcessTree(pid, { signal: 'SIGTERM', table });
+      killProcessTree(pid, { signal: 'SIGTERM', table, keepDetached });
       if (await waitGone(graceMs)) { return true; }
     }
     const survivors = tree.filter(isPidAlive);
@@ -329,7 +365,7 @@ export async function terminateProcessTree(
       // Survivors individually (a re-parented child is no longer in pid's tree),
       // then the tree walk for anything spawned since the snapshot.
       for (const p of survivors) { if (p !== pid) { try { process.kill(p, 'SIGKILL'); } catch { /* gone */ } } }
-      killProcessTree(pid);
+      killProcessTree(pid, { keepDetached });
     }
     return waitGone(killWaitMs);
   } catch { return false; }

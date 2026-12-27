@@ -127,27 +127,75 @@ export function processSessionId(pid: number): number | null {
 }
 
 /**
+ * Direct children of `root` that `isMcpChild` accepts, plus every descendant
+ * under them (any session). Parents-before-children order is not required.
+ * Empty when there is no table or no predicate. Never throws.
+ *
+ * A browser grok's Playwright (or any other) MCP server launched in its own
+ * session sits here: the session split is below the MCP server, so the browser
+ * belongs to that server. It is not an agent-owned detached daemon.
+ */
+export function mcpOwnedDescendants(
+  root: number, descendants: number[], table: ProcessTable | null,
+  isMcpChild?: (pid: number) => boolean,
+): number[] {
+  if (!table || !isMcpChild) { return []; }
+  const owned = new Set<number>();
+  for (const d of descendants) {
+    if (table.get(d) !== root) { continue; }
+    try { if (isMcpChild(d)) { owned.add(d); } } catch { /* not an MCP server */ }
+  }
+  if (!owned.size) { return []; }
+  for (const d of descendants) {
+    let cur = table.get(d);
+    for (let i = 0; i < 256 && cur !== undefined && cur !== root && cur > 0; i++) {
+      if (owned.has(cur)) { owned.add(d); break; }
+      cur = table.get(cur);
+    }
+  }
+  return descendants.filter((d) => owned.has(d));
+}
+
+/**
  * PURE: which of `descendants` (parents before children, as descendantsIn
  * returns them) were detached into their own session BELOW the root's direct
- * children: a process whose session differs from its PARENT's, plus everything
- * under it. Direct children of `root` are never detached, whatever their
- * session: grok itself starts its MCP servers and tool commands with setsid(),
- * so those are grok's own children, not daemons the agent left behind.
- * Unknown sessions (null) are never treated as detached.
+ * children AND are agent-owned: a process whose session differs from its
+ * PARENT's, plus everything under it.
+ *
+ * Direct children of `root` are never detached, whatever their session: grok
+ * itself starts its MCP servers and tool commands with setsid(), so those are
+ * grok's own children, not daemons the agent left behind.
+ *
+ * A session split is agent-owned only when its ancestor chain under `root`
+ * does not pass through a direct MCP-server child (`opts.isMcpChild`). A split
+ * below an MCP server (Playwright's Chromium in its own session, and anything
+ * that server detached) belongs to that server: it is omitted here, so callers
+ * count it and kill it with the server. Splits below a tool shell — a direct
+ * child that is not an MCP server — stay agent-owned and are left running.
+ * A process whose own session can't be read is never treated as detached.
+ * A process that HAS a session, whose parent session can't be read (the
+ * parent was just killed and reaped), is detached: otherwise a setsid daemon
+ * is killed a moment later, when the tree walk races the parent's exit.
+ * No predicate keeps the previous behaviour for real session mismatches
+ * (every below-child session split is agent-owned).
  */
 export function detachedDescendants(
   root: number, descendants: number[], table: ProcessTable | null,
   sessionOf: (pid: number) => number | null = processSessionId,
+  opts?: { isMcpChild?: (pid: number) => boolean },
 ): number[] {
   if (!table) { return []; }
+  const underMcp = new Set(mcpOwnedDescendants(root, descendants, table, opts?.isMcpChild));
   const off = new Set<number>();
   for (const d of descendants) {
     const parent = table.get(d);
     if (parent === undefined || parent === root) { continue; }
     if (off.has(parent)) { off.add(d); continue; }
+    if (underMcp.has(d)) { continue; }
     const s = sessionOf(d);
     const ps = sessionOf(parent);
-    if (s !== null && ps !== null && s !== ps) { off.add(d); }
+    // Parent already gone: don't assume the child shared its session.
+    if (s !== null && (ps === null || s !== ps)) { off.add(d); }
   }
   return descendants.filter((d) => off.has(d));
 }
@@ -244,6 +292,45 @@ export function selfAndAncestors(table?: ProcessTable | null): Set<number> {
 /** Test seam: drop the cached ancestor chain. */
 export function __resetAncestorCacheForTest(): void { _ancestorCache = null; }
 
+export interface KillTreeOptions {
+  signal?: NodeJS.Signals;
+  /** Reuse a snapshot. `undefined` takes one; `null` means "no table". */
+  table?: ProcessTable | null;
+  /**
+   * Leave agent-owned detached daemons (see detachedDescendants) running.
+   * Session splits under an MCP server are still signalled when `isMcpChild`
+   * says the direct child is that server.
+   */
+  keepDetached?: boolean;
+  /**
+   * Linux: direct child of the killed root that is an MCP server grok started.
+   * Ignored on other platforms (their kill behaviour is unchanged).
+   */
+  isMcpChild?: (pid: number) => boolean;
+}
+
+/** SIGKILL `pids`, children before parents, skipping `protectedPids` and `root`. Never throws. */
+function sigkillDeepestFirst(pids: Iterable<number>, table: ProcessTable | null, protectedPids: Set<number>, root: number): void {
+  const kill = new Set<number>();
+  for (const p of pids) {
+    if (Number.isInteger(p) && p > 1 && p !== root && !protectedPids.has(p)) { kill.add(p); }
+  }
+  const depth = new Map<number, number>();
+  const depthOf = (p: number): number => {
+    const cached = depth.get(p);
+    if (cached !== undefined) { return cached; }
+    depth.set(p, 0);
+    const parent = table?.get(p);
+    const d = parent && kill.has(parent) ? depthOf(parent) + 1 : 0;
+    depth.set(p, d);
+    return d;
+  };
+  const ordered = [...kill].sort((a, b) => depthOf(b) - depthOf(a));
+  for (const p of ordered) {
+    try { process.kill(p, 'SIGKILL'); } catch { /* already gone */ }
+  }
+}
+
 /**
  * Force-kill an entire process tree rooted at `pid`, cross-platform.
  * Best-effort and never throws. Default signal is SIGKILL.
@@ -255,7 +342,7 @@ export function __resetAncestorCacheForTest(): void { _ancestorCache = null; }
  * process-table snapshot per call (shared by the ancestor check on darwin/BSD
  * and the descendant walk); `opts.table` reuses the caller's.
  */
-export function killProcessTree(pid: number, opts?: { signal?: NodeJS.Signals; table?: ProcessTable | null; keepDetached?: boolean }): boolean {
+export function killProcessTree(pid: number, opts?: KillTreeOptions): boolean {
   const signal = opts?.signal ?? 'SIGKILL';
   if (!Number.isInteger(pid) || pid <= 1) { return false; }
   let table: ProcessTable | null | undefined = opts?.table;
@@ -279,8 +366,10 @@ export function killProcessTree(pid: number, opts?: { signal?: NodeJS.Signals; t
   // children to init before we reach them (that is the orphan bug).
   if (table === undefined) { table = snapshotProcessTable(); }
   const desc = table ? descendantsIn(table, pid) : [];
-  // keepDetached: leave descendants that moved to their own session (setsid) alone.
-  const keep = opts?.keepDetached ? new Set(detachedDescendants(pid, desc, table)) : null;
+  // keepDetached: leave agent-owned setsid daemons alone. Session splits under an
+  // MCP-server child are not in that set (they are killed with the server).
+  const mcpPred = process.platform === 'linux' ? opts?.isMcpChild : undefined;
+  const keep = opts?.keepDetached ? new Set(detachedDescendants(pid, desc, table, processSessionId, { isMcpChild: mcpPred })) : null;
   for (const d of desc) {
     if (protectedPids.has(d) || keep?.has(d)) { continue; }
     try { process.kill(d, signal); } catch { /* already gone */ }
@@ -333,17 +422,78 @@ export async function killProcessTreeAndWait(
 }
 
 /**
+ * Pids currently listed as children of `pid` (`/proc/<pid>/task/<pid>/children`).
+ * This includes a child that already called setsid(); the link disappears once
+ * the parent exits and the child is reparented. [] on non-Linux, or when the
+ * file is missing (kernel without CONFIG_PROC_CHILDREN, or the pid is gone).
+ */
+function readProcChildren(pid: number): number[] {
+  if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 1) { return []; }
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8');
+    if (!raw || !raw.trim()) { return []; }
+    const out: number[] = [];
+    for (const tok of raw.trim().split(/\s+/)) {
+      const n = Number(tok);
+      if (Number.isInteger(n) && n > 1) { out.push(n); }
+    }
+    return out;
+  } catch { return []; }
+}
+
+/**
+ * Record live children of `seeds` (and of every pid newly recorded) into `into`.
+ * A setsid browser an MCP server forks in its SIGTERM handler is visible here
+ * only while that server is still alive — after it exits, the browser's ppid
+ * is 1 and no process-table walk can tie it back. Never records `root`,
+ * pid <= 1, or a protected pid. Never throws.
+ */
+function collectProcChildren(seeds: Iterable<number>, into: Set<number>, protectedPids: Set<number>, root: number): void {
+  const queue: number[] = [];
+  const seen = new Set<number>();
+  const push = (s: number): void => {
+    if (!Number.isInteger(s) || s <= 1 || s === root || protectedPids.has(s) || seen.has(s)) { return; }
+    seen.add(s);
+    into.add(s);
+    queue.push(s);
+  };
+  for (const s of seeds) { push(s); }
+  let guard = 0;
+  while (queue.length > 0 && guard < 4096) {
+    const p = queue.pop() as number;
+    guard++;
+    for (const c of readProcChildren(p)) { push(c); }
+  }
+}
+
+/**
  * GRACEFUL tree stop: SIGTERM the whole tree rooted at `pid` (descendants
  * first, then the group + the pid), wait up to `graceMs` (default 8 s) for every
  * process of it to exit, then SIGKILL whatever is left and wait up to
  * `killWaitMs` (default 3 s) more. The tree is snapshotted ONCE before the
  * SIGTERM, so re-parented children are still escalated. Same self/ancestor
  * protection as killProcessTree. Resolves true when the whole tree is gone.
- * `graceMs <= 0` → straight SIGKILL. Never throws.
+ * `graceMs <= 0` → straight SIGKILL. Never throws. The pre-SIGTERM snapshot is
+ * the one the grace waits on.
+ *
+ * Linux + `isMcpChild` (whether or not `keepDetached` is set): processes under
+ * a direct MCP-server child are part of that server. A browser it forks into
+ * its own session during SIGTERM is not in the pre-SIGTERM snapshot, and once
+ * the server exits the browser is reparented to init, so a later ppid walk
+ * cannot find it. While the server is alive its `/proc/<pid>/task/<pid>/children`
+ * entry still lists that child. After SIGTERM we read that file in a tight
+ * loop until the server itself exits or the grace ends — a handler can wait
+ * past any fixed window, fork, and exit inside one timer tick — and again on
+ * each grace poll, then SIGKILL everything recorded.
+ * That runs both when the original tree exits inside the grace and when the
+ * grace expires. One fresh process-table snapshot is unioned in at the same
+ * point, for a child whose parent is still alive. Other platforms do not
+ * watch and do not take that snapshot. Tool-shell daemons are not in the
+ * watched set; `keepDetached` still leaves them running.
  */
 export async function terminateProcessTree(
   pid: number,
-  opts?: { graceMs?: number; killWaitMs?: number; onEscalate?: (survivors: number[]) => void; keepDetached?: boolean },
+  opts?: { graceMs?: number; killWaitMs?: number; onEscalate?: (survivors: number[]) => void; keepDetached?: boolean; isMcpChild?: (pid: number) => boolean },
 ): Promise<boolean> {
   try {
     if (!Number.isInteger(pid) || pid <= 1) { return true; }
@@ -353,32 +503,89 @@ export async function terminateProcessTree(
     const protectedPids = selfAndAncestors(table);
     if (protectedPids.has(pid)) { return false; }
     const desc = table ? descendantsIn(table, pid) : [];
-    const keep = opts?.keepDetached ? new Set(detachedDescendants(pid, desc, table)) : null;
+    const mcpPred = process.platform === 'linux' ? opts?.isMcpChild : undefined;
+    const keep = opts?.keepDetached ? new Set(detachedDescendants(pid, desc, table, processSessionId, { isMcpChild: mcpPred })) : null;
+    // Watch MCP subtrees whenever we can tell which direct children are MCP
+    // servers — a leader restart does not pass keepDetached, and the browser
+    // still has to die with the server.
+    const owned = mcpPred ? mcpOwnedDescendants(pid, desc, table, mcpPred) : [];
     const tree = [pid, ...desc].filter((p) => !protectedPids.has(p) && !keep?.has(p));
     const keepDetached = !!opts?.keepDetached;
+    const watchMcp = owned.length > 0;
+    const caught = new Set<number>(owned);
+    const harvest = (): void => {
+      if (!watchMcp) { return; }
+      collectProcChildren(caught, caught, protectedPids, pid);
+      if (keep) { for (const p of keep) { caught.delete(p); } }
+    };
+    // SIGKILL recorded MCP-subtree pids, plus anything a fresh ppid walk still
+    // attributes to those servers (parent not exited yet). Children first.
+    const reapCaught = (): void => {
+      if (!watchMcp) { return; }
+      harvest();
+      const fresh = snapshotProcessTable();
+      if (fresh && mcpPred) {
+        for (const p of mcpOwnedDescendants(pid, descendantsIn(fresh, pid), fresh, mcpPred)) { caught.add(p); }
+        for (const p of owned) {
+          if (p !== pid && fresh.has(p)) {
+            for (const d of descendantsIn(fresh, p)) { caught.add(d); }
+          }
+        }
+      }
+      if (keep) { for (const p of keep) { caught.delete(p); } }
+      sigkillDeepestFirst(caught, fresh, protectedPids, pid);
+    };
     const waitGone = async (ms: number): Promise<boolean> => {
       const deadline = Date.now() + ms;
       for (;;) {
+        harvest();
         if (!tree.some(isPidAlive)) { return true; }
         if (Date.now() >= deadline) { return false; }
-        await new Promise<void>((r) => setTimeout(r, 50));
+        await new Promise<void>((r) => setTimeout(r, watchMcp ? 20 : 50));
       }
     };
     if (graceMs > 0) {
-      killProcessTree(pid, { signal: 'SIGTERM', table, keepDetached });
-      if (await waitGone(graceMs)) { return true; }
+      const t0 = Date.now();
+      killProcessTree(pid, { signal: 'SIGTERM', table, keepDetached, isMcpChild: mcpPred });
+      // Tight loop, not a timer: the server can fork a setsid child and exit
+      // inside one setTimeout gap, after which the child is no longer listed
+      // under it. Keep reading until those direct MCP servers are gone (a
+      // handler may sit for >80ms before the fork) or the grace runs out.
+      // Descendants that ignore SIGTERM do not extend the spin — they are
+      // already in `owned` and are SIGKILL'd below. Each pass yields with
+      // setImmediate (no timer clamp) so a slow server shutdown does not block
+      // the CLI's event loop (office socket, other agents) for the whole grace.
+      if (watchMcp) {
+        const mcpServers = owned.filter((p) => table?.get(p) === pid);
+        const spinUntil = t0 + graceMs;
+        while (Date.now() < spinUntil) {
+          harvest();
+          if (mcpServers.every((p) => !isPidAlive(p))) { harvest(); break; }
+          await new Promise<void>((r) => setImmediate(r));
+        }
+      }
+      const remain = graceMs - (Date.now() - t0);
+      if (!tree.some(isPidAlive) || (remain > 0 && await waitGone(remain))) {
+        reapCaught();
+        return true;
+      }
     }
     const survivors = tree.filter(isPidAlive);
     try { opts?.onEscalate?.(survivors); } catch { /* ignore */ }
     if (process.platform === 'win32') {
       killProcessTree(pid);
     } else {
-      // Survivors individually (a re-parented child is no longer in pid's tree),
-      // then the tree walk for anything spawned since the snapshot.
+      // Original-snapshot survivors next (a re-parented child is no longer in
+      // pid's tree), then a tree walk. reapCaught covers the MCP subtree,
+      // including pids recorded from the children file before a parent exited.
+      reapCaught();
       for (const p of survivors) { if (p !== pid) { try { process.kill(p, 'SIGKILL'); } catch { /* gone */ } } }
-      killProcessTree(pid, { keepDetached });
+      killProcessTree(pid, { keepDetached, isMcpChild: mcpPred });
     }
-    return waitGone(killWaitMs);
+    const gone = await waitGone(killWaitMs);
+    // A child recorded while the survivors were dying was not in the reap above.
+    reapCaught();
+    return gone;
   } catch { return false; }
 }
 

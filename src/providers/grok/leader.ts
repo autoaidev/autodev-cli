@@ -40,7 +40,7 @@ import * as path from 'path';
 import * as crypto from 'crypto';
 import * as child_process from 'child_process';
 import { killProcessTree, terminateProcessTree, grokKillGraceMs } from '../../core/killProcessTree';
-import { listProcsLinux, selectStrayLeaderClients } from './recycle';
+import { listProcsLinux, selectStrayLeaderClients, mcpServerChildMatcher } from './recycle';
 import { grokSpawnEnv, currentGrokTracePolicy, processHasTraceUploadOff, purgeGrokUploadQueue, applyGrokTracePolicyToProcess } from './tracePolicy';
 import { getSessionId, saveSessionId, autodevDir } from '../../sessionState';
 import type { ProviderId } from '../../providers';
@@ -346,11 +346,11 @@ export function stopLeader(root: string, log: (msg: string) => void): boolean {
  * pids in `keep`. Clients go BEFORE their leader: a client that sees its leader
  * die can start a replacement default leader. By pid, never `pkill -f`.
  */
-export function killLeaderClients(socket: string, keep: Set<number> = new Set(), opts: { keepDetached?: boolean } = {}): number[] {
+export function killLeaderClients(socket: string, keep: Set<number> = new Set(), opts: { keepDetached?: boolean; isMcpChild?: (pid: number) => boolean } = {}): number[] {
   if (process.platform !== 'linux' || typeof process.getuid !== 'function') { return []; }
   try {
     const pids = selectStrayLeaderClients(listProcsLinux(), socket, { uid: process.getuid(), keep });
-    for (const pid of pids) { try { killProcessTree(pid, { keepDetached: !!opts.keepDetached }); } catch { /* ignore */ } }
+    for (const pid of pids) { try { killProcessTree(pid, { keepDetached: !!opts.keepDetached, isMcpChild: opts.isMcpChild }); } catch { /* ignore */ } }
     return pids;
   } catch { return []; }
 }
@@ -360,9 +360,13 @@ export function killLeaderClients(socket: string, keep: Set<number> = new Set(),
  * agent's leader clients, then SIGTERM the keepalive and the leader trees and
  * SIGKILL whatever is still alive after the grace (default 8 s,
  * AUTODEV_GROK_KILL_GRACE_MS). Cleans up the socket / sid / json like
- * stopLeader. `keepDetached` (recycle) leaves processes that moved to their own
- * session (setsid daemons the agent started) running. Resolves whether anything
- * was reaped. Never throws.
+ * stopLeader. `keepDetached` (recycle) leaves setsid daemons the agent started
+ * from a tool shell running. Session splits under an MCP server (its browser)
+ * are killed with that server — the server is recognised by argv against the
+ * MCP command lines this CLI configured for `root` (see mcpServerChildMatcher).
+ * The matcher is passed on Linux even when `keepDetached` is false (a plain
+ * leader restart): a browser the server forks in its SIGTERM handler is still
+ * reaped. Resolves whether anything was reaped. Never throws.
  */
 export async function stopLeaderGraceful(root: string, log: (msg: string) => void, opts: { graceMs?: number; keepDetached?: boolean } = {}): Promise<boolean> {
   const info = readLeaderInfo(root);
@@ -372,13 +376,14 @@ export async function stopLeaderGraceful(root: string, log: (msg: string) => voi
   const t0 = Date.now();
   try {
     const keepDetached = !!opts.keepDetached;
-    const clients = killLeaderClients(socket, new Set(), { keepDetached });
+    const isMcpChild = process.platform === 'linux' ? mcpServerChildMatcher(root) : undefined;
+    const clients = killLeaderClients(socket, new Set(), { keepDetached, isMcpChild });
     if (clients.length) { killed = true; }
     const escalated: number[] = [];
     const onEscalate = (s: number[]): void => { escalated.push(...s); };
     const jobs: Array<Promise<boolean>> = [];
-    if (info?.keepalivePid && isPidAlive(info.keepalivePid)) { killed = true; jobs.push(terminateProcessTree(info.keepalivePid, { graceMs: Math.min(graceMs, 2000), onEscalate, keepDetached })); }
-    if (info?.pid && isPidAlive(info.pid)) { killed = true; jobs.push(terminateProcessTree(info.pid, { graceMs, onEscalate, keepDetached })); }
+    if (info?.keepalivePid && isPidAlive(info.keepalivePid)) { killed = true; jobs.push(terminateProcessTree(info.keepalivePid, { graceMs: Math.min(graceMs, 2000), onEscalate, keepDetached, isMcpChild })); }
+    if (info?.pid && isPidAlive(info.pid)) { killed = true; jobs.push(terminateProcessTree(info.pid, { graceMs, onEscalate, keepDetached, isMcpChild })); }
     await Promise.all(jobs);
     if (escalated.length) { log(`grok leader: SIGKILLed ${escalated.length} process(es) still alive ${Math.round(graceMs / 1000)}s after SIGTERM (pids ${escalated.join(', ')})`); }
   } catch { /* best effort */ }

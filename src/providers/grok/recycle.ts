@@ -15,8 +15,10 @@
 //                   call (RSS only, whole tree), Windows: not measured → only
 //                   age/turns apply). Children grok started (MCP servers, tool
 //                   commands) are reported separately and not compared; processes
-//                   the agent detached into their own session are not counted and
-//                   not killed by a recycle.
+//                   the agent detached into their own session from a tool shell
+//                   are not counted and not killed by a recycle. A session split
+//                   below an MCP server (a browser that server launched) is
+//                   counted in childrenMb and killed with the server.
 //   age   6 h
 //   turns 150
 //   hard  max(2 × memory, 3500) MB — checked DURING a turn (1.10.9, tui.ts
@@ -35,7 +37,10 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as child_process from 'child_process';
-import { snapshotProcessTable, descendantsIn, detachedDescendants } from '../../core/killProcessTree';
+import { snapshotProcessTable, descendantsIn, detachedDescendants, processSessionId } from '../../core/killProcessTree';
+import { readJsonConfig } from '../../core/jsoncFile';
+import { parseGrokMcpToml } from '../../core/mcpConfigFiles';
+import { grokAttachedAcpMcpServers } from '../../core/attachedFolder';
 
 export interface RecycleLimits {
   enabled: boolean;
@@ -176,9 +181,10 @@ export function parseVmSwapKb(status: string): number | null {
  * themselves (the root pids — leader / keepalive / client — and any grok
  * binary below them); `childrenMb` is everything else they started (MCP
  * servers, tool commands). Only `grokMb` is what grok itself grew to, so that is
- * what the recycle limits compare. `detachedPids`: descendants that moved to
- * their own session (setsid daemons the agent started) — not counted, and not
- * killed by a recycle.
+ * what the recycle limits compare. `detachedPids`: agent-owned setsid daemons
+ * (a session split below a tool shell, not below an MCP server) — not counted,
+ * and not killed by a recycle. A browser an MCP server detached is counted in
+ * `childrenMb`.
  */
 export interface TreeMem { rssMb: number; swapMb: number; totalMb: number; grokMb: number; childrenMb: number; detachedPids: number[] }
 
@@ -227,14 +233,280 @@ function sampleProcLinux(pid: number): ProcMemSample | null {
 }
 
 /**
+ * One stdio MCP command the CLI configured for this workspace. `command` is the
+ * executable grok is told to spawn; `args` are its arguments, in order.
+ */
+export interface McpCommandSpec { command: string; args: string[] }
+
+function commandBasename(p: string): string {
+  const s = p.replace(/\\/g, '/');
+  const i = s.lastIndexOf('/');
+  return i >= 0 ? s.slice(i + 1) : s;
+}
+
+function isCommandToken(token: string, command: string): boolean {
+  if (!token || !command) { return false; }
+  if (token === command) { return true; }
+  const base = commandBasename(command);
+  return !!base && (token === base || commandBasename(token) === base);
+}
+
+function listEq(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) { return false; }
+  for (let i = 0; i < a.length; i++) { if (a[i] !== b[i]) { return false; } }
+  return true;
+}
+
+/** `node <script.js> <args>` inserts one script path before the configured args. */
+function looksLikeScript(token: string): boolean {
+  return token.includes('/') || /\.(?:js|mjs|cjs)$/.test(token);
+}
+
+/**
+ * `rest` is exactly the configured args, or those args after a single script
+ * path. A later mention of the same args (`npx -y eslint @playwright/mcp@latest`)
+ * is a tool shell, not the configured command.
+ */
+function argsAreInvocation(rest: string[], args: string[]): boolean {
+  const cleaned = rest.filter((t) => t);
+  if (listEq(cleaned, args)) { return true; }
+  return cleaned.length === args.length + 1
+    && looksLikeScript(cleaned[0] ?? '')
+    && listEq(cleaned.slice(1), args);
+}
+
+/**
+ * `sh -c "…"`, `bash -lc "…"`: the script string is the command line.
+ * Only an argv of exactly three elements (shell, flag, script). A longer
+ * argv, or a script whose first token is not the configured command, is a
+ * tool shell that merely mentions the MCP command.
+ */
+function shellScriptArgv(argv: string[]): string[] | null {
+  if (argv.length !== 3) { return null; }
+  const sh = commandBasename(argv[0] ?? '');
+  if (sh !== 'sh' && sh !== 'bash' && sh !== 'dash') { return null; }
+  const flag = argv[1] ?? '';
+  if (flag !== '-c' && flag !== '-lc' && flag !== '-cl') { return null; }
+  const parts = (argv[2] ?? '').split(/\s+/).filter(Boolean);
+  return parts.length ? parts : null;
+}
+
+/**
+ * PURE: does `argv` look like grok spawned this configured MCP command?
+ *
+ * Signal choice (documented): the CLI knows the stdio command lines it
+ * configured for the agent, not which of grok's direct children are MCP
+ * servers versus tool shells. A direct child is an MCP server when its
+ * argv matches one of those command lines:
+ *   1. argv[0] is the configured command (path or basename) and the rest of
+ *      argv IS the configured args, or those args after one script path
+ *      (`node <file> <args>`). A command with no args matches only an argv
+ *      that is just that command, so a tool shell that merely starts with
+ *      `node` or `npx` is not an MCP server. The command token has to be
+ *      argv[0]: `docker run … npx -y @playwright/mcp@latest` is a tool shell.
+ *   2. The same rule on a `sh`/`bash -c`/`-lc` script, so
+ *      `sh -c "npx -y pkg"` matches and `sh -c "echo npx -y pkg"` does not.
+ *   3. Otherwise, when argv[0] is `node`/`nodejs` and its script (the first
+ *      non-flag argument, skipping `-r`/`--require` and the path that
+ *      follows) lies under `node_modules` and every non-flag configured arg
+ *      of 3+ characters is a directory segment of that script. A trailing
+ *      `@latest` / `@next` / `@canary` / `@<version>` is stripped. That
+ *      catches grok resolving `npx -y @playwright/mcp@latest` to
+ *      `node /…/node_modules/@playwright/mcp/cli.js`. `ls`, `cat`, `rg` or
+ *      `find` of that directory do not match, nor does a bare package token.
+ *      A `node_modules/.bin/<name>` shim with no package segment does not
+ *      match either; the `npx` process grok still has as the direct child
+ *      matches rule 1. `.` / `..` and flags are ignored.
+ */
+export function argvMatchesMcpCommand(argv: string[], specs: readonly McpCommandSpec[]): boolean {
+  if (!argv.length || !specs.length) { return false; }
+  const shelled = shellScriptArgv(argv);
+  for (const spec of specs) {
+    if (!spec.command) { continue; }
+    const args = spec.args ?? [];
+    if (argvHasCommand(argv, spec.command, args)) { return true; }
+    if (shelled && argvHasCommand(shelled, spec.command, args)) { return true; }
+    if (npmRetitledInvocation(argv, spec.command, args)) { return true; }
+    if (packageArgsInCmdline(argv, args)) { return true; }
+  }
+  return false;
+}
+
+/**
+ * npm (7+) overwrites its argv with process.title, so the direct child grok
+ * starts for `npx -y <pkg> <args>` (or `npm exec ...`) reads back from
+ * /proc/<pid>/cmdline as ONE element, `npm exec <pkg> <args>`, with npm's own
+ * flags (`-y`, `--yes`) dropped. Match the positional configured args exactly.
+ */
+function npmRetitledInvocation(argv: string[], command: string, args: string[]): boolean {
+  if (argv.length !== 1) { return false; }
+  const parts = (argv[0] ?? '').split(/\s+/).filter(Boolean);
+  if (parts.length < 3 || parts[0] !== 'npm' || parts[1] !== 'exec') { return false; }
+  const base = commandBasename(command);
+  let cfg = args;
+  if (base === 'npm') {
+    if (cfg[0] !== 'exec' && cfg[0] !== 'x') { return false; }
+    cfg = cfg.slice(1);
+  } else if (base !== 'npx') { return false; }
+  const positional = cfg.filter((a) => a && !a.startsWith('-'));
+  return positional.length > 0 && listEq(parts.slice(2), positional);
+}
+
+function argvHasCommand(argv: string[], command: string, args: string[]): boolean {
+  if (!argv.length || !isCommandToken(argv[0] ?? '', command)) { return false; }
+  if (args.length === 0) { return argv.slice(1).every((t) => !t); }
+  return argsAreInvocation(argv.slice(1), args);
+}
+
+/**
+ * True when `element` is a real install path containing `needle` as one
+ * directory segment (`/needle/`, a trailing `/needle`, or `/needle@`).
+ * Bare tokens and shell snippets (anything with whitespace, or a relative
+ * path that is not under `node_modules`) do not match.
+ */
+function pathArgHasSegment(element: string, needle: string): boolean {
+  if (!element || !needle || /\s/.test(element)) { return false; }
+  if (!element.startsWith('/') && !element.includes('node_modules/')) { return false; }
+  const mark = `/${needle}`;
+  const at = element.indexOf(mark);
+  if (at < 0) { return false; }
+  const after = at + mark.length;
+  if (after === element.length) { return true; }
+  const c = element.charAt(after);
+  return c === '/' || c === '@';
+}
+
+const NODE_FLAG_WITH_ARG = new Set(['-r', '--require', '-e', '--eval', '--import', '--loader', '--experimental-loader', '-p', '--print']);
+
+function isNodeBin(token: string): boolean {
+  const b = commandBasename(token);
+  return b === 'node' || b === 'nodejs';
+}
+
+/** The script `node` will execute: first real argument, not a flag or a `-r` preload. */
+function nodeScriptArg(argv: string[]): string | null {
+  if (!argv.length || !isNodeBin(argv[0] ?? '')) { return null; }
+  let i = 1;
+  while (i < argv.length) {
+    const t = argv[i] ?? '';
+    if (!t || t === '--') { i++; break; }
+    if (t.startsWith('-')) {
+      i += NODE_FLAG_WITH_ARG.has(t) ? 2 : 1;
+      continue;
+    }
+    return t;
+  }
+  while (i < argv.length) {
+    const t = argv[i] ?? '';
+    if (t && !t.startsWith('-')) { return t; }
+    i++;
+  }
+  return null;
+}
+
+/**
+ * Resolved `npx` launch: `node` whose script path is the package under
+ * `node_modules`. Other commands that merely name that directory are not it.
+ */
+function packageArgsInCmdline(argv: string[], args: string[]): boolean {
+  const script = nodeScriptArg(argv);
+  if (!script || !script.includes('node_modules/')) { return false; }
+  const sig: string[] = [];
+  for (const a of args) {
+    if (!a || a.startsWith('-') || a === '.' || a === '..') { continue; }
+    const stripped = a.replace(/@(?:latest|next|canary|\d[\w.-]*)$/, '');
+    if (stripped.length >= 3) { sig.push(stripped); }
+  }
+  if (!sig.length) { return false; }
+  return sig.every((s) => pathArgHasSegment(script, s));
+}
+
+/** `/proc/<pid>/cmdline` as argv. [] on non-Linux, or when the process is gone. */
+export function readProcArgv(pid: number): string[] {
+  if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 0) { return []; }
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+    if (!raw) { return []; }
+    const parts = raw.split('\0');
+    if (parts.length && parts[parts.length - 1] === '') { parts.pop(); }
+    return parts.filter((s) => s !== '');
+  } catch { return []; }
+}
+
+function pushMcpSpec(specs: McpCommandSpec[], seen: Set<string>, command: unknown, args: unknown): void {
+  if (typeof command !== 'string' || !command.trim()) { return; }
+  const a = Array.isArray(args) ? args.map((x) => String(x)) : [];
+  const key = `${command}\0${a.join('\0')}`;
+  if (seen.has(key)) { return; }
+  seen.add(key);
+  specs.push({ command, args: a });
+}
+
+/**
+ * Stdio MCP command lines the CLI configured for the agent in `root`.
+ * Grok starts these as direct children (its own session). Sources, in order:
+ *   • `<root>/.mcp.json` `mcpServers` — the file grok itself reads
+ *   • `<root>/.grok/config.toml` `[mcp_servers.*]` — the same set this CLI fans out
+ *   • ACP `mcpServers` passed on session/new for an attached folder
+ *     (`grokAttachedAcpMcpServers`; not written into a file the user shares)
+ * Remote (url) entries and disabled entries are skipped: they start no process.
+ * Never throws.
+ */
+export function configuredGrokMcpCommands(root: string): McpCommandSpec[] {
+  const specs: McpCommandSpec[] = [];
+  const seen = new Set<string>();
+  try {
+    const mcp = readJsonConfig(path.join(root, '.mcp.json'));
+    const servers = mcp.ok ? mcp.value['mcpServers'] : undefined;
+    if (servers && typeof servers === 'object' && !Array.isArray(servers)) {
+      for (const raw of Object.values(servers as Record<string, unknown>)) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { continue; }
+        const e = raw as Record<string, unknown>;
+        if (e['enabled'] === false || e['disabled'] === true) { continue; }
+        if (typeof e['url'] === 'string' && e['url']) { continue; }
+        pushMcpSpec(specs, seen, e['command'], e['args']);
+      }
+    }
+    try {
+      const text = fs.readFileSync(path.join(root, '.grok', 'config.toml'), 'utf8');
+      for (const t of parseGrokMcpToml(text)) {
+        if (!t.enabled || t.url || !t.command) { continue; }
+        pushMcpSpec(specs, seen, t.command, t.args ?? []);
+      }
+    } catch { /* no project grok toml */ }
+    for (const s of grokAttachedAcpMcpServers(root)) { pushMcpSpec(specs, seen, s.command, s.args); }
+  } catch { /* unreadable workspace — treat as no MCP servers */ }
+  return specs;
+}
+
+/**
+ * `pid` → whether that process's argv is one of the MCP commands configured
+ * for `root`. Cached per pid for the lifetime of the closure (one recycle
+ * check / one stop). Linux reads `/proc/<pid>/cmdline`; elsewhere it is
+ * always false (non-Linux kill behaviour does not consult it).
+ */
+export function mcpServerChildMatcher(root: string): (pid: number) => boolean {
+  const specs = configuredGrokMcpCommands(root);
+  const cache = new Map<number, boolean>();
+  return (pid: number): boolean => {
+    const hit = cache.get(pid);
+    if (hit !== undefined) { return hit; }
+    const match = argvMatchesMcpCommand(readProcArgv(pid), specs);
+    cache.set(pid, match);
+    return match;
+  };
+}
+
+/**
  * RSS + swap in MB of the given pids AND all their descendants (each pid once),
  * split into grok's own processes and the rest. Much of a bloated grok sits in
- * swap, so RSS alone under-counts it. Linux: /proc (VmRSS + VmSwap; descendants
- * in a different session than their root are left out — see TreeMem); macOS /
+ * swap, so RSS alone under-counts it. Linux: /proc (VmRSS + VmSwap; agent-owned
+ * detached daemons are left out — see TreeMem — but a session split below an
+ * MCP server is counted when `opts.isMcpChild` identifies that server). macOS /
  * other POSIX: one `ps` call (RSS only, no split: grokMb = total); Windows:
  * null. Never throws.
  */
-export function processTreeMem(rootPids: Array<number | undefined>): TreeMem | null {
+export function processTreeMem(rootPids: Array<number | undefined>, opts?: { isMcpChild?: (pid: number) => boolean }): TreeMem | null {
   const pids = rootPids.filter((p): p is number => typeof p === 'number' && p > 1);
   if (!pids.length || process.platform === 'win32') { return null; }
   try {
@@ -246,7 +518,7 @@ export function processTreeMem(rootPids: Array<number | undefined>): TreeMem | n
       const detached = new Set<number>();
       for (const p of pids) {
         const d = descendantsIn(table, p).filter((x) => !roots.has(x));
-        const off = new Set(detachedDescendants(p, d, table));
+        const off = new Set(detachedDescendants(p, d, table, processSessionId, { isMcpChild: opts?.isMcpChild }));
         for (const x of d) { if (off.has(x)) { detached.add(x); } else { desc.add(x); } }
       }
       for (const x of detached) { desc.delete(x); }

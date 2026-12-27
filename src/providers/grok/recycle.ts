@@ -326,9 +326,30 @@ export function argvMatchesMcpCommand(argv: string[], specs: readonly McpCommand
     const args = spec.args ?? [];
     if (argvHasCommand(argv, spec.command, args)) { return true; }
     if (shelled && argvHasCommand(shelled, spec.command, args)) { return true; }
+    if (npmRetitledInvocation(argv, spec.command, args)) { return true; }
     if (packageArgsInCmdline(argv, args)) { return true; }
   }
   return false;
+}
+
+/**
+ * npm (7+) overwrites its argv with process.title, so the direct child grok
+ * starts for `npx -y <pkg> <args>` (or `npm exec ...`) reads back from
+ * /proc/<pid>/cmdline as ONE element, `npm exec <pkg> <args>`, with npm's own
+ * flags (`-y`, `--yes`) dropped. Match the positional configured args exactly.
+ */
+function npmRetitledInvocation(argv: string[], command: string, args: string[]): boolean {
+  if (argv.length !== 1) { return false; }
+  const parts = (argv[0] ?? '').split(/\s+/).filter(Boolean);
+  if (parts.length < 3 || parts[0] !== 'npm' || parts[1] !== 'exec') { return false; }
+  const base = commandBasename(command);
+  let cfg = args;
+  if (base === 'npm') {
+    if (cfg[0] !== 'exec' && cfg[0] !== 'x') { return false; }
+    cfg = cfg.slice(1);
+  } else if (base !== 'npx') { return false; }
+  const positional = cfg.filter((a) => a && !a.startsWith('-'));
+  return positional.length > 0 && listEq(parts.slice(2), positional);
 }
 
 function argvHasCommand(argv: string[], command: string, args: string[]): boolean {

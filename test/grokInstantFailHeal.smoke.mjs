@@ -201,6 +201,11 @@ ok('argvMatchesMcpCommand: configured command + args; shell -c; resolved package
   assert.equal(R.argvMatchesMcpCommand(['/usr/bin/node', '/cache/node_modules/@playwright/mcp/cli.js'], pw), true);
   assert.equal(R.argvMatchesMcpCommand(['/usr/bin/node', '/cache/node_modules/@playwright/mcp@1.2.3/cli.js'], pw), true);
   assert.equal(R.argvMatchesMcpCommand(['npx', '-y', 'some-other-server'], pw), false);
+  // Real grok tree: npm retitles itself, /proc/<pid>/cmdline is one element.
+  assert.equal(R.argvMatchesMcpCommand(['npm exec @playwright/mcp@latest'], pw), true, 'npm-retitled npx child');
+  assert.equal(R.argvMatchesMcpCommand(['npm exec computer-use-mcp'], [{ command: 'npx', args: ['-y', 'computer-use-mcp'] }]), true);
+  assert.equal(R.argvMatchesMcpCommand(['npm exec @playwright/mcp@latest --help'], pw), false, 'extra args: not the configured invocation');
+  assert.equal(R.argvMatchesMcpCommand(['npm exec eslint'], pw), false);
   assert.equal(R.argvMatchesMcpCommand(['node', 'tool.js', '@playwright/mcp'], pw), false, 'bare package token is not an install path');
   assert.equal(R.argvMatchesMcpCommand(['echo', 'mcp-operate'], [{ command: 'autodev', args: ['mcp-operate', '.', '--git'] }]), false);
   assert.equal(R.argvMatchesMcpCommand(['bash', '-lc', 'ls node_modules/@playwright/mcp'], pw), false, 'shell text is not a path segment');

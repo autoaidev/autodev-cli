@@ -552,13 +552,16 @@ export async function terminateProcessTree(
       // under it. Keep reading until those direct MCP servers are gone (a
       // handler may sit for >80ms before the fork) or the grace runs out.
       // Descendants that ignore SIGTERM do not extend the spin — they are
-      // already in `owned` and are SIGKILL'd below.
+      // already in `owned` and are SIGKILL'd below. Each pass yields with
+      // setImmediate (no timer clamp) so a slow server shutdown does not block
+      // the CLI's event loop (office socket, other agents) for the whole grace.
       if (watchMcp) {
         const mcpServers = owned.filter((p) => table?.get(p) === pid);
         const spinUntil = t0 + graceMs;
         while (Date.now() < spinUntil) {
           harvest();
           if (mcpServers.every((p) => !isPidAlive(p))) { harvest(); break; }
+          await new Promise<void>((r) => setImmediate(r));
         }
       }
       const remain = graceMs - (Date.now() - t0);

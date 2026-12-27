@@ -118,6 +118,28 @@ await ok('loop: a non-outage failure still fails after the retry budget', async 
   } finally { await L.stop(); }
 });
 
+const B2 = 'task-2026-12-27-0b0003';
+await ok('loop: the SAME failure 3 times in a row fails the task at once, with the provider\'s reason', async () => {
+  let n = 0;
+  const L = await startFakeLoop({
+    todo: [`- [ ] [${B2}] same failure`],
+    settings: { maxProviderRetries: 10 },
+    // Only the request id differs between the failures: still the same failure.
+    behavior: (t) => { n++; outageFail(L.root, t, `backend refused the prompt (request ${1000 + n})`); },
+  });
+  try {
+    await L.waitFor(() => L.events('task_fail', B2).length === 1, 30_000, 'B2 failed');
+    assert.strictEqual(L.dispatches('same failure'), 3, 'stopped after 3 identical failures, not 10 retries');
+    const err = L.events('task_fail', B2)[0].p.error;
+    assert.match(err, /backend refused the prompt \(request \d+\)/, err);
+    assert.match(err, /same failure 3 times in a row/, err);
+    const progress = L.events('task_progress').filter((e) => e.p?.retrying);
+    assert.strictEqual(progress.length, 2);
+    assert.match(progress[0].p.note, /retrying \(1\/10\): error — backend refused the prompt/, progress[0].p.note);
+    assert.match(progress[0].p.detail, /backend refused the prompt/);
+  } finally { await L.stop(); }
+});
+
 const C = 'task-2026-12-18-0c0003';
 await ok('loop: Stop during the outage wait returns at once and keeps the task', async () => {
   process.env.AUTODEV_OUTAGE_TIME_SCALE = '1'; // a REAL 5 s wait to interrupt

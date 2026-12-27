@@ -64,6 +64,7 @@ import type { UsagePayload } from '../base/types';
 import type { ProviderUsage } from '../base/ProviderUsage';
 import { setLatestUsage } from '../base/usageRegistry';
 import { formatSteerBatch } from '../../pendingSteers';
+import { redactThenTruncate } from '../../core/redactSecrets';
 
 /** Callbacks the host injects so hook emission + redaction stay in one place. */
 export interface AcpHostHooks {
@@ -84,6 +85,36 @@ export interface AcpTurnResult {
   /** The turn was ended by `cancelTurn()` escalating to a SIGKILL (the agent
    *  ignored session/cancel). stopReason is 'cancelled' either way. */
   forced?: boolean;
+  /** Wall time of the turn, ms (set by runTurn). */
+  durationMs?: number;
+  /** The turn streamed assistant text or started a tool call (set by runTurn). */
+  hadActivity?: boolean;
+  /** stderr the agent wrote DURING this turn (raw, last ACP_STDERR_TAIL_CHARS at most; set by runTurn). */
+  turnStderr?: string;
+}
+
+/** Rolling stderr tail kept per agent process (the newest output explains a failure). */
+export const ACP_STDERR_TAIL_CHARS = 4000;
+
+/** Append `chunk` to a rolling tail, keeping the last `max` chars. PURE. */
+export function appendStderrTail(tail: string, chunk: string, max: number = ACP_STDERR_TAIL_CHARS): string {
+  const next = tail + chunk;
+  return next.length > max ? next.slice(next.length - max) : next;
+}
+
+/**
+ * The StopFailure payload for a failed turn: the stop reason, the error (at
+ * most 500 chars) and the stderr tail (at most 800 chars, newest end). Both are
+ * redacted BEFORE they are cut, so a cut can never split a secret past the
+ * redaction patterns. A sign-in failure keeps `error: 'reauth_required'`. PURE.
+ */
+export function acpStopFailurePayload(res: AcpTurnResult, stderrTail: string, signedOut: boolean): Record<string, unknown> {
+  const out: Record<string, unknown> = { exit_code: 1, stop_reason: res.stopReason };
+  if (signedOut) { out['error'] = 'reauth_required'; }
+  else if (res.error) { out['error'] = redactThenTruncate(res.error, 500); }
+  const tail = redactThenTruncate((stderrTail || '').trim(), 800, 'tail');
+  if (tail) { out['stderr_tail'] = tail; }
+  return out;
 }
 
 /** A decoded session/update notification (pure; unit-tested). */
@@ -275,6 +306,10 @@ export class AcpSession {
   private _held: Array<{ text: string; key?: string; items: string[]; resolve: (r: AcpTurnResult) => void }> = [];
   private _startCount = 0;
   private earlyStderr = '';
+  /** The LAST ACP_STDERR_TAIL_CHARS of this process's stderr (not the first 4 KB: the newest output explains a failure). */
+  private _stderrTail = '';
+  /** Total stderr chars seen from this process (marks a turn's own stderr in the tail). */
+  private _stderrTotal = 0;
   /** True WHILE session/load is replaying prior history — every session/update
    *  during the replay is dropped (emits ZERO hooks) so a (re)start never
    *  re-spams historical narration + tool_calls to the office feed (Layer A.1). */
@@ -456,6 +491,9 @@ export class AcpSession {
    *  turn. Bounded + only consumed when a clean turn has produced nothing yet, so
    *  it never adds latency to a normal turn. Env: AUTODEV_ACP_TRAILING_CHUNK_MS
    *  (0/negative disables the grace). Default 600ms. */
+  /** Wait this long after a FAILED turn for late stderr before reporting it (ms). */
+  static stderrGraceMs(): number { return 100; }
+
   static trailingChunkGraceMs(): number {
     const raw = process.env['AUTODEV_ACP_TRAILING_CHUNK_MS'] ?? '';
     const n = Number.parseInt(String(raw), 10);
@@ -659,12 +697,16 @@ export class AcpSession {
     this._droppingLine = false;
     this._droppedChars = 0;
     this.earlyStderr = '';
+    this._stderrTail = '';
+    this._stderrTotal = 0;
     child.stdout?.setEncoding('utf8');
     child.stdin?.on('error', () => { /* EPIPE after a failed spawn — teardown is the 'error'/'exit' handler */ });
     child.stdout?.on('data', (chunk: string) => this._onStdout(chunk));
     child.stderr?.on('data', (chunk: Buffer) => {
       const s = chunk.toString();
       if (this.earlyStderr.length < 4000) { this.earlyStderr += s; }
+      this._stderrTail = appendStderrTail(this._stderrTail, s);
+      this._stderrTotal += s.length;
     });
     let spawned = false;
     child.on('spawn', () => { spawned = true; });
@@ -915,6 +957,7 @@ export class AcpSession {
     const idleMs = AcpSession.idleMs();
     const absMs = AcpSession.absMaxMs();
     const turnStart = Date.now();
+    const stderrMark = this._stderrTotal;
     this._bumpActivity(); // arm: the turn has just started (counts as activity)
     let timedOut = false;
     let timeoutReason = '';
@@ -1026,6 +1069,8 @@ export class AcpSession {
       if (this.isAlive() && !cancelled && !this._turnCancelRequested) { this._flushHeld(); } else { this._failHeld('not-sent'); }
     }
     res.emptyOutput = res.clean && !cancelled && !this._turnHadOutput;
+    res.durationMs = Date.now() - turnStart;
+    res.hadActivity = this._turnHadOutput;
     if (cancelled) {
       this.hooks.emitHook('Stop', { stop_reason: 'cancelled' });
       this.hooks.emitHook('SessionEnd', { reason: 'cancelled' });
@@ -1033,9 +1078,14 @@ export class AcpSession {
       this.hooks.emitHook('Stop', {});
       this.hooks.emitHook('SessionEnd', { reason: 'completed' });
     } else {
+      // stderr is a separate pipe: what the agent wrote just before it failed
+      // can land a beat after the error reply. Give it a moment to arrive.
+      if (this.child) { await new Promise<void>((r) => setTimeout(r, AcpSession.stderrGraceMs())); }
       // Say so when it only failed for want of a login: nobody should read it as a crash.
+      const fresh = this._stderrTotal - stderrMark;
+      if (fresh > 0) { res.turnStderr = this._stderrTail.slice(-Math.min(fresh, this._stderrTail.length)); }
       const signedOut = !!res.error && !!this.spec.isAuthFailure?.(res.error);
-      this.hooks.emitHook('StopFailure', { exit_code: 1, ...(signedOut ? { error: 'reauth_required' } : {}) });
+      this.hooks.emitHook('StopFailure', acpStopFailurePayload(res, this._stderrTail, signedOut));
       this.hooks.emitHook('SessionEnd', { reason: 'error' });
     }
     return res;
@@ -1346,4 +1396,6 @@ export class AcpSession {
   }
 
   get stderrSnapshot(): string { return this.earlyStderr; }
+  /** The newest stderr output (rolling, last ACP_STDERR_TAIL_CHARS chars). */
+  get stderrTail(): string { return this._stderrTail; }
 }

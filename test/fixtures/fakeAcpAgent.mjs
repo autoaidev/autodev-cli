@@ -15,8 +15,11 @@
 //       * a prompt received while one is running is QUEUED and run after (Bug A)
 //       * if text contains 'ERRPROMPT' -> answered with a JSON-RPC error at once
 //   - FAKE_ACP_PROMPT_LOG=<file>: every prompt text is appended as a JSON line
+//   - FAKE_ACP_FAIL_FILE=<file>: while that file exists EVERY prompt is answered
+//     with a JSON-RPC error at once (an "instant failure"); FAKE_ACP_STDERR is
+//     written to stderr first
 import process from 'node:process';
-import { appendFileSync as fsAppend } from 'node:fs';
+import { appendFileSync as fsAppend, existsSync as fsExists } from 'node:fs';
 
 // Optional: record what the env says about grok trace uploads (tracePolicy tests).
 if (process.env.FAKE_ACP_ENV_LOG) { try { fsAppend(process.env.FAKE_ACP_ENV_LOG, String(process.env.GROK_TELEMETRY_TRACE_UPLOAD ?? '<unset>') + '\n'); } catch { /* ignore */ } }
@@ -85,6 +88,10 @@ function handle(msg) {
     // Optional: record every prompt text (one JSON string per line).
     if (process.env.FAKE_ACP_PROMPT_LOG) { try { fsAppend(process.env.FAKE_ACP_PROMPT_LOG, JSON.stringify(text) + '\n'); } catch { /* ignore */ } }
     // ERRPROMPT: the agent rejects the prompt with a JSON-RPC error (no turn runs).
+    if (process.env.FAKE_ACP_FAIL_FILE && fsExists(process.env.FAKE_ACP_FAIL_FILE)) {
+      if (process.env.FAKE_ACP_STDERR) { process.stderr.write(process.env.FAKE_ACP_STDERR + '\n'); }
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: 'fake: backend refused the prompt' } }); return;
+    }
     if (text.includes('ERRPROMPT')) { send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: 'fake: prompt rejected' } }); return; }
     queue.push({ id: msg.id, text });
     pump();

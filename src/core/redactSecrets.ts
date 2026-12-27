@@ -64,6 +64,8 @@ const PATTERNS: readonly RedactPattern[] = [
   { name: 'anthropic_key', re: /sk-ant-[A-Za-z0-9_-]{15,}/g, replacement: 'sk-ant-REDACTED' },
   // Generic OpenAI-style `sk-…` keys.
   { name: 'openai_style_key', re: /sk-[A-Za-z0-9]{20,}/g, replacement: 'sk-REDACTED' },
+  // xAI (grok) API keys.
+  { name: 'xai_key', re: /xai-[A-Za-z0-9_-]{20,}/g, replacement: 'xai-REDACTED' },
   // GitHub tokens: gho_/ghp_/ghr_/ghs_/ghu_.
   { name: 'gh_token', re: /gh[oprsu]_[A-Za-z0-9]{20,}/g, replacement: 'gh_REDACTED' },
   // GitHub fine-grained PATs.

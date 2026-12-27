@@ -10,9 +10,13 @@
 // keepalive's seeded session/load in leader mode).
 //
 // Limits (0 disables a single criterion; enabled=false disables recycling):
-//   memory 1500 MB (RSS + swap of process + descendants — 1.10.9: a bloated grok
+//   memory 1500 MB (RSS + swap of grok's OWN processes — 1.10.9: a bloated grok
 //                   sits largely in swap; Linux /proc VmRSS+VmSwap, macOS one `ps`
-//                   call (RSS only), Windows: not measured → only age/turns apply)
+//                   call (RSS only, whole tree), Windows: not measured → only
+//                   age/turns apply). Children grok started (MCP servers, tool
+//                   commands) are reported separately and not compared; processes
+//                   the agent detached into their own session are not counted and
+//                   not killed by a recycle.
 //   age   6 h
 //   turns 150
 //   hard  max(2 × memory, 3500) MB — checked DURING a turn (1.10.9, tui.ts
@@ -31,7 +35,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as child_process from 'child_process';
-import { snapshotProcessTable, descendantsIn } from '../../core/killProcessTree';
+import { snapshotProcessTable, descendantsIn, detachedDescendants } from '../../core/killProcessTree';
 
 export interface RecycleLimits {
   enabled: boolean;
@@ -166,14 +170,69 @@ export function parseVmSwapKb(status: string): number | null {
   return m ? Number(m[1]) : null;
 }
 
-/** Memory of a process tree, MB: resident, swapped out, and their sum. */
-export interface TreeMem { rssMb: number; swapMb: number; totalMb: number }
+/**
+ * Memory of a process tree, MB: resident, swapped out, and their sum
+ * (`totalMb` = `grokMb` + `childrenMb`). `grokMb` is the grok processes
+ * themselves (the root pids — leader / keepalive / client — and any grok
+ * binary below them); `childrenMb` is everything else they started (MCP
+ * servers, tool commands). Only `grokMb` is what grok itself grew to, so that is
+ * what the recycle limits compare. `detachedPids`: descendants that moved to
+ * their own session (setsid daemons the agent started) — not counted, and not
+ * killed by a recycle.
+ */
+export interface TreeMem { rssMb: number; swapMb: number; totalMb: number; grokMb: number; childrenMb: number; detachedPids: number[] }
+
+/** One process's memory and identity, as read from /proc. */
+export interface ProcMemSample { kb: number; swapKb: number; comm: string }
+
+/** Is this process a grok binary (by its comm / argv[0] name)? PURE. */
+export function isGrokProcessName(name: string): boolean {
+  return /grok/i.test(path.basename(String(name || '')));
+}
 
 /**
- * RSS + swap in MB of the given pids AND all their descendants (each pid once).
- * Much of a bloated grok sits in swap, so RSS alone under-counts it. Linux:
- * /proc (VmRSS + VmSwap); macOS/other POSIX: one `ps` call (RSS only — no
- * per-process swap there); Windows: null. Never throws.
+ * PURE accounting over one snapshot: `roots` (always grok), `descendants`
+ * (detached ones already removed) and a sample per pid. null when nothing was
+ * measurable.
+ */
+export function sumTreeMem(roots: number[], descendants: number[], sample: (pid: number) => ProcMemSample | null, detachedPids: number[] = []): TreeMem | null {
+  const rootSet = new Set(roots);
+  const seenPids = new Set<number>();
+  let rss = 0; let swap = 0; let grokKb = 0; let seen = 0;
+  for (const p of [...roots, ...descendants]) {
+    if (seenPids.has(p)) { continue; }
+    seenPids.add(p);
+    const m = sample(p);
+    if (!m) { continue; }
+    seen++;
+    rss += m.kb; swap += m.swapKb;
+    if (rootSet.has(p) || isGrokProcessName(m.comm)) { grokKb += m.kb + m.swapKb; }
+  }
+  if (!seen) { return null; }
+  const total = (rss + swap) / 1024;
+  const grokMb = grokKb / 1024;
+  return { rssMb: rss / 1024, swapMb: swap / 1024, totalMb: total, grokMb, childrenMb: Math.max(0, total - grokMb), detachedPids };
+}
+
+function sampleProcLinux(pid: number): ProcMemSample | null {
+  try {
+    const st = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+    const kb = parseVmRssKb(st);
+    if (kb === null) { return null; }
+    const name = /^Name:\s*(.*)$/m.exec(st)?.[1] ?? '';
+    let argv0 = '';
+    try { argv0 = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')[0] || ''; } catch { /* ignore */ }
+    return { kb, swapKb: parseVmSwapKb(st) ?? 0, comm: isGrokProcessName(argv0) ? argv0 : name };
+  } catch { return null; }
+}
+
+/**
+ * RSS + swap in MB of the given pids AND all their descendants (each pid once),
+ * split into grok's own processes and the rest. Much of a bloated grok sits in
+ * swap, so RSS alone under-counts it. Linux: /proc (VmRSS + VmSwap; descendants
+ * in a different session than their root are left out — see TreeMem); macOS /
+ * other POSIX: one `ps` call (RSS only, no split: grokMb = total); Windows:
+ * null. Never throws.
  */
 export function processTreeMem(rootPids: Array<number | undefined>): TreeMem | null {
   const pids = rootPids.filter((p): p is number => typeof p === 'number' && p > 1);
@@ -182,20 +241,19 @@ export function processTreeMem(rootPids: Array<number | undefined>): TreeMem | n
     if (process.platform === 'linux') {
       const table = snapshotProcessTable();
       if (!table) { return null; }
-      const all = new Set<number>();
-      for (const p of pids) { all.add(p); for (const d of descendantsIn(table, p)) { all.add(d); } }
-      let rss = 0; let swap = 0; let seen = 0;
-      for (const p of all) {
-        try {
-          const st = fs.readFileSync(`/proc/${p}/status`, 'utf8');
-          const v = parseVmRssKb(st);
-          if (v !== null) { rss += v; seen++; swap += parseVmSwapKb(st) ?? 0; }
-        } catch { /* exited */ }
+      const roots = new Set(pids);
+      const desc = new Set<number>();
+      const detached = new Set<number>();
+      for (const p of pids) {
+        const d = descendantsIn(table, p).filter((x) => !roots.has(x));
+        const off = new Set(detachedDescendants(p, d, table));
+        for (const x of d) { if (off.has(x)) { detached.add(x); } else { desc.add(x); } }
       }
-      return seen ? { rssMb: rss / 1024, swapMb: swap / 1024, totalMb: (rss + swap) / 1024 } : null;
+      for (const x of detached) { desc.delete(x); }
+      return sumTreeMem(pids, [...desc], sampleProcLinux, [...detached].sort((a, b) => a - b));
     }
     const mb = processTreeRssMbPs(pids);
-    return mb === null ? null : { rssMb: mb, swapMb: 0, totalMb: mb };
+    return mb === null ? null : { rssMb: mb, swapMb: 0, totalMb: mb, grokMb: mb, childrenMb: 0, detachedPids: [] };
   } catch { return null; }
 }
 

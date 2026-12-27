@@ -174,4 +174,17 @@ ok('stale failure event before taskStartTime is ignored → not hard_fail', () =
   assert.equal(first.kind, 'remind', 'a stale pre-start failure must not taint this turn');
 });
 
+ok('a failed attempt superseded by a NEWER completed turn (grok self-heal retry) → not hard_fail', () => {
+  const events = [
+    ev('StopFailure', { exit_code: 1, stop_reason: 'error' }), ev('SessionEnd', { reason: 'error' }),
+    ev('Notification', { title: 'grok self-heal' }),
+    ev('AgentMessage', { text: 'retried and did the work' }), ev('Stop', {}), ev('SessionEnd', { reason: 'completed' }),
+  ];
+  const { handler } = makeHandler('- [~] multi-turn task', events);
+  assert.equal(handler.decide({ exitedNonZero: false, stdoutError: null }).kind, 'deferred');
+  // …but a failure AFTER the completed turn still counts.
+  const { handler: h2 } = makeHandler('- [ ] t', [ev('SessionEnd', { reason: 'completed' }), ev('StopFailure', { exit_code: 1 }), ev('SessionEnd', { reason: 'error' })]);
+  assert.equal(h2.decide({ exitedNonZero: true, stdoutError: null }).kind, 'hard_fail');
+});
+
 console.log(`\ncliExit hard-fail smoke: ${pass} passed`);

@@ -57,6 +57,13 @@ ok('acpStopFailurePayload: stop_reason + error (≤500) + stderr_tail (≤800, n
   assert.ok(p.stderr_tail.endsWith('at the end') && p.stderr_tail.includes('gh_REDACTED'), p.stderr_tail.slice(-80));
   assert.ok(!p.stderr_tail.includes(FAKE_TOKEN));
 });
+ok('acpStopFailurePayload: an xAI key or Bearer header on stderr never reaches the office', () => {
+  const xai = 'xai-' + 'Zq9'.repeat(20);
+  const p = A.acpStopFailurePayload({ clean: false, stopReason: 'error', error: `invalid key ${xai}` }, `POST /v1/chat Authorization: Bearer ${'Ab1'.repeat(12)}\nkey=${xai}`, false);
+  const j = JSON.stringify(p);
+  assert.ok(!j.includes(xai) && !j.includes('Ab1Ab1Ab1'), j);
+  assert.match(j, /xai-REDACTED/);
+});
 ok('acpStopFailurePayload: sign-in failure keeps error=reauth_required; empty stderr → no stderr_tail', () => {
   const p = A.acpStopFailurePayload({ clean: false, stopReason: 'exception', error: 'Authentication required' }, '  \n', true);
   assert.equal(p.error, 'reauth_required');
@@ -73,6 +80,9 @@ ok('isInstantFailure: failed, < 15 s, no output, not cancelled, not a sign-in fa
   assert.equal(tui.isInstantFailure({ ...base, durationMs: undefined }), false, 'unknown duration');
   assert.equal(tui.isInstantFailure({ ...base, hadActivity: true }), false, 'did work');
   assert.equal(tui.isInstantFailure({ ...base, error: 'grok: not signed in — run grok login' }), false, 'signed out → reauth path');
+  assert.equal(tui.isInstantFailure({ ...base, error: 'API error (status 503 Service Unavailable)' }), false, 'outage → the loop waits it out');
+  assert.equal(tui.isInstantFailure({ ...base, error: 'Internal error', turnStderr: 'xai: 429 Too Many Requests: rate limit' }), false, 'throttle seen on stderr');
+  assert.equal(tui.isInstantFailure({ ...base, error: 'Internal error', turnStderr: 'panic: session state corrupt' }), true, 'non-outage stderr still heals');
   assert.equal(tui.INSTANT_FAIL_HEAL_AT, 2);
   assert.equal(tui.INSTANT_FAIL_NO_LEADER_AT, 3);
 });
@@ -107,10 +117,14 @@ ok('failureSignature folds digit runs; nextRepeatCount counts the same signature
 });
 
 // ── (b) session-aware memory accounting ─────────────────────────────────────
-ok('detachedDescendants: other-session descendants only; unknown sessions are not detached', () => {
-  const sid = { 10: 10, 11: 10, 12: 500, 13: 500, 14: null };
-  assert.deepEqual(K.detachedDescendants(10, [11, 12, 13, 14], (p) => sid[p] ?? null), [12, 13]);
-  assert.deepEqual(K.detachedDescendants(99, [11, 12], () => null), [], 'root unknown → none');
+ok('detachedDescendants: a session change below the root\'s children (and its subtree); unknown sessions are not detached', () => {
+  // 10 root; 11 plain child; 12 child grok put in its own session (MCP server) → NOT detached;
+  // 15 under 11 that called setsid → detached, 16 under it too; 14 unknown session.
+  const parent = new Map([[11, 10], [12, 10], [13, 12], [15, 11], [16, 15], [14, 11]]);
+  const sid = { 10: 10, 11: 10, 12: 500, 13: 500, 15: 700, 16: 700, 14: null };
+  assert.deepEqual(K.detachedDescendants(10, [11, 12, 13, 15, 16, 14], parent, (p) => sid[p] ?? null), [15, 16]);
+  assert.deepEqual(K.detachedDescendants(10, [11, 15], parent, () => null), [], 'unknown sessions → none');
+  assert.deepEqual(K.detachedDescendants(10, [11, 15], null, (p) => sid[p] ?? null), [], 'no table → none');
 });
 ok('sumTreeMem: grokMb = roots + grok binaries, childrenMb = the rest, totalMb = both', () => {
   const s = { 1: { kb: 1024 * 100, swapKb: 1024 * 50, comm: 'node' }, 2: { kb: 1024 * 400, swapKb: 0, comm: 'grok' }, 3: { kb: 1024 * 500, swapKb: 0, comm: 'node' }, 4: { kb: 1024 * 70, swapKb: 0, comm: '/opt/x/bin/grok' } };
@@ -125,18 +139,26 @@ ok('sumTreeMem: grokMb = roots + grok binaries, childrenMb = the rest, totalMb =
   assert.equal(R.isGrokProcessName('node'), false);
 });
 if (process.platform === 'linux') {
-  await okAsync('processTreeMem + terminateProcessTree(keepDetached): a setsid child is neither counted nor killed', async () => {
-    const pidFile = path.join(makeTmp('grok-heal-pids-'), 'pids.json');
+  await okAsync('processTreeMem + terminateProcessTree(keepDetached): a grandchild setsid daemon is neither counted nor killed; a setsid CHILD (MCP-server-like) is', async () => {
+    const dir = makeTmp('grok-heal-pids-');
+    const pidFile = path.join(dir, 'pids.json');
+    const midFile = path.join(dir, 'mid.json');
+    // m: a plain child (like a tool shell) that starts a setsid daemon d; s: a
+    // child the root itself put in its own session (grok does that for MCP servers).
+    const midCode = `const d=require('child_process').spawn('sleep',['31'],{stdio:'ignore',detached:true});`
+      + `require('fs').writeFileSync(${JSON.stringify(midFile)},JSON.stringify({d:d.pid}));setInterval(()=>{},1000)`;
     const code = `const cp=require('child_process');`
-      + `const a=cp.spawn('sleep',['30'],{stdio:'ignore'});`
-      + `const d=cp.spawn('sleep',['31'],{stdio:'ignore',detached:true});`
-      + `require('fs').writeFileSync(${JSON.stringify(pidFile)},JSON.stringify({a:a.pid,d:d.pid}));setInterval(()=>{},1000)`;
+      + `const a=cp.spawn(process.execPath,['-e',${JSON.stringify(midCode)}],{stdio:'ignore'});`
+      + `const s=cp.spawn('sleep',['32'],{stdio:'ignore',detached:true});`
+      + `const t=setInterval(()=>{try{const d=JSON.parse(require('fs').readFileSync(${JSON.stringify(midFile)},'utf8')).d;`
+      + `require('fs').writeFileSync(${JSON.stringify(pidFile)},JSON.stringify({a:a.pid,d,s:s.pid}));clearInterval(t)}catch{}},20);setInterval(()=>{},1000)`;
     const parent = cp.spawn(process.execPath, ['-e', code], { stdio: 'ignore' });
     let pids = null;
     try {
       assert.ok(await waitFor(() => { try { pids = JSON.parse(fs.readFileSync(pidFile, 'utf8')); return true; } catch { return false; } }, 5000), 'children started');
       await sleep(100);
-      assert.notEqual(K.processSessionId(pids.d), K.processSessionId(parent.pid), 'detached child has its own session');
+      assert.notEqual(K.processSessionId(pids.d), K.processSessionId(parent.pid), 'detached daemon has its own session');
+      assert.notEqual(K.processSessionId(pids.s), K.processSessionId(parent.pid), 'setsid child has its own session');
       assert.equal(K.processSessionId(pids.a), K.processSessionId(parent.pid), 'plain child shares the session');
       const m = R.processTreeMem([parent.pid]);
       assert.ok(m, 'measured');
@@ -145,10 +167,11 @@ if (process.platform === 'linux') {
       assert.ok(Math.abs(m.totalMb - (m.grokMb + m.childrenMb)) < 0.01);
       assert.equal(await K.terminateProcessTree(parent.pid, { graceMs: 1000, keepDetached: true }), true);
       assert.ok(await waitFor(() => !alive(pids.a), 3000), 'the plain child was stopped');
-      assert.equal(alive(pids.d), true, 'the detached child was left running');
+      assert.ok(await waitFor(() => !alive(pids.s), 3000), 'the root\'s own setsid child (MCP-server-like) was stopped');
+      assert.equal(alive(pids.d), true, 'the detached daemon was left running');
     } finally {
       try { parent.kill('SIGKILL'); } catch { /* gone */ }
-      if (pids) { for (const p of [pids.a, pids.d]) { try { process.kill(p, 'SIGKILL'); } catch { /* gone */ } } }
+      if (pids) { for (const p of [pids.a, pids.d, pids.s]) { try { process.kill(p, 'SIGKILL'); } catch { /* gone */ } } }
     }
   });
 }

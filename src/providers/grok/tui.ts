@@ -56,6 +56,7 @@ import { classifyGrokTurn, GROK_AUTH_MARKERS, GROK_REAUTH_MESSAGE, isGrokAuthFai
 import { scanGrokTurnEnd, scanGrokFirstToken, scanGrokTurnStart, grokLoopForwardHooks } from '../../core/grokEvents';
 import { newestGrokSessionDir, grokSessionDirFor, getGrokLatestSessionId } from './sessions';
 import { redactSecrets, redactDeep, redactThenTruncate } from '../../core/redactSecrets';
+import { isProviderOutageText } from '../../core/providerOutage';
 import { GrokAcpSession } from './GrokAcpSession';
 import { AcpSession } from '../acp/AcpSession';
 import type { AcpHostHooks } from './GrokAcpSession';
@@ -2367,10 +2368,11 @@ function noteDetached(root: string, pids: number[], log?: (msg: string) => void)
   try { log(msg); } catch { /* ignore */ }
 }
 
-/** `{ rssMb, grokMb, childrenMb, swapMb, rssLimitMb }` for the office status
- *  line, at most once a minute (or `force`, at a turn end); null when not due /
- *  not measurable. `rssMb` is the whole counted tree, RSS + swap (kept for
- *  older readers); `grokMb` grok's own processes (what the limits compare);
+/** `{ rssMb, grokMb, childrenMb, totalMb, swapMb, rssLimitMb }` for the office
+ *  status line, at most once a minute (or `force`, at a turn end); null when not
+ *  due / not measurable. `rssMb` = `grokMb`: grok's own processes, RSS + swap
+ *  (what the limits compare, so the office's red-above-limit stays true);
+ *  `totalMb` the whole counted tree;
  *  `childrenMb` the rest (MCP servers, tool commands); `swapMb` the swap part. */
 function backendMemoryUsage(root: string, force: boolean, log?: (msg: string) => void): Record<string, number> | null {
   try {
@@ -2382,7 +2384,9 @@ function backendMemoryUsage(root: string, force: boolean, log?: (msg: string) =>
     if (mb === null) { return null; }
     const lim = currentRecycleLimits();
     const last = _lastRss.get(root);
-    const out: Record<string, number> = { rssMb: Math.round(last?.totalMb ?? mb), grokMb: Math.round(mb), childrenMb: Math.round(last?.childrenMb ?? 0) };
+    // rssMb stays the number the limits compare (the office colours it against
+    // rssLimitMb: "red = the CLI recycles it"); totalMb adds the children.
+    const out: Record<string, number> = { rssMb: Math.round(mb), grokMb: Math.round(mb), childrenMb: Math.round(last?.childrenMb ?? 0), totalMb: Math.round(last?.totalMb ?? mb) };
     const sw = last?.swapMb;
     if (typeof sw === 'number') { out['swapMb'] = Math.round(sw); }
     if (lim.enabled && lim.maxRssMb > 0) { out['rssLimitMb'] = lim.maxRssMb; }
@@ -2595,11 +2599,15 @@ export function instantFailHealEnabled(env: NodeJS.ProcessEnv = process.env): bo
  * a sign-in failure, shorter than INSTANT_FAIL_MS and without any assistant text
  * or tool call?
  */
-export function isInstantFailure(res: { clean: boolean; stopReason: string; error?: string; durationMs?: number; hadActivity?: boolean }): boolean {
+export function isInstantFailure(res: { clean: boolean; stopReason: string; error?: string; durationMs?: number; hadActivity?: boolean; turnStderr?: string }): boolean {
   if (res.clean || res.stopReason === 'cancelled') { return false; }
   if (res.hadActivity) { return false; }
   if (typeof res.durationMs !== 'number' || !(res.durationMs < INSTANT_FAIL_MS)) { return false; }
   if (res.error && isGrokAuthFailure(res.error)) { return false; }
+  // A provider outage / throttle (5xx, overloaded, rate limit, connection error)
+  // also fails at once, but restarting grok cannot fix it and would throw the
+  // conversation away: the task loop's outage wait owns that case.
+  if (isProviderOutageText(`${res.error ?? ''}\n${res.turnStderr ?? ''}`)) { return false; }
   return true;
 }
 
@@ -2710,7 +2718,7 @@ export function sendGrokAcpPrompt(
     // Persist the session id so a restart can session/load it (resume-on-restart).
     if (sess.sessionId) { try { saveSessionId(root, providerId, sess.sessionId); } catch { /* ignore */ } }
     if (_cancelRequested.has(root)) { endCancelled('before the prompt was sent'); return; }
-    const runTurnSafe = async (s: GrokAcpSession, text: string = promptText): Promise<{ clean: boolean; stopReason: string; error?: string; durationMs?: number; hadActivity?: boolean }> => {
+    const runTurnSafe = async (s: GrokAcpSession, text: string = promptText): Promise<{ clean: boolean; stopReason: string; error?: string; durationMs?: number; hadActivity?: boolean; turnStderr?: string }> => {
       try { return await s.runTurn(text, sink); }
       catch (err) { return { clean: false, stopReason: 'exception', error: (err as Error)?.message ?? String(err) }; }
     };

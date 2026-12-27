@@ -127,18 +127,29 @@ export function processSessionId(pid: number): number | null {
 }
 
 /**
- * PURE: which of `descendants` run in a different session than the root
- * (`sessionOf(root)`)? Unknown sessions (null) are never treated as detached.
+ * PURE: which of `descendants` (parents before children, as descendantsIn
+ * returns them) were detached into their own session BELOW the root's direct
+ * children: a process whose session differs from its PARENT's, plus everything
+ * under it. Direct children of `root` are never detached, whatever their
+ * session: grok itself starts its MCP servers and tool commands with setsid(),
+ * so those are grok's own children, not daemons the agent left behind.
+ * Unknown sessions (null) are never treated as detached.
  */
-export function detachedDescendants(root: number, descendants: number[], sessionOf: (pid: number) => number | null = processSessionId): number[] {
-  const rootSid = sessionOf(root);
-  if (rootSid === null) { return []; }
-  const out: number[] = [];
+export function detachedDescendants(
+  root: number, descendants: number[], table: ProcessTable | null,
+  sessionOf: (pid: number) => number | null = processSessionId,
+): number[] {
+  if (!table) { return []; }
+  const off = new Set<number>();
   for (const d of descendants) {
+    const parent = table.get(d);
+    if (parent === undefined || parent === root) { continue; }
+    if (off.has(parent)) { off.add(d); continue; }
     const s = sessionOf(d);
-    if (s !== null && s !== rootSid) { out.push(d); }
+    const ps = sessionOf(parent);
+    if (s !== null && ps !== null && s !== ps) { off.add(d); }
   }
-  return out;
+  return descendants.filter((d) => off.has(d));
 }
 
 /**
@@ -269,7 +280,7 @@ export function killProcessTree(pid: number, opts?: { signal?: NodeJS.Signals; t
   if (table === undefined) { table = snapshotProcessTable(); }
   const desc = table ? descendantsIn(table, pid) : [];
   // keepDetached: leave descendants that moved to their own session (setsid) alone.
-  const keep = opts?.keepDetached ? new Set(detachedDescendants(pid, desc)) : null;
+  const keep = opts?.keepDetached ? new Set(detachedDescendants(pid, desc, table)) : null;
   for (const d of desc) {
     if (protectedPids.has(d) || keep?.has(d)) { continue; }
     try { process.kill(d, signal); } catch { /* already gone */ }
@@ -342,7 +353,7 @@ export async function terminateProcessTree(
     const protectedPids = selfAndAncestors(table);
     if (protectedPids.has(pid)) { return false; }
     const desc = table ? descendantsIn(table, pid) : [];
-    const keep = opts?.keepDetached ? new Set(detachedDescendants(pid, desc)) : null;
+    const keep = opts?.keepDetached ? new Set(detachedDescendants(pid, desc, table)) : null;
     const tree = [pid, ...desc].filter((p) => !protectedPids.has(p) && !keep?.has(p));
     const keepDetached = !!opts?.keepDetached;
     const waitGone = async (ms: number): Promise<boolean> => {

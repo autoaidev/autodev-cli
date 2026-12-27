@@ -246,7 +246,7 @@ export function processTreeMem(rootPids: Array<number | undefined>): TreeMem | n
       const detached = new Set<number>();
       for (const p of pids) {
         const d = descendantsIn(table, p).filter((x) => !roots.has(x));
-        const off = new Set(detachedDescendants(p, d));
+        const off = new Set(detachedDescendants(p, d, table));
         for (const x of d) { if (off.has(x)) { detached.add(x); } else { desc.add(x); } }
       }
       for (const x of detached) { desc.delete(x); }

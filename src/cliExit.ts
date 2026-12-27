@@ -157,6 +157,7 @@ export class CliExitHandler {
   private scanHooksForFailure(): { failReason: string | null; sawWork: boolean } {
     let failReason: string | null = null;
     let sawWork = false;
+    let superseded = false;
     try {
       const hooksJsonl = path.join(this.workspaceRoot, '.autodev', 'hooks-events.jsonl');
       if (!fs.existsSync(hooksJsonl)) { return { failReason, sawWork }; }
@@ -177,11 +178,14 @@ export class CliExitHandler {
         if (Number.isFinite(ts) && ts < this.taskStartTime) { break; }
         const name = String(ev?.hook_event_name ?? '');
         if (WORK_EVENTS.has(name)) { sawWork = true; continue; }
-        if (failReason) { continue; }
+        if (failReason || superseded) { continue; }
         if (name === 'reauth_required') { failReason = 'reauth_required'; continue; }
         if (name === 'SessionEnd') {
           const r = String(ev?.reason ?? '').trim();
           if (FAIL_REASONS.has(r)) { failReason = r; }
+          // A NEWER turn completed (grok's in-turn retry after a self-heal):
+          // the failure of the attempt before it is not this exit's outcome.
+          else if (r === 'completed') { superseded = true; }
           continue;
         }
         if (name === 'StopFailure') { failReason = 'stop_failure'; continue; }

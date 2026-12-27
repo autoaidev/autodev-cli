@@ -89,6 +89,8 @@ export interface AcpTurnResult {
   durationMs?: number;
   /** The turn streamed assistant text or started a tool call (set by runTurn). */
   hadActivity?: boolean;
+  /** stderr the agent wrote DURING this turn (raw, last ACP_STDERR_TAIL_CHARS at most; set by runTurn). */
+  turnStderr?: string;
 }
 
 /** Rolling stderr tail kept per agent process (the newest output explains a failure). */
@@ -306,6 +308,8 @@ export class AcpSession {
   private earlyStderr = '';
   /** The LAST ACP_STDERR_TAIL_CHARS of this process's stderr (not the first 4 KB: the newest output explains a failure). */
   private _stderrTail = '';
+  /** Total stderr chars seen from this process (marks a turn's own stderr in the tail). */
+  private _stderrTotal = 0;
   /** True WHILE session/load is replaying prior history — every session/update
    *  during the replay is dropped (emits ZERO hooks) so a (re)start never
    *  re-spams historical narration + tool_calls to the office feed (Layer A.1). */
@@ -694,6 +698,7 @@ export class AcpSession {
     this._droppedChars = 0;
     this.earlyStderr = '';
     this._stderrTail = '';
+    this._stderrTotal = 0;
     child.stdout?.setEncoding('utf8');
     child.stdin?.on('error', () => { /* EPIPE after a failed spawn — teardown is the 'error'/'exit' handler */ });
     child.stdout?.on('data', (chunk: string) => this._onStdout(chunk));
@@ -701,6 +706,7 @@ export class AcpSession {
       const s = chunk.toString();
       if (this.earlyStderr.length < 4000) { this.earlyStderr += s; }
       this._stderrTail = appendStderrTail(this._stderrTail, s);
+      this._stderrTotal += s.length;
     });
     let spawned = false;
     child.on('spawn', () => { spawned = true; });
@@ -951,6 +957,7 @@ export class AcpSession {
     const idleMs = AcpSession.idleMs();
     const absMs = AcpSession.absMaxMs();
     const turnStart = Date.now();
+    const stderrMark = this._stderrTotal;
     this._bumpActivity(); // arm: the turn has just started (counts as activity)
     let timedOut = false;
     let timeoutReason = '';
@@ -1075,6 +1082,8 @@ export class AcpSession {
       // can land a beat after the error reply. Give it a moment to arrive.
       if (this.child) { await new Promise<void>((r) => setTimeout(r, AcpSession.stderrGraceMs())); }
       // Say so when it only failed for want of a login: nobody should read it as a crash.
+      const fresh = this._stderrTotal - stderrMark;
+      if (fresh > 0) { res.turnStderr = this._stderrTail.slice(-Math.min(fresh, this._stderrTail.length)); }
       const signedOut = !!res.error && !!this.spec.isAuthFailure?.(res.error);
       this.hooks.emitHook('StopFailure', acpStopFailurePayload(res, this._stderrTail, signedOut));
       this.hooks.emitHook('SessionEnd', { reason: 'error' });

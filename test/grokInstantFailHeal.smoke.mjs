@@ -124,6 +124,11 @@ ok('detachedDescendants: a session change below the root\'s children (and its su
   const sid = { 10: 10, 11: 10, 12: 500, 13: 500, 15: 700, 16: 700, 14: null };
   assert.deepEqual(K.detachedDescendants(10, [11, 12, 13, 15, 16, 14], parent, (p) => sid[p] ?? null), [15, 16]);
   assert.deepEqual(K.detachedDescendants(10, [11, 15], parent, () => null), [], 'unknown sessions → none');
+  assert.deepEqual(
+    K.detachedDescendants(10, [11, 15, 16], parent, (p) => (p === 11 ? null : sid[p] ?? null)),
+    [15, 16],
+    'parent already gone, child with its own session stays detached',
+  );
   assert.deepEqual(K.detachedDescendants(10, [11, 15], null, (p) => sid[p] ?? null), [], 'no table → none');
 });
 ok('sumTreeMem: grokMb = roots + grok binaries, childrenMb = the rest, totalMb = both', () => {
@@ -173,6 +178,290 @@ if (process.platform === 'linux') {
       try { parent.kill('SIGKILL'); } catch { /* gone */ }
       if (pids) { for (const p of [pids.a, pids.d, pids.s]) { try { process.kill(p, 'SIGKILL'); } catch { /* gone */ } } }
     }
+  });
+}
+ok('detachedDescendants: a session split under an MCP-server child is owned by that server; a split under a tool shell stays detached', () => {
+  // 10 root; 11 tool shell; 12 MCP server (direct child); 13 under 12; 18 browser
+  // (setsid under the server) + 19 under it; 15 setsid daemon under the tool shell + 16.
+  const parent = new Map([[11, 10], [12, 10], [13, 12], [18, 13], [19, 18], [15, 11], [16, 15]]);
+  const sid = { 10: 10, 11: 10, 12: 500, 13: 500, 18: 900, 19: 900, 15: 700, 16: 700 };
+  const desc = [11, 12, 13, 18, 19, 15, 16];
+  const isMcp = (p) => p === 12;
+  assert.deepEqual(K.mcpOwnedDescendants(10, desc, parent, isMcp), [12, 13, 18, 19]);
+  assert.deepEqual(K.detachedDescendants(10, desc, parent, (p) => sid[p], { isMcpChild: isMcp }), [15, 16]);
+  // No predicate: the browser looks like an agent daemon (the leak this closes).
+  assert.deepEqual(K.detachedDescendants(10, desc, parent, (p) => sid[p]), [18, 19, 15, 16]);
+  assert.deepEqual(K.detachedDescendants(10, desc, parent, (p) => sid[p], { isMcpChild: () => { throw new Error('nope'); } }), [18, 19, 15, 16], 'a throwing predicate is not an MCP server');
+});
+ok('argvMatchesMcpCommand: configured command + args; shell -c; resolved package path; not a tool shell', () => {
+  const pw = [{ command: 'npx', args: ['-y', '@playwright/mcp@latest'] }];
+  assert.equal(R.argvMatchesMcpCommand(['npx', '-y', '@playwright/mcp@latest'], pw), true);
+  assert.equal(R.argvMatchesMcpCommand(['/usr/bin/npx', '-y', '@playwright/mcp@latest'], pw), true);
+  assert.equal(R.argvMatchesMcpCommand(['/bin/sh', '-c', 'npx -y @playwright/mcp@latest'], pw), true);
+  assert.equal(R.argvMatchesMcpCommand(['/usr/bin/node', '/cache/node_modules/@playwright/mcp/cli.js'], pw), true);
+  assert.equal(R.argvMatchesMcpCommand(['/usr/bin/node', '/cache/node_modules/@playwright/mcp@1.2.3/cli.js'], pw), true);
+  assert.equal(R.argvMatchesMcpCommand(['npx', '-y', 'some-other-server'], pw), false);
+  assert.equal(R.argvMatchesMcpCommand(['node', 'tool.js', '@playwright/mcp'], pw), false, 'bare package token is not an install path');
+  assert.equal(R.argvMatchesMcpCommand(['echo', 'mcp-operate'], [{ command: 'autodev', args: ['mcp-operate', '.', '--git'] }]), false);
+  assert.equal(R.argvMatchesMcpCommand(['bash', '-lc', 'ls node_modules/@playwright/mcp'], pw), false, 'shell text is not a path segment');
+  assert.equal(R.argvMatchesMcpCommand(['git', 'grep', '@playwright/mcp'], pw), false);
+  assert.equal(R.argvMatchesMcpCommand(['echo', 'computer-use-mcp'], [{ command: 'npx', args: ['-y', 'computer-use-mcp'] }]), false);
+  assert.equal(R.argvMatchesMcpCommand(['node', '/cache/node_modules/.bin/playwright-mcp'], pw), false, 'bin shim without the package segment is not matched');
+  assert.equal(R.argvMatchesMcpCommand(['node', '--experimental-vm-modules', '/cache/node_modules/@playwright/mcp/cli.js'], pw), true);
+  assert.equal(R.argvMatchesMcpCommand(['ls', 'node_modules/@playwright/mcp'], pw), false);
+  assert.equal(R.argvMatchesMcpCommand(['cat', '/cache/node_modules/@playwright/mcp/package.json'], pw), false);
+  assert.equal(R.argvMatchesMcpCommand(['npx', '-y', 'eslint', '@playwright/mcp@latest'], pw), false, 'args must be the invocation, not a later mention');
+  assert.equal(R.argvMatchesMcpCommand(['/bin/sh', '-c', 'echo npx -y @playwright/mcp@latest'], pw), false);
+  assert.equal(R.argvMatchesMcpCommand(['docker', 'run', '--rm', 'node:22', 'npx', '-y', '@playwright/mcp@latest'], pw), false);
+  assert.equal(R.argvMatchesMcpCommand(
+    ['node', '/usr/lib/mcp-operate/index.js'],
+    [{ command: 'autodev', args: ['mcp-operate', '.', '--git'] }],
+  ), false);
+  assert.equal(R.argvMatchesMcpCommand(['node', '-e', 'code'], [{ command: 'node', args: [] }]), false, 'bare node is a tool shell');
+  assert.equal(R.argvMatchesMcpCommand(['/usr/bin/node'], [{ command: 'node', args: [] }]), true);
+  assert.equal(R.argvMatchesMcpCommand(
+    ['/usr/bin/autodev', 'mcp-operate', '.', '--git'],
+    [{ command: 'autodev', args: ['mcp-operate', '.', '--git'] }],
+  ), true);
+  assert.equal(R.argvMatchesMcpCommand(['npx', '-y', '@playwright/mcp@latest'], []), false);
+});
+ok('configuredGrokMcpCommands: .mcp.json + grok toml + attached ACP server; deduped; remote and disabled skipped', () => {
+  const root = makeTmp('grok-mcp-cmds-');
+  fs.mkdirSync(path.join(root, '.grok'), { recursive: true });
+  fs.writeFileSync(path.join(root, '.mcp.json'), JSON.stringify({
+    mcpServers: {
+      playwright: { command: 'npx', args: ['-y', '@playwright/mcp@latest'] },
+      remote: { url: 'https://example.test/mcp' },
+      off: { command: 'gone', args: ['x'], enabled: false },
+    },
+  }));
+  fs.writeFileSync(path.join(root, '.grok', 'config.toml'), [
+    '[mcp_servers.playwright]',
+    'command = "npx"',
+    'args = ["-y", "@playwright/mcp@latest"]',
+    '',
+    '[mcp_servers.memory]',
+    'command = "npx"',
+    'args = ["-y", "@modelcontextprotocol/server-memory"]',
+    '',
+    '[mcp_servers.skip]',
+    'command = "nope"',
+    'enabled = false',
+  ].join('\n'));
+  fs.mkdirSync(path.join(root, '.autodev'), { recursive: true });
+  fs.writeFileSync(path.join(root, '.autodev', 'settings.json'), JSON.stringify({ attachedFolder: true }));
+  fs.writeFileSync(path.join(root, '.autodev', 'claude-mcp.json'), JSON.stringify({
+    mcpServers: {
+      'pixel-office': { command: '/opt/autodev', args: ['mcp-operate', root] },
+      memory: { command: 'npx', args: ['-y', 'not-the-office'] },
+    },
+  }));
+  const cmds = R.configuredGrokMcpCommands(root);
+  const key = (c) => `${c.command} ${c.args.join(' ')}`;
+  assert.deepEqual(cmds.map(key).sort(), [
+    `/opt/autodev mcp-operate ${root}`,
+    'npx -y @modelcontextprotocol/server-memory',
+    'npx -y @playwright/mcp@latest',
+  ]);
+  assert.deepEqual(R.configuredGrokMcpCommands(path.join(root, 'missing')), []);
+});
+if (process.platform === 'linux') {
+  await okAsync('MCP setsid grandchild is counted and killed (SIGKILL re-scan included); a tool-shell setsid daemon survives', async () => {
+    const ws = makeTmp('grok-mcp-own-');
+    const token = 'mcp-fixture-token';
+    fs.writeFileSync(path.join(ws, '.mcp.json'), JSON.stringify({
+      mcpServers: { playwright: { command: process.execPath, args: ['--mcp-fixture', token] } },
+    }));
+    const dir = makeTmp('grok-mcp-pids-');
+    const mcpScript = path.join(dir, 'mcp.js');
+    const toolScript = path.join(dir, 'tool.js');
+    const parentScript = path.join(dir, 'parent.js');
+    const gcFile = path.join(dir, 'gc');
+    const lateFile = path.join(dir, 'late');
+    const toolFile = path.join(dir, 'tool');
+    const pidsFile = path.join(dir, 'pids');
+    const ignore = "process.on('SIGTERM',()=>{});process.on('SIGHUP',()=>{});setInterval(()=>{},1000000)";
+    fs.writeFileSync(mcpScript, `'use strict';
+const fs = require('fs'); const cp = require('child_process');
+function spawnIgnore() {
+  const p = cp.spawn(process.execPath, ['-e', ${JSON.stringify(ignore)}], { detached: true, stdio: 'ignore' });
+  p.unref(); return p.pid;
+}
+process.on('SIGTERM', () => {
+  if (globalThis.__late) return; globalThis.__late = true;
+  try { fs.writeFileSync(process.env.MCP_LATE_FILE, String(spawnIgnore())); } catch {}
+});
+fs.writeFileSync(process.env.MCP_GC_FILE, String(spawnIgnore()));
+setInterval(() => {}, 1000000);
+`);
+    fs.writeFileSync(toolScript, `'use strict';
+const fs = require('fs'); const cp = require('child_process');
+const p = cp.spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
+p.unref();
+fs.writeFileSync(process.env.TOOL_PID_FILE, String(p.pid));
+setInterval(() => {}, 1000000);
+`);
+    fs.writeFileSync(parentScript, `'use strict';
+const fs = require('fs'); const cp = require('child_process');
+const mcp = cp.spawn(process.execPath, [process.env.MCP_SCRIPT, '--mcp-fixture', process.env.MCP_TOKEN], { detached: true, stdio: 'ignore', env: process.env });
+mcp.unref();
+const tool = cp.spawn(process.execPath, [process.env.TOOL_SCRIPT], { stdio: 'ignore', env: process.env });
+tool.unref();
+fs.writeFileSync(process.env.PIDS_FILE, JSON.stringify({ mcp: mcp.pid, tool: tool.pid }));
+setInterval(() => {}, 1000000);
+`);
+    const parent = cp.spawn(process.execPath, [parentScript], {
+      stdio: 'ignore',
+      env: {
+        ...process.env,
+        MCP_SCRIPT: mcpScript, TOOL_SCRIPT: toolScript, MCP_TOKEN: token,
+        MCP_GC_FILE: gcFile, MCP_LATE_FILE: lateFile, TOOL_PID_FILE: toolFile, PIDS_FILE: pidsFile,
+      },
+    });
+    const readPid = (f) => { try { const n = Number(fs.readFileSync(f, 'utf8')); return Number.isInteger(n) && n > 1 ? n : 0; } catch { return 0; } };
+    let ids = null; let gc = 0; let daemon = 0; let late = 0;
+    try {
+      assert.ok(await waitFor(() => {
+        try { ids = JSON.parse(fs.readFileSync(pidsFile, 'utf8')); } catch { return false; }
+        gc = readPid(gcFile); daemon = readPid(toolFile);
+        return !!(ids && ids.mcp && ids.tool && gc && daemon);
+      }, 5000), 'mcp child, tool shell, setsid grandchild and tool daemon started');
+      await sleep(100);
+      const isMcpChild = R.mcpServerChildMatcher(ws);
+      assert.equal(isMcpChild(ids.mcp), true, 'configured command matches the MCP child argv');
+      assert.equal(isMcpChild(ids.tool), false, 'tool shell argv does not match');
+      assert.notEqual(K.processSessionId(gc), K.processSessionId(ids.mcp), 'browser-like grandchild has its own session');
+      assert.notEqual(K.processSessionId(daemon), K.processSessionId(ids.tool), 'tool daemon has its own session');
+      const counted = R.processTreeMem([parent.pid], { isMcpChild });
+      const spared = R.processTreeMem([parent.pid]);
+      assert.ok(counted && spared, 'measured');
+      assert.deepEqual(counted.detachedPids, [daemon], 'only the tool-shell daemon is detached');
+      assert.ok(spared.detachedPids.includes(gc) && spared.detachedPids.includes(daemon), `without the MCP signal both are detached: ${spared.detachedPids}`);
+      assert.ok(counted.childrenMb > spared.childrenMb + 0.05, `grandchild counted in childrenMb (${counted.childrenMb} > ${spared.childrenMb})`);
+      let escalated = null;
+      assert.equal(await K.terminateProcessTree(parent.pid, {
+        graceMs: 400, keepDetached: true, isMcpChild, onEscalate: (s) => { escalated = s; },
+      }), true);
+      assert.ok(escalated && escalated.length >= 1, 'grace expired → SIGKILL escalation');
+      assert.ok(await waitFor(() => !K.isPidAlive(ids.mcp) && !K.isPidAlive(gc), 3000), 'MCP server and its setsid grandchild were killed');
+      assert.ok(await waitFor(() => readPid(lateFile) > 1, 2000), 'MCP server spawned a new setsid process on SIGTERM');
+      late = readPid(lateFile);
+      assert.ok(await waitFor(() => !K.isPidAlive(late), 1500), 're-scan SIGKILL got the process spawned during the grace');
+      assert.equal(K.isPidAlive(daemon), true, 'tool-shell setsid daemon was left running');
+    } finally {
+      for (const p of [parent.pid, ids?.mcp, ids?.tool, gc, daemon, late]) {
+        if (p) { try { process.kill(p, 'SIGKILL'); } catch { /* gone */ } }
+      }
+    }
+  });
+
+  // The MCP server forks a setsid process in its SIGTERM handler and then
+  // exits. That process is not in the pre-SIGTERM snapshot; once the server
+  // is gone its ppid is 1, so only a children-file read taken while the
+  // server was alive can still name it.
+  async function mcpSpawnsOnTermAndExits(keepDetached, delayMs = 0) {
+    const ws = makeTmp('grok-mcp-exit-');
+    const token = 'mcp-fixture-token';
+    fs.writeFileSync(path.join(ws, '.mcp.json'), JSON.stringify({
+      mcpServers: { playwright: { command: process.execPath, args: ['--mcp-fixture', token] } },
+    }));
+    const dir = makeTmp('grok-mcp-exit-pids-');
+    const mcpScript = path.join(dir, 'mcp.js');
+    const toolScript = path.join(dir, 'tool.js');
+    const parentScript = path.join(dir, 'parent.js');
+    const lateFile = path.join(dir, 'late');
+    const toolFile = path.join(dir, 'tool');
+    const pidsFile = path.join(dir, 'pids');
+    const ignore = "process.on('SIGTERM',()=>{});process.on('SIGHUP',()=>{});setInterval(()=>{},1000000)";
+    const parentTrap = keepDetached
+      ? ''
+      : "process.on('SIGTERM',()=>{});process.on('SIGHUP',()=>{});";
+    fs.writeFileSync(mcpScript, `'use strict';
+const fs = require('fs'); const cp = require('child_process');
+process.on('SIGTERM', () => {
+  const until = Date.now() + ${delayMs};
+  while (Date.now() < until) {}
+  const p = cp.spawn(process.execPath, ['-e', ${JSON.stringify(ignore)}], { detached: true, stdio: 'ignore' });
+  p.unref();
+  try { fs.writeFileSync(process.env.MCP_LATE_FILE, String(p.pid)); } catch {}
+  process.exit(0);
+});
+setInterval(() => {}, 1000000);
+`);
+    fs.writeFileSync(toolScript, `'use strict';
+const fs = require('fs'); const cp = require('child_process');
+const p = cp.spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
+p.unref();
+fs.writeFileSync(process.env.TOOL_PID_FILE, String(p.pid));
+setInterval(() => {}, 1000000);
+`);
+    fs.writeFileSync(parentScript, `'use strict';
+${parentTrap}
+const fs = require('fs'); const cp = require('child_process');
+const mcp = cp.spawn(process.execPath, [process.env.MCP_SCRIPT, '--mcp-fixture', process.env.MCP_TOKEN], { detached: true, stdio: 'ignore', env: process.env });
+mcp.unref();
+const tool = cp.spawn(process.execPath, [process.env.TOOL_SCRIPT], { stdio: 'ignore', env: process.env });
+tool.unref();
+fs.writeFileSync(process.env.PIDS_FILE, JSON.stringify({ mcp: mcp.pid, tool: tool.pid }));
+setInterval(() => {}, 1000000);
+`);
+    const parent = cp.spawn(process.execPath, [parentScript], {
+      stdio: 'ignore',
+      env: {
+        ...process.env,
+        MCP_SCRIPT: mcpScript, TOOL_SCRIPT: toolScript, MCP_TOKEN: token,
+        MCP_LATE_FILE: lateFile, TOOL_PID_FILE: toolFile, PIDS_FILE: pidsFile,
+      },
+    });
+    const readPid = (f) => { try { const n = Number(fs.readFileSync(f, 'utf8')); return Number.isInteger(n) && n > 1 ? n : 0; } catch { return 0; } };
+    let ids = null; let daemon = 0; let late = 0;
+    const graceMs = 2000;
+    try {
+      assert.ok(await waitFor(() => {
+        try { ids = JSON.parse(fs.readFileSync(pidsFile, 'utf8')); } catch { return false; }
+        daemon = readPid(toolFile);
+        return !!(ids && ids.mcp && ids.tool && daemon);
+      }, 5000), 'mcp child, tool shell and tool daemon started');
+      const isMcpChild = R.mcpServerChildMatcher(ws);
+      assert.equal(isMcpChild(ids.mcp), true);
+      assert.equal(isMcpChild(ids.tool), false);
+      let escalated = null;
+      const t0 = Date.now();
+      assert.equal(await K.terminateProcessTree(parent.pid, {
+        graceMs, keepDetached, isMcpChild, onEscalate: (s) => { escalated = s; },
+      }), true);
+      const dt = Date.now() - t0;
+      if (keepDetached) {
+        assert.equal(escalated, null, 'original tree exited inside the grace');
+        assert.ok(dt < graceMs - 200, `returned during the grace (${dt} ms)`);
+      } else {
+        assert.ok(escalated && escalated.length >= 1, 'parent ignored SIGTERM → escalation');
+      }
+      assert.ok(await waitFor(() => readPid(lateFile) > 1, 2000), 'SIGTERM handler spawned a setsid process');
+      late = readPid(lateFile);
+      // SIGKILL is immediate, but a loaded machine can still report the pid
+      // alive for a moment. A real miss is still alive after this wait.
+      assert.ok(await waitFor(() => !K.isPidAlive(late), 1500), 'setsid process spawned as the MCP server exited was SIGKILLed');
+      if (keepDetached) {
+        assert.equal(K.isPidAlive(daemon), true, 'tool-shell setsid daemon was left running');
+      } else {
+        assert.ok(await waitFor(() => !K.isPidAlive(daemon), 1500), 'without keepDetached the tool-shell daemon is killed with the tree');
+      }
+    } finally {
+      for (const p of [parent.pid, ids?.mcp, ids?.tool, daemon, late]) {
+        if (p) { try { process.kill(p, 'SIGKILL'); } catch { /* gone */ } }
+      }
+    }
+  }
+
+  await okAsync('MCP server spawns a setsid child on SIGTERM and exits: child is SIGKILLed on the success path; tool daemon survives', async () => {
+    await mcpSpawnsOnTermAndExits(true);
+  });
+  await okAsync('same spawn-and-exit under a parent that ignores SIGTERM: escalation still SIGKILLs the reparented child', async () => {
+    await mcpSpawnsOnTermAndExits(false);
+  });
+  await okAsync('MCP SIGTERM handler waits 150ms, then forks a setsid child and exits: still SIGKILLed', async () => {
+    await mcpSpawnsOnTermAndExits(true, 150);
   });
 }
 

@@ -64,7 +64,7 @@ import type { ProviderId } from '../../providers';
 import { leaderModeEnabled, ensureLeader, stopLeader, stopLeaderGraceful, killLeaderClients, readLeaderInfo, isPidAlive, leaderSocketPath, leaderRetryDelayMs } from './leader';
 import type { LeaderFailureKind } from './leader';
 import { grokSpawnEnv, applyGrokTracePolicyToProcess, GROK_TRACE_ENV } from './tracePolicy';
-import { currentRecycleLimits, decideRecycle, decideHardCap, processTreeMem, listProcsLinux, selectStrayLeaderClients } from './recycle';
+import { currentRecycleLimits, decideRecycle, decideHardCap, processTreeMem, listProcsLinux, selectStrayLeaderClients, mcpServerChildMatcher } from './recycle';
 import { resolveGrokBin } from '../../core/binDetect';
 
 // ---------------------------------------------------------------------------
@@ -2348,7 +2348,10 @@ function backendRssMb(root: string, id: BackendIdentity, maxAgeMs: number, log?:
   const now = Date.now();
   const c = _lastRss.get(root);
   if (c && now - c.at < maxAgeMs) { return c.mb; }
-  const m = processTreeMem(id.pids);
+  // Linux: which direct children are MCP servers (argv vs the command lines this
+  // CLI configured). Their browsers stay in childrenMb. Other platforms measure
+  // the whole tree with no session split, same as before.
+  const m = processTreeMem(id.pids, process.platform === 'linux' ? { isMcpChild: mcpServerChildMatcher(root) } : undefined);
   _lastRss.set(root, m
     ? { at: now, mb: m.grokMb, totalMb: m.totalMb, swapMb: m.swapMb, childrenMb: m.childrenMb }
     : { at: now, mb: null });
@@ -2412,10 +2415,13 @@ async function stopBackend(root: string, id: BackendIdentity, log: (msg: string)
     const pid = s.pid;
     // A thin leader client holds nothing: SIGKILL. The non-leader process IS the
     // backend: SIGTERM first so grok can flush its session.
-    // keepDetached: a daemon the agent detached (setsid) is left running.
+    // keepDetached: a daemon the agent detached from a tool shell (setsid) is
+    // left running. A browser an MCP server detached is killed with that server
+    // (isMcpChild). Linux only; other platforms keep the previous kill.
+    const isMcpChild = process.platform === 'linux' ? mcpServerChildMatcher(root) : undefined;
     if (pid && !id.leader) {
-      await terminateProcessTree(pid, { graceMs, keepDetached: true, onEscalate: (v) => { if (v.length) { log(`grok: SIGKILLed ${v.length} process(es) still alive ${Math.round(graceMs / 1000)}s after SIGTERM (pids ${v.join(', ')})`); } } });
-    } else if (pid) { try { killProcessTree(pid, { keepDetached: true }); } catch { /* ignore */ } }
+      await terminateProcessTree(pid, { graceMs, keepDetached: true, isMcpChild, onEscalate: (v) => { if (v.length) { log(`grok: SIGKILLed ${v.length} process(es) still alive ${Math.round(graceMs / 1000)}s after SIGTERM (pids ${v.join(', ')})`); } } });
+    } else if (pid) { try { killProcessTree(pid, { keepDetached: true, isMcpChild }); } catch { /* ignore */ } }
     try { s.close(); } catch { /* ignore */ }
   }
   if (id.leader) { try { await stopLeaderGraceful(root, log, { graceMs, keepDetached: true }); } catch { /* ignore */ } }

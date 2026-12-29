@@ -306,8 +306,14 @@ export function startLoopback(expectedState: string, timeoutMs: number): Promise
       return a && typeof a === 'object' ? a.port : 0;
     };
 
+    // Every socket, so finish() can drop them. server.close() alone waits for a
+    // socket that connected and never sent a request (a browser preconnect, or
+    // any local process), which would hang the sign-in past its own timeout.
+    const sockets = new Set<import('net').Socket>();
     server.on('connection', (sock) => {
-      if (!isLoopbackPeer(sock.remoteAddress)) { sock.destroy(); }
+      if (!isLoopbackPeer(sock.remoteAddress)) { sock.destroy(); return; }
+      sockets.add(sock);
+      sock.on('close', () => { sockets.delete(sock); });
     });
 
     const close = (): void => { finish({ error: 'cancelled' }); };
@@ -337,6 +343,8 @@ export function startLoopback(expectedState: string, timeoutMs: number): Promise
           settled = true;
           if (timer) { clearTimeout(timer); timer = null; }
           server.close(() => res(cb));
+          // Let a reply that is still being written go out first, then drop the rest.
+          setImmediate(() => { for (const s of sockets) { s.destroy(); } sockets.clear(); });
         };
       });
       timer = setTimeout(() => finish({ error: 'timeout' }), timeoutMs);
@@ -446,11 +454,12 @@ export async function exchangeAuthCode(opts: {
   if (!PAT_RE.test(access)) { throw new BrowserLoginError('The office did not return a personal API token (pat_…).', 'invalid_request'); }
   let apiUrl = origin;
   if (typeof body.api_url === 'string' && body.api_url) {
+    // The token came from `origin`, so it works there. A different api_url
+    // (APP_URL behind a proxy, another host name for the same office) is not
+    // followed: the token is never sent to a host the user did not name, and
+    // the minted token is not thrown away.
     const apiOrigin = issuerOrigin(body.api_url);
-    if (!apiOrigin || apiOrigin !== origin) {
-      throw new BrowserLoginError('The office returned an API URL this command will not use.', 'invalid_request');
-    }
-    apiUrl = apiOrigin;
+    if (apiOrigin && apiOrigin === origin) { apiUrl = apiOrigin; }
   }
   let who: string | undefined;
   const user = body.user;
@@ -467,6 +476,8 @@ export async function exchangeAuthCode(opts: {
 export interface BrowserCommand {
   cmd: string;
   args: string[];
+  /** Windows cmd: pass args as written (Node would otherwise escape quotes as \" which cmd does not understand). */
+  windowsVerbatimArguments?: boolean;
 }
 
 /** argv for the system browser, or null when the URL must not be opened. */
@@ -478,8 +489,12 @@ export function systemBrowserCommand(url: string): BrowserCommand | null {
   if (u.protocol !== 'https:' && u.protocol !== 'http:') { return null; }
   if (process.platform === 'darwin') { return { cmd: 'open', args: [url] }; }
   // One /c string so cmd does not split the query on `&`. Quotes keep the URL intact.
+  // /s strips the outer pair, so the command is wrapped once more, and it must go
+  // verbatim: Node's default quoting turns `"` into `\"`, which cmd reads literally.
+  // `%` is percent-encoded by URL, so cmd sees no %VAR% to expand.
   if (process.platform === 'win32') {
-    return { cmd: 'cmd', args: ['/d', '/s', '/c', `start "" "${url.replace(/"/g, '')}"`] };
+    const safe = u.href.replace(/["^]/g, '');
+    return { cmd: 'cmd', args: ['/d', '/s', '/c', `"start "" "${safe}""`], windowsVerbatimArguments: true };
   }
   return { cmd: 'xdg-open', args: [url] };
 }
@@ -489,7 +504,11 @@ export function openSystemBrowser(url: string): boolean {
   const spec = systemBrowserCommand(url);
   if (!spec) { return false; }
   try {
-    const child = spawn(spec.cmd, spec.args, { detached: true, stdio: 'ignore' });
+    const child = spawn(spec.cmd, spec.args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsVerbatimArguments: spec.windowsVerbatimArguments === true,
+    });
     child.on('error', () => { /* opener missing — the printed URL still works */ });
     child.unref();
     return true;
@@ -507,6 +526,35 @@ export interface BrowserLoginOptions {
   /** Defaults to {@link openSystemBrowser}. Tests pass their own. */
   openBrowser?: (url: string) => void | Promise<void>;
   onBrowserError?: (message: string) => void;
+  /**
+   * Headless fallback: offer each pasted line (the address the browser ended
+   * on) to `accept`, which returns true once one is our redirect with our
+   * state. Called after the link is shown. `signal` aborts when either path
+   * wins, so the reader must stop and release stdin.
+   */
+  readPasted?: (redirectUri: string, accept: (text: string) => boolean, signal: AbortSignal) => Promise<void>;
+}
+
+/**
+ * The address a browser on ANOTHER computer ends on after sign-in: it cannot
+ * reach this machine's 127.0.0.1, so the user copies it from the address bar.
+ * It must be our exact redirect URI with the same state, as on the loopback.
+ * Returns null for input that is not that.
+ */
+export function parsePastedRedirect(input: string, expectedState: string, redirectUri: string): LoopbackCallback | null {
+  const raw = String(input ?? '').trim();
+  if (!raw || raw.length > 4096) { return null; }
+  let u: URL;
+  try { u = new URL(raw); }
+  catch { return null; }
+  if (`${u.protocol}//${u.host}${u.pathname}` !== redirectUri) { return null; }
+  const state = u.searchParams.get('state') ?? '';
+  if (state.length > 256 || !safeEqualString(state, expectedState)) { return null; }
+  const error = u.searchParams.get('error');
+  if (error) { return { error, errorDescription: u.searchParams.get('error_description') ?? undefined }; }
+  const code = u.searchParams.get('code') ?? '';
+  if (!code || code.length > 512 || /[\s\u0000]/.test(code)) { return null; }
+  return { code };
 }
 
 /**
@@ -540,7 +588,26 @@ export async function runBrowserLogin(opts: BrowserLoginOptions): Promise<Accoun
         const message = err instanceof Error ? err.message : 'Could not open a browser.';
         opts.onBrowserError?.(message);
       });
-    const cb = await wait.done;
+    let cb: LoopbackCallback;
+    if (opts.readPasted) {
+      const stop = new AbortController();
+      let fromPaste!: (cb: LoopbackCallback) => void;
+      const pasted = new Promise<LoopbackCallback>((res) => { fromPaste = res; });
+      const accept = (text: string): boolean => {
+        if (stop.signal.aborted) { return false; }
+        const parsed = parsePastedRedirect(text, state, wait.redirectUri);
+        if (!parsed) { return false; }
+        fromPaste(parsed);
+        return true;
+      };
+      // A reader that fails or ends only loses the paste path; the loopback keeps waiting.
+      void Promise.resolve().then(() => opts.readPasted?.(wait.redirectUri, accept, stop.signal)).catch(() => { /* ignore */ });
+      try { cb = await Promise.race([wait.done, pasted]); }
+      finally { stop.abort(); }
+      wait.close();
+    } else {
+      cb = await wait.done;
+    }
     closeWait = null;
     if (cb.error === 'cancelled') { throw new BrowserLoginError('Browser sign-in was cancelled.', 'cancelled'); }
     if (cb.error === 'timeout') {

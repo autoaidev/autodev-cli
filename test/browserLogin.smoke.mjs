@@ -21,6 +21,7 @@ import {
   failureTextIsSso,
   isLoopbackRedirect,
   isSsoEnforcement,
+  parsePastedRedirect,
   runBrowserLogin,
   startLoopback,
   systemBrowserCommand,
@@ -31,6 +32,7 @@ const CLI = path.join(repo, 'bin', 'autodev.js');
 const HINT = 'Your organization requires single sign-on. Run `autodev login` to sign in with your browser.';
 
 let passed = 0;
+let lastAuthorize = '';
 const ok = (name) => { passed++; console.log(`  ✓ ${name}`); };
 
 function listen(server) {
@@ -288,7 +290,7 @@ try {
 
   await withOffice(async (req, raw) => {
     if (req.method === 'POST' && (req.url ?? '').startsWith('/oauth/token')) {
-      const body = JSON.parse(raw);
+      JSON.parse(raw);
       return {
         status: 200,
         body: {
@@ -301,26 +303,123 @@ try {
     }
     return { status: 404, body: {} };
   }, async (origin) => {
-    await assert.rejects(
-      () => runBrowserLogin({
+    // The token was issued by `origin`; a different api_url (APP_URL behind a
+    // proxy, a second host name) is not followed, and the minted token is kept.
+    const grant = await runBrowserLogin({
+      issuer: origin,
+      deviceName: 'box',
+      timeoutMs: 5000,
+      openBrowser: async (authorize) => {
+        const u = new URL(authorize);
+        const redirect = u.searchParams.get('redirect_uri');
+        const state = u.searchParams.get('state');
+        await httpStatus(`${redirect}?code=authcode123&state=${encodeURIComponent(state)}`);
+      },
+    });
+    assert.equal(grant.apiUrl, origin);
+    assert.equal(grant.accessToken, 'pat_otherhosttoken01');
+  });
+  ok('an api_url for another host is not followed; the token stays bound to the issuer');
+
+  // A socket that connects and never sends a request (browser preconnect, or
+  // any local process) must not hold the sign-in open after the code arrives.
+  {
+    const state = 'idle-socket-state-value-1234567890123456789';
+    const wait = await startLoopback(state, 60_000);
+    const port = Number(new URL(wait.redirectUri).port);
+    const idle = net.connect(port, '127.0.0.1');
+    await new Promise((r) => idle.on('connect', r));
+    idle.on('error', () => {});
+    const t0 = Date.now();
+    await httpStatus(`${wait.redirectUri}?code=abc&state=${encodeURIComponent(state)}`);
+    const cb = await Promise.race([wait.done, new Promise((r) => setTimeout(() => r('hung'), 3000))]);
+    assert.deepEqual(cb, { code: 'abc' }, 'an idle socket kept the loopback open');
+    assert.ok(Date.now() - t0 < 3000);
+    await portClosed(port);
+    idle.destroy();
+    ok('an idle local socket does not hang the loopback after the code arrives');
+  }
+  {
+    const wait = await startLoopback('idle-socket-timeout-state-12345678901234567', 200);
+    const port = Number(new URL(wait.redirectUri).port);
+    const idle = net.connect(port, '127.0.0.1');
+    await new Promise((r) => idle.on('connect', r));
+    idle.on('error', () => {});
+    const cb = await Promise.race([wait.done, new Promise((r) => setTimeout(() => r('hung'), 3000))]);
+    assert.deepEqual(cb, { error: 'timeout' }, 'an idle socket kept the loopback open past its timeout');
+    await portClosed(port);
+    idle.destroy();
+    ok('an idle local socket does not stretch the timeout');
+  }
+
+  // Headless: the browser is elsewhere, so the user pastes the address it ended on.
+  {
+    const redirect = 'http://127.0.0.1:4567/callback';
+    const st = 'paste-state-value-12345678901234567890123456';
+    assert.deepEqual(parsePastedRedirect(`  ${redirect}?code=c1&state=${st}  `, st, redirect), { code: 'c1' });
+    assert.equal(parsePastedRedirect(`${redirect}?code=c1&state=wrong`, st, redirect), null);
+    assert.equal(parsePastedRedirect(`${redirect}?code=c1`, st, redirect), null);
+    assert.equal(parsePastedRedirect(`http://127.0.0.1:4568/callback?code=c1&state=${st}`, st, redirect), null);
+    assert.equal(parsePastedRedirect(`https://evil.example/callback?code=c1&state=${st}`, st, redirect), null);
+    assert.equal(parsePastedRedirect('c1', st, redirect), null);
+    assert.deepEqual(parsePastedRedirect(`${redirect}?error=access_denied&state=${st}`, st, redirect), { error: 'access_denied', errorDescription: undefined });
+    ok('a pasted redirect must be this login\'s exact callback with its state');
+  }
+  {
+    let tokenBody;
+    await withOffice(async (req, raw) => {
+      if (req.method === 'POST' && (req.url ?? '').startsWith('/oauth/token')) {
+        tokenBody = JSON.parse(raw);
+        return { status: 200, body: { access_token: 'pat_pastedflowtoken01', token_type: 'Bearer', api_url: new URL(`http://${req.headers.host}`).origin } };
+      }
+      return { status: 404, body: {} };
+    }, async (origin) => {
+      let aborted = false;
+      let rejectedFirst;
+      const grant = await runBrowserLogin({
         issuer: origin,
         deviceName: 'box',
         timeoutMs: 5000,
-        openBrowser: async (authorize) => {
-          const u = new URL(authorize);
-          const redirect = u.searchParams.get('redirect_uri');
-          const state = u.searchParams.get('state');
-          await httpStatus(`${redirect}?code=authcode123&state=${encodeURIComponent(state)}`);
+        openBrowser: () => {},
+        readPasted: async (redirectUri, accept, signal) => {
+          signal.addEventListener('abort', () => { aborted = true; });
+          // The page the user saw says the code; they paste the wrong thing first.
+          rejectedFirst = accept('not a url');
+          const authorize = lastAuthorize;
+          const s = new URL(authorize).searchParams.get('state');
+          assert.equal(accept(`${redirectUri}?code=pasted-code&state=${encodeURIComponent(s)}`), true);
         },
-      }),
-      (err) => {
-        assert.ok(err instanceof BrowserLoginError);
-        assert.equal(String(err.message).includes('pat_otherhosttoken01'), false);
-        return true;
-      },
-    );
-  });
-  ok('a token response aimed at another host is refused and the token is not echoed');
+        onAuthorizeUrl: (u) => { lastAuthorize = u; },
+      });
+      assert.equal(rejectedFirst, false);
+      assert.equal(grant.accessToken, 'pat_pastedflowtoken01');
+      assert.equal(tokenBody.code, 'pasted-code');
+      assert.equal(codeChallengeS256(tokenBody.code_verifier).length, 43);
+      assert.equal(aborted, true, 'the paste reader is told to stop');
+      await portClosed(Number(new URL(tokenBody.redirect_uri).port));
+    });
+    ok('headless: a pasted redirect finishes sign-in and the loopback port is released');
+  }
+
+  // Windows: cmd must get the URL verbatim inside one quoted /c string.
+  {
+    const real = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      const url = 'https://example.com/oauth/authorize?a=1&b=2&state=x%22y';
+      const spec = systemBrowserCommand(url);
+      assert.equal(spec.cmd, 'cmd');
+      assert.equal(spec.windowsVerbatimArguments, true);
+      assert.deepEqual(spec.args.slice(0, 3), ['/d', '/s', '/c']);
+      assert.equal(spec.args[3], `"start "" "${url}""`);
+      const evil = systemBrowserCommand('https://example.com/?q="&calc&"^x');
+      assert.equal(/"[^"]*&calc/.test(evil.args[3].slice(1, -1).replace(/^start "" /, '')), true);
+      assert.equal(evil.args[3].includes('^'), false);
+    } finally {
+      Object.defineProperty(process, 'platform', real);
+    }
+    ok('Windows opener passes one verbatim quoted cmd string');
+  }
 
   await withOffice(async () => ({ status: 400, body: { error: 'invalid_grant' } }), async (origin) => {
     await assert.rejects(

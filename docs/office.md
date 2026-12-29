@@ -27,7 +27,10 @@ this process). It stores the personal access token (`pat_…`) after checking it
 with `GET /api/offices`, in `~/.autodev/config.json` and `~/.autodev/remote.json`
 (mode 0600). On success it prints `✓ connected as <you> · N offices`. The token
 is never printed. Use `--url` for a self-hosted office. If a browser cannot
-open, paste the printed link.
+open, paste the printed link. Over SSH, or with the browser on another
+computer, the browser cannot reach this machine's `127.0.0.1`: after signing
+in, copy the address the browser ends on (`http://127.0.0.1:<port>/callback?…`)
+and paste it into the terminal. It must carry this login's `state`.
 
 Password sign-in (`--email`, `--password`, or `--password-stdin`) remains for
 offices that still accept it. If the office requires single sign-on, that path

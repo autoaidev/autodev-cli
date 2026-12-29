@@ -96,6 +96,27 @@ function ask(question: string): Promise<string> {
   return new Promise((resolve) => rl.question(question, (a) => { rl.close(); resolve(a.trim()); }));
 }
 
+/**
+ * Headless browser sign-in: the browser may be on another computer, where
+ * 127.0.0.1 is not this machine. Read pasted lines until one is our redirect
+ * (checked by `accept`), or the loopback wins and `signal` aborts.
+ */
+function readPastedRedirect(redirectUri: string, accept: (text: string) => boolean, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) { resolve(); return; }
+    const rl = readline.createInterface({ input: process.stdin, terminal: false });
+    const stop = (): void => { rl.close(); };
+    signal.addEventListener('abort', stop, { once: true });
+    rl.on('close', () => { signal.removeEventListener('abort', stop); resolve(); });
+    log.gray(`  Browser on another computer? After signing in, copy the address it ends on (${redirectUri}?…) and paste it here.`);
+    rl.on('line', (line) => {
+      if (!line.trim()) { return; }
+      if (accept(line)) { rl.close(); return; }
+      log.warn('That is not the sign-in address for this login. Paste the full address from the browser, or wait for the browser.');
+    });
+  });
+}
+
 /** Prompt for a secret without echoing it to the terminal. */
 function askHidden(question: string): Promise<string> {
   return new Promise((resolve) => {
@@ -253,6 +274,7 @@ export function loginCommand(program: Command): void {
             },
             openBrowser: (url) => { openSystemBrowser(url); },
             onBrowserError: (message) => { log.warn(`Could not open a browser (${message}). Use the link above.`); },
+            readPasted: process.stdin.isTTY && !opts.json ? readPastedRedirect : undefined,
           });
           token = grant.accessToken;
           browserWho = grant.who;

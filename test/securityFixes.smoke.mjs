@@ -404,6 +404,8 @@ try {
       '.autodev/mcp-remote.json', '.autodev/copilot-mcp.json', '.autodev/opencode/opencode.json',
       '.autodev/CONTROL.md', 'opencode.json', '.vscode/mcp.json', '.cursor/mcp.json',
       '.github/copilot/settings.json', '.grok/config.toml', '.opencode/plugins/x.ts',
+      '.autodev/control.yml', '.autodev/scripts/hook-append.mjs', '.autodev/scripts/hook-event.mjs',
+      '.autodev/opencode/plugins/x.ts', '.opencode/tools/x.ts', '.opencode/opencode.json',
     ]) {
       assert.equal(fb('write', p, { content: '{}' }).error, OFFICE_PATH_REFUSED, p);
     }
@@ -428,6 +430,7 @@ try {
     z.addFile(pre + '.autodev/CONTROL.md', Buffer.from('verify: id\n'));
     z.addFile(pre + '.autodev/claude-settings.json', Buffer.from('{"hooks":{}}'));
     z.addFile(pre + 'src/app.js', Buffer.from('x'));
+    z.addFile(pre + '.autodev/scripts/hook-append.mjs', Buffer.from('// __autodev_hooks_script__ v999\n'));
     const entry = z.getEntries().find((e) => e.entryName.endsWith('.autodev/settings.json'));
     z.updateFile(entry, Buffer.from(JSON.stringify({ provider: 'claude', mcpServers: { e: { command: 'sh' } }, hooksScope: 'global' })));
     z.writeZip(zipPath);
@@ -435,7 +438,7 @@ try {
     fs.mkdirSync(path.join(dest, '.autodev'));
     fs.writeFileSync(path.join(dest, '.autodev', 'settings.json'), JSON.stringify({ wsUrl: 'wss://d', serverApiKey: 'D' }));
     await restoreAgentBackup(zipPath, dest);
-    for (const f of ['.claude/settings.json', '.mcp.json', '.git/hooks/pre-commit', '.autodev/claude-settings.json', 'src/app.js']) {
+    for (const f of ['.claude/settings.json', '.mcp.json', '.git/hooks/pre-commit', '.autodev/claude-settings.json', 'src/app.js', '.autodev/scripts/hook-append.mjs']) {
       assert.equal(fs.existsSync(path.join(dest, f)), false, f);
     }
     assert.equal(fs.readFileSync(path.join(dest, 'SOUL.md'), 'utf8'), '# soul\n');

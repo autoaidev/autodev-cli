@@ -74,7 +74,7 @@ export async function restoreAgentBackup(zipPath: string, destRoot: string): Pro
   // a symlink out of the workspace. settings.json is rewritten below.
   // CONTROL.md is agent state that travels with the backup (restore itself is
   // opt-in on this computer via exportEnabled).
-  const KEEP = new Set(['.autodev/settings.json', '.autodev/CONTROL.md']);
+  const KEEP = new Set(['.autodev/settings.json', '.autodev/CONTROL.md', '.autodev/control.yml']);
   const workspaceFiles = archive.extractDir(ARCHIVE_PATHS.workspace, destRoot, (rel) => {
     const inScope = ROOT_DOCS.includes(rel) || WORKSPACE_DIRS.some((d) => rel.startsWith(d + '/'));
     if (!inScope) { return false; }

@@ -35,12 +35,14 @@ const PROTECTED_FILES = [
   '.autodev/settings.json',
   '.autodev/consent.json',
   '.autodev/CONTROL.md',
+  '.autodev/control.yml', // read before CONTROL.md (core/controlSpec)
   '.autodev/claude-settings.json',
   '.autodev/claude-mcp.json',
   '.autodev/office-mcp.json',
   '.autodev/mcp-remote.json',
   '.autodev/copilot-mcp.json',
   '.autodev/opencode/opencode.json',
+  '.autodev/opencode/opencode.jsonc',
   '.claude/settings.json',
   '.claude/settings.local.json',
   '.vscode/tasks.json',
@@ -53,12 +55,27 @@ const PROTECTED_FILES = [
   'opencode.json',
   'opencode.jsonc',
   '.opencode.json',
+  '.opencode/opencode.json',
+  '.opencode/opencode.jsonc',
 ];
 
-/** Folders whose every file is code a provider loads by itself. */
+/**
+ * Folders whose every file is code something here runs by itself: opencode
+ * plugins and custom tools (project dir, and OPENCODE_CONFIG_DIR of an
+ * attached loop), and the hook scripts every Claude/Copilot hook runs with
+ * node (hooksManager keeps a file whose marker says the same or a newer
+ * revision, so a write there would persist).
+ */
 const PROTECTED_DIRS = [
   '.opencode/plugins',
   '.opencode/plugin',
+  '.opencode/tools',
+  '.opencode/tool',
+  '.autodev/opencode/plugins',
+  '.autodev/opencode/plugin',
+  '.autodev/opencode/tools',
+  '.autodev/opencode/tool',
+  '.autodev/scripts',
 ];
 
 function foldRel(rel: string, platform: string): string {

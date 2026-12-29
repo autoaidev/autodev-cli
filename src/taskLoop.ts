@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
-import { execSync } from 'child_process';
+import { execFileSync, execSync } from 'child_process';
 import { parseTodo, pickNextTask, countRemaining, Task, pruneTodoToArchive, shortId, stableIdForLine, stableIdSalt, isFailedLine, isCancelledLine, stableIdsForLines, RequeueCandidate, archivedTaskIds, listFailedTasks } from './todo';
 import { todoWriter } from './todoWriteManager';
 import { buildPrompt } from './prompt';
@@ -798,35 +798,44 @@ export class TaskLoopRunner implements LoopControl {
   // ── git primitives for the verify_and_keep gate ───────────────────────────
   // Only ever called on gate-active paths (CONTROL.md present). All swallow
   // errors so a non-git or dirty-index workspace never crashes the loop.
-  private _git(root: string, args: string): string {
+  /** git with an argv array. Never a shell: the commit message is office task text. */
+  private _git(root: string, args: readonly string[]): string {
     try {
-      return execSync(`git ${args}`, { cwd: root, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+      return execFileSync('git', args as string[], {
+        cwd: root,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        encoding: 'utf8',
+        windowsHide: true,
+      }).trim();
     } catch { return ''; }
   }
   /** Current HEAD sha, or '' if not a git repo / no commits. */
-  private _gitHead(root: string): string { return this._git(root, 'rev-parse HEAD'); }
+  private _gitHead(root: string): string { return this._git(root, ['rev-parse', 'HEAD']); }
   /** Hard-reset the working tree back to a previous commit (discard the task's work). */
   private _gitResetHard(root: string, sha: string): void {
-    if (sha) { this._git(root, `reset --hard ${sha}`); }
+    if (/^[0-9a-f]{4,64}$/.test(sha)) { this._git(root, ['reset', '--hard', '--end-of-options', sha]); }
   }
   /** Stage everything and commit; a no-op commit (nothing changed) is swallowed. */
   private _gitCommitAll(root: string, message: string, taskId?: string): void {
-    this._git(root, 'add -A');
+    this._git(root, ['add', '-A']);
     // On a public PR branch the message must not carry an internal link. No-op otherwise.
-    const safe = publicCommitMessage(root, taskId, message).replace(/"/g, "'").split('\n')[0].slice(0, 200);
-    this._git(root, `commit -m "${safe}"`);
+    // Passed as one argv element, so quotes and `$(...)` in the task text are data.
+    const safe = publicCommitMessage(root, taskId, message).split('\n')[0].slice(0, 200);
+    this._git(root, ['commit', '-m', safe]);
   }
   /** Files changed since `sha` (tracked diff + untracked), repo-relative. */
   private _gitChangedFiles(root: string, sha: string): string[] {
-    const diff = this._git(root, `diff --name-only ${sha}`);
-    const untracked = this._git(root, 'ls-files --others --exclude-standard');
+    if (!/^[0-9a-f]{4,64}$/.test(sha)) { return []; }
+    const diff = this._git(root, ['diff', '--name-only', '--end-of-options', sha]);
+    const untracked = this._git(root, ['ls-files', '--others', '--exclude-standard']);
     const set = new Set<string>();
     for (const f of (diff + '\n' + untracked).split(/\r?\n/)) { if (f.trim()) { set.add(f.trim()); } }
     return [...set];
   }
   /** Compact "+A/-D" line-delta since `sha` for the journal ΔC column. */
   private _gitDeltaComplexity(root: string, sha: string): string {
-    const stat = this._git(root, `diff --shortstat ${sha}`);
+    if (!/^[0-9a-f]{4,64}$/.test(sha)) { return '-'; }
+    const stat = this._git(root, ['diff', '--shortstat', '--end-of-options', sha]);
     const ins = stat.match(/(\d+) insertion/);
     const del = stat.match(/(\d+) deletion/);
     if (!ins && !del) { return '-'; }
@@ -1793,17 +1802,32 @@ export class TaskLoopRunner implements LoopControl {
   private _handleExportConfig(exportEnabled: boolean, exportDailyBackup: boolean, agentId: string): void {
     const root = this._workspaceRoot;
     if (!root) return;
-    // Attached folder (the user's own project): export/restore are refused, so
-    // the office can never switch them on remotely here.
-    if (isAttachedRoot(root) && (exportEnabled || exportDailyBackup)) {
-      this._cb?.log('🔒 export_config ignored — backups are disabled in an attached folder (your own project)');
-      exportEnabled = false;
-      exportDailyBackup = false;
-    }
+    // The office may turn these OFF, never ON. Only the person at this computer
+    // opts in (`autodev config set exportEnabled true`). A backup restore keeps
+    // the same rule: the destination's current values win.
     try {
       const { loadSettingsForRoot: load, settingsWritePath } = require('./core/settingsLoader') as typeof import('./core/settingsLoader');
       const current = load(root);
-      if (current.exportEnabled === exportEnabled && current.exportDailyBackup === exportDailyBackup && (!agentId || current.agentId === agentId)) return;
+      let nextEnabled = exportEnabled === true;
+      let nextDaily = exportDailyBackup === true;
+      if (nextEnabled && !current.exportEnabled) {
+        this._cb?.log('🔒 export_config ignored enable — exportEnabled stays off until it is set on this computer');
+        nextEnabled = false;
+      }
+      if (nextDaily && !current.exportDailyBackup) {
+        this._cb?.log('🔒 export_config ignored enable — exportDailyBackup stays off until it is set on this computer');
+        nextDaily = false;
+      }
+      // Attached folder (the user's own project): export/restore are refused, so
+      // the office can never switch them on remotely here.
+      if (isAttachedRoot(root) && (exportEnabled || exportDailyBackup)) {
+        this._cb?.log('🔒 export_config ignored — backups are disabled in an attached folder (your own project)');
+        nextEnabled = false;
+        nextDaily = false;
+      }
+      if (current.exportEnabled === nextEnabled && current.exportDailyBackup === nextDaily && (!agentId || current.agentId === agentId)) return;
+      exportEnabled = nextEnabled;
+      exportDailyBackup = nextDaily;
       // Merge ONLY these keys (never a full-defaults dump), and refuse — write
       // nothing — when settings.json does not parse (updateJsonConfig throws).
       // settings.json holds serverApiKey + the wsUrl token — write owner-only.

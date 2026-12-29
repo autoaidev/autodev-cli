@@ -10,6 +10,7 @@
 // ---------------------------------------------------------------------------
 
 import { spawn } from 'child_process';
+import { spawnSpec, type SpawnSpec } from './core/noShell';
 
 export type McpInstallStatus = 'installed' | 'missing-runner' | 'missing-package' | 'unknown';
 
@@ -33,13 +34,68 @@ export function invalidateMcpInstallCache(): void {
   _pkgCache.clear();
 }
 
-function _runProbe(cmd: string, args: string[], timeoutMs: number, useShell: boolean): Promise<{ code: number | null; stdout: string }> {
+/**
+ * A single argv token that may be passed to npm / uv / which. Flags may start
+ * with `-` but only as a flag grammar (`-g`, `--depth=0`). Package names follow
+ * npm's rules and never start with `-` or contain shell metacharacters.
+ */
+export function isSafeProbeToken(s: string): boolean {
+  if (typeof s !== 'string' || s.length === 0 || s.length > 214) { return false; }
+  // Scoped npm package. The only slash allowed anywhere in a probe token.
+  if (/^@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/.test(s)) { return true; }
+  // Bare command, tool, or unscoped package. No slash, no leading dash.
+  if (/^[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(s)) { return true; }
+  // Probe flags we pass ourselves (`-g`, `--depth=0`). Not an arbitrary option.
+  return /^--?[A-Za-z0-9][A-Za-z0-9._=-]*$/.test(s);
+}
+
+/** npm package name (scoped or not): lowercase, no leading `-` / `.` / `_`, no shell metacharacters. */
+export function isNpmPackageName(name: string): boolean {
+  if (typeof name !== 'string' || name.length === 0 || name.length > 214) { return false; }
+  if (name.startsWith('-') || name.startsWith('.') || name.startsWith('_')) { return false; }
+  return /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(name);
+}
+
+/** uv tool name. Same metacharacter ban; uv preserves the distribution's case. */
+export function isUvToolName(name: string): boolean {
+  if (typeof name !== 'string' || name.length === 0 || name.length > 214) { return false; }
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name);
+}
+
+function winProbeFile(cmd: string): string {
+  if (cmd === 'npm' || cmd === 'npx') { return `${cmd}.cmd`; }
+  if (cmd === 'uv' || cmd === 'uvx' || cmd === 'where') { return `${cmd}.exe`; }
+  if (/\.(exe|cmd|bat|com)$/i.test(cmd)) { return cmd; }
+  return `${cmd}.cmd`;
+}
+
+/**
+ * Spawn plan for an install probe. `null` when the command or any argument
+ * fails the token check — the caller must not spawn. `shell` is always false;
+ * Windows `.cmd` shims go through `cmd.exe /d /s /c` with the tokens already
+ * validated, so the shell never parses a package name.
+ */
+export function directProbeSpawn(cmd: string, args: readonly string[], platform: NodeJS.Platform = process.platform): SpawnSpec | null {
+  const file = platform === 'win32' ? winProbeFile(cmd) : cmd;
+  const argv = [file, ...args];
+  if (!isSafeProbeToken(file) || args.some((a) => !isSafeProbeToken(a))) { return null; }
+  try { return spawnSpec(argv, platform); } catch { return null; }
+}
+
+function _runProbe(cmd: string, args: string[], timeoutMs: number): Promise<{ code: number | null; stdout: string }> {
+  const spec = directProbeSpawn(cmd, args, process.platform);
+  if (!spec) { return Promise.resolve({ code: -1, stdout: '' }); }
   return new Promise((resolve) => {
     let stdout = '';
     let settled = false;
     let proc;
     try {
-      proc = spawn(cmd, args, { shell: useShell, stdio: ['ignore', 'pipe', 'ignore'] });
+      proc = spawn(spec.command, spec.args, {
+        shell: false,
+        windowsHide: true,
+        windowsVerbatimArguments: spec.windowsVerbatimArguments === true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
     } catch {
       resolve({ code: -1, stdout: '' });
       return;
@@ -59,8 +115,13 @@ function _runProbe(cmd: string, args: string[], timeoutMs: number, useShell: boo
 
 async function _hasOnPath(cmd: string): Promise<boolean> {
   if (_runnerCache.has(cmd)) return _runnerCache.get(cmd)!;
+  // Runner names come from `.mcp.json`. A shell metacharacter is not a command.
+  if (!/^[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(cmd)) {
+    _runnerCache.set(cmd, false);
+    return false;
+  }
   const which = process.platform === 'win32' ? 'where' : 'which';
-  const { code, stdout } = await _runProbe(which, [cmd], 4000, false);
+  const { code, stdout } = await _runProbe(which, [cmd], 4000);
   const ok = code === 0 && !!stdout.trim();
   _runnerCache.set(cmd, ok);
   return ok;
@@ -95,14 +156,19 @@ function _firstPositional(args: string[]): string | undefined {
 }
 
 async function _hasNpmGlobal(pkg: string): Promise<boolean> {
-  const key = `npm:${pkg}`;
+  const bare = _bareNpmPkg(pkg);
+  const key = `npm:${bare}`;
   if (_pkgCache.has(key)) return _pkgCache.get(key)!;
-  const { code, stdout } = await _runProbe('npm', ['ls', '-g', '--depth=0', '--json', pkg], 8000, true);
+  if (!isNpmPackageName(bare)) {
+    _pkgCache.set(key, false);
+    return false;
+  }
+  const { code, stdout } = await _runProbe('npm', ['ls', '-g', '--depth=0', '--json', bare], 8000);
   let ok = false;
   if (code === 0 && stdout) {
     try {
       const out = JSON.parse(stdout) as { dependencies?: Record<string, unknown> };
-      ok = !!(out.dependencies && out.dependencies[pkg]);
+      ok = !!(out.dependencies && out.dependencies[bare]);
     } catch { ok = false; }
   }
   _pkgCache.set(key, ok);
@@ -110,13 +176,19 @@ async function _hasNpmGlobal(pkg: string): Promise<boolean> {
 }
 
 async function _hasUvTool(pkg: string): Promise<boolean> {
-  const key = `uv:${pkg.toLowerCase()}`;
+  const bare = _bareUvPkg(pkg);
+  const key = `uv:${bare.toLowerCase()}`;
   if (_pkgCache.has(key)) return _pkgCache.get(key)!;
-  const { code, stdout } = await _runProbe('uv', ['tool', 'list'], 6000, true);
+  if (!isUvToolName(bare)) {
+    _pkgCache.set(key, false);
+    return false;
+  }
+  // The name is matched against stdout. It is never interpolated into a shell command.
+  const { code, stdout } = await _runProbe('uv', ['tool', 'list'], 6000);
   let ok = false;
   if (code === 0 && stdout) {
     const lines = stdout.toLowerCase().split(/\r?\n/);
-    ok = lines.some(l => l.split(/\s+/)[0] === pkg.toLowerCase());
+    ok = lines.some(l => l.split(/\s+/)[0] === bare.toLowerCase());
   }
   _pkgCache.set(key, ok);
   return ok;

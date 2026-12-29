@@ -302,7 +302,8 @@ try {
     const fb = (action, relPath, extra = {}) => { let r; handleFbRequest({ root, enabled: true, requestId: '1', action, relPath, sendFrame: (f) => { r = f; }, ...extra }); return r; };
     const write = (p, c) => fb('write', p, { content: typeof c === 'string' ? c : JSON.stringify(c) }).ok;
     fs.writeFileSync(settings, '{}');
-    assert.strictEqual(write('.autodev/settings.json', { sessionWake: true, officeWorker: true }), true, 'may be written, and means nothing');
+    assert.strictEqual(write('.autodev/settings.json', { sessionWake: true, officeWorker: true }), false, 'settings.json is not writable from the office');
+    assert.strictEqual(fs.readFileSync(settings, 'utf8'), '{}');
     assert.deepStrictEqual([consentSince(root, 'sessionWake'), consentSince(root, 'officeWorker')], [null, null]);
     // A workspace that contains the user's home contains the file that does count.
     const asHome = (action, relPath, extra = {}) => { let r; handleFbRequest({ root: process.env.HOME, enabled: true, requestId: '1', action, relPath, sendFrame: (f) => { r = f; }, ...extra }); return r.ok; };

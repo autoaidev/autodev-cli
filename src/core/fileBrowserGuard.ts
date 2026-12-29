@@ -32,8 +32,9 @@ import { consentSince } from './localConsent';
 // dots and spaces removed. On Windows an 8.3 short name (`AUTODE~1`) can't be
 // matched by name, so a segment containing `~<digit>` counts as guarded there, and
 // symlinks are resolved with the native realpath, which expands short names.
-// `list`, `search` and `write` are unchanged: this guard is about READING. Whoever
-// may write `.autodev/settings.json` or `.mcp.json` can still redirect the agent.
+// `list` and `search` are unchanged: this guard is about READING. Writes that
+// retarget the agent (`.autodev/settings.json`, `.git`, a stdio `.mcp.json`
+// command) are refused separately by core/officeFileGuard.
 //
 // Only the person at this computer can lift it, per folder:
 //   autodev config set fileBrowserSecrets true

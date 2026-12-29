@@ -179,6 +179,8 @@ export const TESTS = [
   "test/remoteCredentials.smoke.mjs",
   "test/remoteDryRun.smoke.mjs",
   "test/remoteCancelStdin.smoke.mjs",
+  "test/browserLogin.smoke.mjs",
+  "test/authReconnect.smoke.mjs",
   "test/attachedOwnSession.smoke.mjs",
   "test/machineIdentity.smoke.mjs",
   "test/opencodeServeReaper.smoke.mjs",

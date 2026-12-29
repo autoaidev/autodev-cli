@@ -16,14 +16,25 @@ There are three ways to connect:
 ## Log in
 
 ```bash
-autodev login                      # prompts for email + password
-autodev login --token pat_xxxxxxxx # or store a token minted in the office UI
+autodev login                           # opens a browser; the link is also printed
+autodev login --email you@example.com   # password sign-in, when the office still allows it
+autodev login --token pat_xxxxxxxx      # or store a token minted in the office UI
 ```
 
-Login exchanges your email and password for a personal access token (`pat_…`), checks it
-with `GET /api/offices`, and saves `baseUrl` and `token` to `~/.autodev/config.json`
-(mode 0600). On success it prints `✓ connected as <you> · N offices`. The token is never
-printed. Use `--url` for a self-hosted office.
+Login opens the office sign-in page in your browser and listens on
+`127.0.0.1` with a random port for the redirect (PKCE, so the code is bound to
+this process). It stores the personal access token (`pat_…`) after checking it
+with `GET /api/offices`, in `~/.autodev/config.json` and `~/.autodev/remote.json`
+(mode 0600). On success it prints `✓ connected as <you> · N offices`. The token
+is never printed. Use `--url` for a self-hosted office. If a browser cannot
+open, paste the printed link. Over SSH, or with the browser on another
+computer, the browser cannot reach this machine's `127.0.0.1`: after signing
+in, copy the address the browser ends on (`http://127.0.0.1:<port>/callback?…`)
+and paste it into the terminal. It must carry this login's `state`.
+
+Password sign-in (`--email`, `--password`, or `--password-stdin`) remains for
+offices that still accept it. If the office requires single sign-on, that path
+stops and tells you to run `autodev login` so the browser can be used.
 
 ## Run a whole office
 

@@ -9,6 +9,15 @@ import { DEFAULT_BASE_URL, loadUserConfig, saveUserConfig } from '../core/userCo
 import { preflight } from '../core/officeAuth';
 import { redactSecrets, redactUrl } from '../core/redactSecrets';
 import { loadRemoteConfig, resolveRemoteAuth, saveRemoteConfig, workspaceServerUrl } from '../remote/remoteConfig';
+import {
+  failureTextIsSso,
+  isSsoEnforcement,
+  OAUTH_BROWSER_TIMEOUT_MS,
+  openSystemBrowser,
+  runBrowserLogin,
+  SsoRequiredError,
+  SSO_REQUIRED_HINT,
+} from '../core/oauthLoopback';
 
 // ---------------------------------------------------------------------------
 // `autodev login` — authenticate to a pixel-office server ONCE and store a
@@ -17,10 +26,13 @@ import { loadRemoteConfig, resolveRemoteAuth, saveRemoteConfig, workspaceServerU
 // `autodev remote run` / `start --remote` use). Both files are 0600.
 // `autodev logout` removes them again.
 //
-// Two ways in (see [[pixel-office-api-auth]]):
-//   (a) email + password → cookie dance (GET /api/csrf-token → POST
-//       /api/auth/login) → POST /api/auth/tokens mints a pat_.
-//   (b) --token pat_…    → just store a pasted one.
+// Three ways in:
+//   (a) default: browser OAuth (PKCE, loopback on 127.0.0.1) → pat_.
+//   (b) --email / --password / --password-stdin → cookie dance
+//       (GET /api/csrf-token → POST /api/auth/login) → POST /api/auth/tokens.
+//       If the office requires SSO (403 sso_required) or the token is expired
+//       (401 token_expired), this path stops and points at the browser flow.
+//   (c) --token pat_… → store a pasted one.
 //
 // The token is NEVER printed. On success we run the same green/red preflight
 // `autodev office` uses.
@@ -84,6 +96,27 @@ function ask(question: string): Promise<string> {
   return new Promise((resolve) => rl.question(question, (a) => { rl.close(); resolve(a.trim()); }));
 }
 
+/**
+ * Headless browser sign-in: the browser may be on another computer, where
+ * 127.0.0.1 is not this machine. Read pasted lines until one is our redirect
+ * (checked by `accept`), or the loopback wins and `signal` aborts.
+ */
+function readPastedRedirect(redirectUri: string, accept: (text: string) => boolean, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) { resolve(); return; }
+    const rl = readline.createInterface({ input: process.stdin, terminal: false });
+    const stop = (): void => { rl.close(); };
+    signal.addEventListener('abort', stop, { once: true });
+    rl.on('close', () => { signal.removeEventListener('abort', stop); resolve(); });
+    log.gray(`  Browser on another computer? After signing in, copy the address it ends on (${redirectUri}?…) and paste it here.`);
+    rl.on('line', (line) => {
+      if (!line.trim()) { return; }
+      if (accept(line)) { rl.close(); return; }
+      log.warn('That is not the sign-in address for this login. Paste the full address from the browser, or wait for the browser.');
+    });
+  });
+}
+
 /** Prompt for a secret without echoing it to the terminal. */
 function askHidden(question: string): Promise<string> {
   return new Promise((resolve) => {
@@ -103,6 +136,7 @@ async function mintToken(base: string, email: string, password: string, name: st
   // 1. Prime the CSRF cookie.
   const csrfRes = await request(`${base}/api/csrf-token`, { headers: {} });
   absorbCookies(jar, csrfRes);
+  if (isSsoEnforcement(csrfRes.status, csrfRes.body)) { throw new SsoRequiredError(); }
   if (!jar.get('XSRF-TOKEN')) {
     throw new Error(`Could not obtain a CSRF token from ${base} (HTTP ${csrfRes.status}). Is --url correct?`);
   }
@@ -118,6 +152,7 @@ async function mintToken(base: string, email: string, password: string, name: st
     body: JSON.stringify({ email, password }),
   });
   absorbCookies(jar, loginRes);
+  if (isSsoEnforcement(loginRes.status, loginRes.body)) { throw new SsoRequiredError(); }
   if (loginRes.status === 401 || loginRes.status === 422) {
     throw new Error('Login failed — check your email and password.');
   }
@@ -135,6 +170,7 @@ async function mintToken(base: string, email: string, password: string, name: st
     },
     body: JSON.stringify({ name }),
   });
+  if (isSsoEnforcement(tokRes.status, tokRes.body)) { throw new SsoRequiredError(); }
   if (tokRes.status < 200 || tokRes.status >= 300) {
     throw new Error(`Could not mint a token (HTTP ${tokRes.status}): ${tokRes.body.slice(0, 200)}`);
   }
@@ -158,24 +194,24 @@ function readStdin(): Promise<string> {
   });
 }
 
-/** Print a redacted login failure (plain or JSON) and exit 1. */
-function failLogin(json: boolean | undefined, message: string): void {
+/** Print a redacted login failure (plain or JSON) and exit. SSO enforcement exits 2. */
+function failLogin(json: boolean | undefined, message: string, code = 1): void {
   const msg = redactSecrets(redactUrl(message));
   if (json) { process.stdout.write(JSON.stringify({ loggedIn: false, error: msg }) + '\n'); }
   else { log.error(`✗ ${msg}`); }
-  process.exit(1);
+  process.exit(code);
 }
 
 export function loginCommand(program: Command): void {
   program
     .command('login')
-    .description('Authenticate to a pixel-office server and store a token so `autodev office` needs no --url/--token')
+    .description('Sign in with the browser and store a token so `autodev office` needs no --url/--token. Password flags remain a fallback unless the office requires single sign-on.')
     .option('--url <baseUrl>', 'Pixel-office base URL', process.env.AUTODEV_SERVER_URL)
-    .option('--email <email>', 'Account email (else prompted)')
-    .option('--password <password>', 'Account password (else prompted, hidden)')
-    .option('--token <pat_…>', 'Store a pasted personal-access token instead of email/password')
+    .option('--email <email>', 'Password fallback: account email (else prompted)')
+    .option('--password <password>', 'Password fallback: account password (else prompted, hidden)')
+    .option('--token <pat_…>', 'Store a pasted personal-access token instead of signing in')
     .option('--token-stdin', 'Read the personal-access token from stdin (keeps it out of argv)')
-    .option('--password-stdin', 'Read the password from stdin (with --email; keeps it out of argv)')
+    .option('--password-stdin', 'Password fallback: read the password from stdin (with --email; keeps it out of argv)')
     .option('--name <name>', 'Name for the minted token', `autodev-cli ${os.hostname()}`.slice(0, 100))
     .option('--status', 'Show whether you are logged in (never prints the token)')
     .option('--json', 'Machine-readable output (with --status, and for the login result)')
@@ -206,12 +242,14 @@ export function loginCommand(program: Command): void {
         log.info(`Server: ${redactUrl(base)}`);
       }
 
+      const passwordMode = !!(opts.email || opts.password || opts.passwordStdin);
       let token: string;
+      let browserWho: string | undefined;
       try {
         if (opts.token) {
           token = String(opts.token).trim();
           if (!token) { throw new Error('Empty --token.'); }
-        } else {
+        } else if (passwordMode) {
           let email = opts.email;
           let password = opts.password;
           if (!email) {
@@ -224,9 +262,27 @@ export function loginCommand(program: Command): void {
           }
           if (!email || !password) { throw new Error('Email and password are required.'); }
           token = await mintToken(base, email, password, opts.name);
+        } else {
+          const grant = await runBrowserLogin({
+            issuer: base,
+            deviceName: os.hostname(),
+            timeoutMs: OAUTH_BROWSER_TIMEOUT_MS,
+            onAuthorizeUrl: (url) => {
+              if (opts.json) { process.stderr.write(url + '\n'); return; }
+              log.info('Sign in with your browser. If it does not open, paste this link:');
+              process.stdout.write(url + '\n');
+            },
+            openBrowser: (url) => { openSystemBrowser(url); },
+            onBrowserError: (message) => { log.warn(`Could not open a browser (${message}). Use the link above.`); },
+            readPasted: process.stdin.isTTY && !opts.json ? readPastedRedirect : undefined,
+          });
+          token = grant.accessToken;
+          browserWho = grant.who;
+          if (grant.apiUrl) { base = grant.apiUrl; }
         }
       } catch (err) {
         // Error text can quote the URL or a server response — mask credentials.
+        if (err instanceof SsoRequiredError) { failLogin(opts.json, err.message, err.exitCode); return; }
         failLogin(opts.json, (err as Error).message);
         return;
       }
@@ -234,6 +290,7 @@ export function loginCommand(program: Command): void {
       // Preflight BEFORE persisting: don't store a token we can't use.
       const pf = await preflight(base, token);
       if (!pf.ok) {
+        if (pf.reason && failureTextIsSso(pf.reason)) { failLogin(opts.json, SSO_REQUIRED_HINT, 2); return; }
         failLogin(opts.json, `${pf.reason} — check --url and credentials.`);
         return;
       }
@@ -241,11 +298,12 @@ export function loginCommand(program: Command): void {
       // Never print the token.
       saveUserConfig({ baseUrl: base, token });
       saveRemoteConfig({ url: base, token });
+      const whoName = pf.who ?? browserWho;
       if (opts.json) {
-        process.stdout.write(JSON.stringify({ loggedIn: true, url: base, who: pf.who ?? null, offices: pf.offices ?? null }) + '\n');
+        process.stdout.write(JSON.stringify({ loggedIn: true, url: base, who: whoName ?? null, offices: pf.offices ?? null }) + '\n');
         return;
       }
-      const who = pf.who ? `as ${pf.who} ` : '';
+      const who = whoName ? `as ${whoName} ` : '';
       const nOffices = typeof pf.offices === 'number' ? `· ${pf.offices} office${pf.offices === 1 ? '' : 's'}` : '';
       log.success(`✓ connected ${who}${nOffices}`.trim());
       log.gray('  saved to: ~/.autodev/config.json, ~/.autodev/remote.json (0600)');

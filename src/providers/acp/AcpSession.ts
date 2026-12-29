@@ -64,7 +64,7 @@ import type { UsagePayload } from '../base/types';
 import type { ProviderUsage } from '../base/ProviderUsage';
 import { setLatestUsage } from '../base/usageRegistry';
 import { formatSteerBatch } from '../../pendingSteers';
-import { redactThenTruncate } from '../../core/redactSecrets';
+import { redactSecrets, redactThenTruncate } from '../../core/redactSecrets';
 
 /** Callbacks the host injects so hook emission + redaction stay in one place. */
 export interface AcpHostHooks {
@@ -96,9 +96,48 @@ export interface AcpTurnResult {
 /** Rolling stderr tail kept per agent process (the newest output explains a failure). */
 export const ACP_STDERR_TAIL_CHARS = 4000;
 
-/** Append `chunk` to a rolling tail, keeping the last `max` chars. PURE. */
+const PEM_OPEN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+const PEM_END = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
+/**
+ * Where text resumes after an open key's body, or -1 while it continues. The
+ * END line may be split across chunks, so a line holding anything but base64,
+ * dashes and spaces also ends the key (from that chunk on, text is kept; with
+ * tiny chunks the start of that line can be dropped, which fails closed).
+ */
+function pemResumeAt(chunk: string): number {
+  const end = PEM_END.exec(chunk);
+  if (end) { return end.index + end[0].length; }
+  let start = 0;
+  for (const line of chunk.split('\n')) {
+    if (/[^A-Za-z0-9+/= \r-]/.test(line)) { return start; }
+    start += line.length + 1;
+  }
+  return -1;
+}
+
+/** Ends the tail while a private key's END line has not arrived yet. */
+export const STDERR_PEM_HELD = '-----REDACTED_PRIVATE_KEY (incomplete)-----';
+
+/**
+ * Append `chunk` to a rolling tail, keeping the last `max` chars. PURE.
+ * Secrets are redacted BEFORE the cut, on every chunk: a key longer than
+ * `max` would otherwise lose its BEGIN line to the cut and its body lines
+ * would no longer match the PEM pattern. While a key is open (BEGIN seen, no
+ * END yet) its body is dropped chunk by chunk.
+ */
 export function appendStderrTail(tail: string, chunk: string, max: number = ACP_STDERR_TAIL_CHARS): string {
-  const next = tail + chunk;
+  let next: string;
+  if (tail.endsWith(STDERR_PEM_HELD)) {
+    const resume = pemResumeAt(chunk);
+    if (resume < 0) { return tail; }
+    next = tail.slice(0, -STDERR_PEM_HELD.length) + '-----REDACTED_PRIVATE_KEY-----' + chunk.slice(resume);
+  } else {
+    next = tail + chunk;
+  }
+  next = redactSecrets(next);
+  // Complete blocks are gone now. A BEGIN left over has no END yet.
+  const open = PEM_OPEN.exec(next);
+  if (open) { next = next.slice(0, open.index) + STDERR_PEM_HELD; }
   return next.length > max ? next.slice(next.length - max) : next;
 }
 

@@ -54,6 +54,22 @@ export const IDENTITY_KEYS = [
   'attachedFolder', 'gitIgnoreMode', 'autoStartLoop',
 ] as const;
 
+/**
+ * Opt-in switches that let the office (or a restored backup) make this machine
+ * do more: upload the workspace, serve files, run git, accept pushed MCP
+ * servers or skills, install hooks, or open a remote desktop. They are a
+ * property of THIS computer. Export strips them. Import keeps the destination's
+ * current values and never copies a `true` out of a backup.
+ */
+export const OPT_IN_KEYS = [
+  'exportEnabled', 'exportDailyBackup',
+  'enableFileBrowser', 'gitEnabled',
+  'mcpUpdateEnabled', 'skillUpdateEnabled',
+  'hooksEnabled', 'openCodeHooksEnabled',
+  'cozempicAutoInit',
+  'vncEnabled', 'rdpEnabled',
+] as const;
+
 /** Normalise a filesystem path for comparison (case-insensitive, slash-form). */
 export function normalizePath(p: string): string {
   return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();

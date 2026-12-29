@@ -78,8 +78,9 @@ const PATTERNS: readonly RedactPattern[] = [
   { name: 'aws_access_key', re: /AKIA[0-9A-Z]{16}/g, replacement: 'AKIA_REDACTED' },
   // Stripe secret/publishable/restricted live+test keys.
   { name: 'stripe_key', re: /(?:sk|pk|rk)_(?:live|test)_[0-9A-Za-z]{20,}/g, replacement: 'stripe_REDACTED' },
-  // JWTs (three base64url segments).
-  { name: 'jwt_token', re: /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, replacement: 'eyJ.REDACTED.JWT' },
+  // JWTs (three base64url segments). The lookbehind stops a match from
+  // starting mid-token, which keeps long dotless runs of `eyJ` linear.
+  { name: 'jwt_token', re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, replacement: 'eyJ.REDACTED.JWT' },
   // `Bearer <token>` — keep the "Bearer " prefix, redact the credential.
   { name: 'bearer_token', re: /([Bb]earer\s+)[A-Za-z0-9._~+/=-]{20,}/g, replacement: '$1REDACTED_BEARER' },
   // PEM private-key blocks (RSA / EC / OPENSSH / generic).

@@ -66,6 +66,7 @@ export const TESTS = [
   "test/resumeSessionLoopDefault.smoke.mjs",
   "test/secureFilePerms.smoke.mjs",
   "test/fileBrowserSecrets.smoke.mjs",
+  "test/securityFixes.smoke.mjs",
   "test/providers.dummy.office.smoke.mjs",
   "test/mcpDetect.smoke.mjs",
   "test/mcpDoctor.smoke.mjs",

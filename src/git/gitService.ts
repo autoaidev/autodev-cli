@@ -32,6 +32,38 @@ async function git(cwd: string, args: string[]): Promise<string> {
   return stdout;
 }
 
+/**
+ * Office-supplied commit id. Lowercased, then the audit rule: 4–64 hex digits.
+ * Anything else (`--output=/tmp/x`) is rejected before git sees it.
+ */
+export function isCommitHash(hash: string): boolean {
+  return typeof hash === 'string' && /^[0-9a-f]{4,64}$/.test(hash.trim().toLowerCase());
+}
+
+/**
+ * Branch / ref the office may check out. `git check-ref-format --allow-onelevel`
+ * rules, plus no leading `-` (that is an option, not a ref). `HEAD` and `@`
+ * are revisions, not branch names, and are rejected.
+ */
+export function isSafeGitRef(ref: string): boolean {
+  if (typeof ref !== 'string') { return false; }
+  if (ref.length === 0 || ref.length > 250) { return false; }
+  if (ref.startsWith('-') || ref === '@' || ref === 'HEAD') { return false; }
+  if (ref.startsWith('/') || ref.endsWith('/') || ref.endsWith('.') || ref.endsWith('.lock')) { return false; }
+  if (ref.includes('..') || ref.includes('@{') || ref.includes('//') || ref.includes('\\')) { return false; }
+  if (/[\u0000-\u0020\u007f~^:?*[]/.test(ref)) { return false; }
+  for (const part of ref.split('/')) {
+    if (!part || part.startsWith('.') || part.endsWith('.lock')) { return false; }
+  }
+  return true;
+}
+
+function assertRepoPath(filePath: string): void {
+  if (filePath.includes('\0') || /[\r\n]/.test(filePath)) {
+    throw new Error('Invalid path');
+  }
+}
+
 export async function getStatus(cwd: string): Promise<GitStatus> {
   const [porcelain, branchRaw] = await Promise.all([
     git(cwd, ['status', '--porcelain=v1', '-u']),
@@ -71,7 +103,8 @@ export async function getStatus(cwd: string): Promise<GitStatus> {
 export async function getLog(cwd: string, limit = 50): Promise<GitCommit[]> {
   const SEP = '\x1f';
   const fmt = `%H${SEP}%h${SEP}%s${SEP}%an${SEP}%ae${SEP}%ci${SEP}%D`;
-  const out = await git(cwd, ['log', `--format=${fmt}`, `-${limit}`]);
+  const n = Number.isInteger(limit) && limit >= 1 && limit <= 500 ? limit : 50;
+  const out = await git(cwd, ['log', `--format=${fmt}`, '--max-count', String(n), '--end-of-options']);
   return out.split('\n')
     .filter(l => l.trim())
     .map(line => {
@@ -89,9 +122,10 @@ export async function getLog(cwd: string, limit = 50): Promise<GitCommit[]> {
 }
 
 export async function getDiff(cwd: string, filePath: string, staged: boolean): Promise<string> {
+  assertRepoPath(filePath);
   const args = staged
-    ? ['diff', '--cached', '--', filePath]
-    : ['diff', '--', filePath];
+    ? ['diff', '--cached', '--end-of-options', '--', filePath]
+    : ['diff', '--end-of-options', '--', filePath];
   const out = await git(cwd, args).catch(() => '');
   // If unstaged shows nothing but file is untracked, show full content as addition
   if (!out && !staged) {
@@ -113,16 +147,24 @@ export async function getDiff(cwd: string, filePath: string, staged: boolean): P
 }
 
 export async function getCommitDiff(cwd: string, hash: string, filePath?: string): Promise<string> {
-  const args = ['show', '--stat', hash];
-  if (filePath) args.push('--', filePath);
+  if (!isCommitHash(hash)) { throw new Error('Invalid commit hash'); }
+  const safe = hash.trim().toLowerCase();
+  const args = ['show', '--stat', '--end-of-options', safe];
+  if (filePath) {
+    assertRepoPath(filePath);
+    args.push('--', filePath);
+  }
   return git(cwd, args).catch(() => '');
 }
 
 export async function stageFile(cwd: string, filePath: string): Promise<void> {
+  assertRepoPath(filePath);
+  // No `--end-of-options` before `--`: git then reads `--` as a pathspec.
   await git(cwd, ['add', '--', filePath]);
 }
 
 export async function unstageFile(cwd: string, filePath: string): Promise<void> {
+  assertRepoPath(filePath);
   await git(cwd, ['restore', '--staged', '--', filePath]).catch(() =>
     git(cwd, ['reset', 'HEAD', '--', filePath])
   );
@@ -154,5 +196,8 @@ export async function getBranches(cwd: string): Promise<{ name: string; current:
 }
 
 export async function checkoutBranch(cwd: string, branch: string): Promise<void> {
-  await git(cwd, ['checkout', branch]);
+  if (!isSafeGitRef(branch)) { throw new Error('Invalid git ref'); }
+  // The ref is validated (no leading `-`). A trailing `--` makes git read it as
+  // a ref, never a path. `checkout --end-of-options` fails on git 2.34.
+  await git(cwd, ['checkout', branch, '--']);
 }

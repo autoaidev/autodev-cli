@@ -4,6 +4,7 @@ import { resolveWithinRoot } from './core/pathSafe';
 import { isAttachedRoot } from './core/attachedFolder';
 import { consentProblem } from './core/localConsent';
 import { renameRefusal, serveRefusal } from './core/fileBrowserGuard';
+import { isMcpConfigPath, MCP_COMMAND_REFUSED, officeMutationRefusal } from './core/officeFileGuard';
 
 // ---------------------------------------------------------------------------
 // fileBrowser — shared office file-browser request handler.
@@ -19,6 +20,10 @@ import { renameRefusal, serveRefusal } from './core/fileBrowserGuard';
 // Mutating actions (write/delete/rename/mkdir) are never permitted at the
 // workspace root. Every path is resolved via resolveWithinRoot(), which
 // enforces containment both lexically and after resolving symlinks.
+// Those actions also refuse `.git` (any depth), the settings files that
+// decide what runs here, and a `.mcp.json` edit that adds or changes a
+// stdio command or headersHelper (core/officeFileGuard). Symlinks are
+// resolved again before that check.
 // `read` / `download` never serve a file holding the agent's office key or
 // `.env` secrets, and `rename` cannot move one into a readable name, for any
 // request, unless the person at this computer allowed it (core/fileBrowserGuard).
@@ -133,7 +138,7 @@ export function handleFbRequest(opts: HandleFbRequestOptions): void {
           respond(false, { error: 'No content provided' });
           break;
         }
-        const no = consentProblem(root, absPath, content);
+        const no = consentProblem(root, absPath, content) ?? officeMutationRefusal(root, absPath, content);
         if (no) { respond(false, { error: no }); break; }
         fs.writeFileSync(absPath, content, 'utf8');
         respond(true);
@@ -141,6 +146,8 @@ export function handleFbRequest(opts: HandleFbRequestOptions): void {
       }
 
       case 'delete': {
+        const no = officeMutationRefusal(root, absPath, undefined, process.platform, { wholeTree: true });
+        if (no) { respond(false, { error: no }); break; }
         fs.rmSync(absPath, { recursive: true, force: true });
         respond(true);
         break;
@@ -156,7 +163,21 @@ export function handleFbRequest(opts: HandleFbRequestOptions): void {
           respond(false, { error: 'newPath outside workspace' });
           break;
         }
-        const no = consentProblem(root, absNewPath) ?? renameRefusal(root, absPath, absNewPath);
+        let moved: string | undefined;
+        let sourceIsFile = false;
+        try {
+          sourceIsFile = fs.statSync(absPath).isFile();
+          if (sourceIsFile) { moved = fs.readFileSync(absPath, 'utf8'); }
+        } catch { /* missing source: the rename fails on its own */ }
+        // Replacing `.mcp.json` with a directory is not a reviewed text edit.
+        if (!sourceIsFile && isMcpConfigPath(root, absNewPath)) {
+          respond(false, { error: MCP_COMMAND_REFUSED });
+          break;
+        }
+        const no = consentProblem(root, absNewPath)
+          ?? renameRefusal(root, absPath, absNewPath)
+          ?? officeMutationRefusal(root, absPath, undefined, process.platform, { wholeTree: true })
+          ?? officeMutationRefusal(root, absNewPath, moved, process.platform, { wholeTree: true });
         if (no) { respond(false, { error: no }); break; }
         fs.renameSync(absPath, absNewPath);
         respond(true);
@@ -178,6 +199,8 @@ export function handleFbRequest(opts: HandleFbRequestOptions): void {
       }
 
       case 'mkdir': {
+        const no = officeMutationRefusal(root, absPath);
+        if (no) { respond(false, { error: no }); break; }
         fs.mkdirSync(absPath, { recursive: true });
         respond(true);
         break;

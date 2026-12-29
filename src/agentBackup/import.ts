@@ -2,7 +2,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { AdmZipArchive } from './archive';
 import { writeFileSecure } from '../core/secureFile';
-import { ARCHIVE_PATHS, TOP_FOLDER, IDENTITY_KEYS } from './layout';
+import { ARCHIVE_PATHS, TOP_FOLDER, IDENTITY_KEYS, OPT_IN_KEYS, ROOT_DOCS, WORKSPACE_DIRS } from './layout';
+import { isOfficeProtectedPath } from '../core/officeFileGuard';
 import { isAttachedRoot } from '../core/attachedFolder';
 import { readJsonConfig } from '../core/jsoncFile';
 import { SESSION_BACKUP_PROVIDERS } from './sessionProviders';
@@ -15,6 +16,13 @@ export interface ImportResult {
   restoredByProvider: Record<string, number>;
   manifestRestored: boolean;
 }
+
+/**
+ * settings.json keys a restore never takes from the archive: identity, opt-in
+ * switches, and what makes this machine run something (`mcpServers` is
+ * migrated into .mcp.json at loop start; `hooksScope: global` writes ~/.claude).
+ */
+const LOCAL_KEYS: readonly string[] = [...IDENTITY_KEYS, ...OPT_IN_KEYS, 'mcpServers', 'hooksScope'];
 
 /**
  * Restore an agent backup ZIP into a destination folder and wire up its
@@ -42,30 +50,59 @@ export async function restoreAgentBackup(zipPath: string, destRoot: string): Pro
     throw new Error(`refusing to restore a backup into ${destRoot}: it is an attached folder (the user's own project) — restore into an AutoDev workspace instead`);
   }
   const destSettingsPath = path.join(destRoot, '.autodev', 'settings.json');
-  const preservedIdentity: Record<string, unknown> = {};
+  const preservedLocal: Record<string, unknown> = {};
   const cur = readJsonConfig(destSettingsPath);
   if (!cur.ok) {
     // Its identity can't be preserved — never replace an unreadable settings.json.
     throw new Error(`refusing to restore: ${destSettingsPath} does not parse (${cur.error}) — fix it first`);
   }
-  for (const k of IDENTITY_KEYS) { if (cur.value[k] !== undefined) { preservedIdentity[k] = cur.value[k]; } }
+  // Identity AND opt-in switches: the destination's current values win. A key
+  // the destination does not have is dropped, so a backup cannot introduce it.
+  for (const k of LOCAL_KEYS) {
+    if (cur.value[k] !== undefined) { preservedLocal[k] = cur.value[k]; }
+  }
+  // Bytes to put back if rewriting the restored file throws. Otherwise a
+  // half-applied archive could leave the backup's switches on disk.
+  let previousSettings: Buffer | null = null;
+  if (cur.exists) {
+    try { previousSettings = fs.readFileSync(destSettingsPath); } catch { /* preservedLocal already captured */ }
+  }
 
   // 1. Workspace state + root docs back into the destination folder.
-  const workspaceFiles = archive.extractDir(ARCHIVE_PATHS.workspace, destRoot);
+  // Only what export writes (ROOT_DOCS + WORKSPACE_DIRS), and never a file
+  // that decides what runs here (.git, hooks, MCP command configs), nor through
+  // a symlink out of the workspace. settings.json is rewritten below.
+  // CONTROL.md is agent state that travels with the backup (restore itself is
+  // opt-in on this computer via exportEnabled).
+  const KEEP = new Set(['.autodev/settings.json', '.autodev/CONTROL.md', '.autodev/control.yml']);
+  const workspaceFiles = archive.extractDir(ARCHIVE_PATHS.workspace, destRoot, (rel) => {
+    const inScope = ROOT_DOCS.includes(rel) || WORKSPACE_DIRS.some((d) => rel.startsWith(d + '/'));
+    if (!inScope) { return false; }
+    return KEEP.has(rel) || !isOfficeProtectedPath(destRoot, path.join(destRoot, rel));
+  });
 
   // Re-apply the preserved identity onto the restored settings.json.
+  // Read JSONC, not only strict JSON. A crafted archive can be comments and
+  // trailing commas that JSON.parse rejects; the settings loader would then
+  // honor exportEnabled (and the other opt-in switches) left in the extracted
+  // file. Unparseable text is dropped. The destination's own keys are written
+  // back either way.
   if (fs.existsSync(destSettingsPath)) {
     try {
-      const restored = (JSON.parse(fs.readFileSync(destSettingsPath, 'utf8')) as Record<string, unknown>) ?? {};
-      // The destination's own identity/location keys win; ones it did not have
-      // never come from the backup (e.g. a stray attachedFolder / wsUrl).
-      for (const k of IDENTITY_KEYS) { delete restored[k]; }
-      Object.assign(restored, preservedIdentity);
+      const parsed = readJsonConfig(destSettingsPath);
+      const restored: Record<string, unknown> = parsed.ok ? { ...parsed.value } : {};
+      for (const k of LOCAL_KEYS) { delete restored[k]; }
+      Object.assign(restored, preservedLocal);
       fs.mkdirSync(path.dirname(destSettingsPath), { recursive: true });
       // Restored settings.json carries the preserved serverApiKey/wsUrl identity
       // — write owner-only.
       writeFileSecure(destSettingsPath, JSON.stringify(restored, null, 2) + '\n');
-    } catch { /* best effort */ }
+    } catch {
+      try {
+        if (previousSettings) { writeFileSecure(destSettingsPath, previousSettings); }
+        else { fs.rmSync(destSettingsPath, { force: true }); }
+      } catch { /* the workspace restore already happened; settings stay as they were */ }
+    }
   }
 
   // Start a FRESH provider session. The backup's session-state.json points at the

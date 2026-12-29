@@ -2,8 +2,9 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { AdmZipArchive, Archive } from './archive';
-import { ARCHIVE_PATHS, IDENTITY_KEYS, ROOT_DOCS, WORKSPACE_DIRS } from './layout';
+import { ARCHIVE_PATHS, IDENTITY_KEYS, OPT_IN_KEYS, ROOT_DOCS, WORKSPACE_DIRS } from './layout';
 import { isAttachedRoot } from '../core/attachedFolder';
+import { parseJsonConfigText } from '../core/jsoncFile';
 import { SESSION_BACKUP_PROVIDERS } from './sessionProviders';
 import { ProviderManifestEntry, SessionManifest, readSessionState } from './manifest';
 
@@ -12,7 +13,8 @@ import { ProviderManifestEntry, SessionManifest, readSessionState } from './mani
  * SANITIZED — the raw file holds the live WS auth token + endpoint (IDENTITY_KEYS)
  * written at connect time, and a backup ZIP is uploaded off-VM and served by the
  * download endpoint. Shipping the token would let anyone who fetches the export
- * connect AS the agent. Every other `.autodev` file is added verbatim so
+ * connect AS the agent. Opt-in switches (OPT_IN_KEYS) are stripped too: a restore
+ * must not turn them on. Every other `.autodev` file is added verbatim so
  * workspace-state portability is preserved. Symlinks are skipped (walk uses
  * isFile), which also avoids following a link out of the tree.
  */
@@ -47,9 +49,14 @@ function addSanitizedAutodev(root: string, archive: Archive): void {
  *  shipping the raw (token-bearing) contents. */
 function sanitizeSettings(absPath: string): Buffer {
   let obj: Record<string, unknown> = {};
-  try { obj = JSON.parse(fs.readFileSync(absPath, 'utf8')) as Record<string, unknown>; }
-  catch { obj = {}; }
+  try {
+    // settings.json is JSONC. A comment must not make this fail open and ship
+    // the raw file (it holds the WS token). Unparseable → empty object.
+    const parsed = parseJsonConfigText(fs.readFileSync(absPath, 'utf8'));
+    if (parsed.ok) { obj = { ...parsed.value }; }
+  } catch { obj = {}; }
   for (const k of IDENTITY_KEYS) { delete obj[k]; }
+  for (const k of OPT_IN_KEYS) { delete obj[k]; }
   return Buffer.from(JSON.stringify(obj, null, 2) + '\n', 'utf8');
 }
 

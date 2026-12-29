@@ -44,6 +44,7 @@
 // ---------------------------------------------------------------------------
 
 import { spawn } from 'child_process';
+import { spawnSpec } from './core/noShell';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -371,7 +372,7 @@ export function killMcpDoctorProbes(): void {
   }
 }
 
-function quoteWin(a: string): string { return /^[A-Za-z0-9_\-.:\\/@=]+$/.test(a) ? a : `"${a.replace(/"/g, '""')}"`; }
+
 
 /**
  * Run `argv` once with a timeout and reap its whole tree. With `stdinLine` the
@@ -384,13 +385,21 @@ function runProbe(argv: string[], o: { cwd: string; env: NodeJS.ProcessEnv; time
   return new Promise((resolve) => {
     const t0 = Date.now();
     const win = o.platform === 'win32';
-    const [cmd, ...args] = argv;
-    const needsShell = win && !/\.(exe|com)$/i.test(cmd!);
     let child: ReturnType<typeof spawn>;
     try {
-      child = needsShell
-        ? spawn([cmd!, ...args].map(quoteWin).join(' '), [], { cwd: o.cwd, env: o.env, shell: true, windowsHide: true, stdio: [o.stdinLine ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
-        : spawn(cmd!, args, { cwd: o.cwd, env: o.env, windowsHide: true, detached: !win, stdio: [o.stdinLine ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+      // Never a shell. On Windows a `.cmd` shim is `cmd.exe /d /s /c` with each
+      // argument quoted (core/noShell), so a command from `.mcp.json` cannot
+      // break out into another statement.
+      const spec = spawnSpec(argv, o.platform);
+      child = spawn(spec.command, spec.args, {
+        cwd: o.cwd,
+        env: o.env,
+        shell: false,
+        windowsHide: true,
+        windowsVerbatimArguments: spec.windowsVerbatimArguments === true,
+        detached: !win,
+        stdio: [o.stdinLine ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      });
     } catch (e) {
       resolve({ code: null, stdout: '', stderr: '', ms: Date.now() - t0, timedOut: false, spawnError: (e as Error).message });
       return;

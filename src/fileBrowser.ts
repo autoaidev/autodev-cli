@@ -146,7 +146,7 @@ export function handleFbRequest(opts: HandleFbRequestOptions): void {
       }
 
       case 'delete': {
-        const no = officeMutationRefusal(root, absPath);
+        const no = officeMutationRefusal(root, absPath, undefined, process.platform, { wholeTree: true });
         if (no) { respond(false, { error: no }); break; }
         fs.rmSync(absPath, { recursive: true, force: true });
         respond(true);
@@ -175,9 +175,9 @@ export function handleFbRequest(opts: HandleFbRequestOptions): void {
           break;
         }
         const no = consentProblem(root, absNewPath)
-          ?? officeMutationRefusal(root, absPath)
-          ?? officeMutationRefusal(root, absNewPath, moved)
-          ?? renameRefusal(root, absPath, absNewPath);
+          ?? renameRefusal(root, absPath, absNewPath)
+          ?? officeMutationRefusal(root, absPath, undefined, process.platform, { wholeTree: true })
+          ?? officeMutationRefusal(root, absNewPath, moved, process.platform, { wholeTree: true });
         if (no) { respond(false, { error: no }); break; }
         fs.renameSync(absPath, absNewPath);
         respond(true);

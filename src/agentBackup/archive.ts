@@ -29,9 +29,10 @@ export interface Archive {
   /**
    * Extract every entry whose path starts with `archiveDirPrefix` into
    * `destAbsDir`, preserving the structure *below* the prefix.
-   * Returns the number of files written.
+   * Returns the number of files written. `accept`, when given, sees each
+   * POSIX relative path and skips the entry when it returns false.
    */
-  extractDir(archiveDirPrefix: string, destAbsDir: string): number;
+  extractDir(archiveDirPrefix: string, destAbsDir: string, accept?: (rel: string) => boolean): number;
 }
 
 /** Normalise to forward slashes (adm-zip stores POSIX separators). */
@@ -92,7 +93,7 @@ export class AdmZipArchive implements Archive {
     try { return entry.getData().toString('utf8'); } catch { return undefined; }
   }
 
-  extractDir(archiveDirPrefix: string, destAbsDir: string): number {
+  extractDir(archiveDirPrefix: string, destAbsDir: string, accept?: (rel: string) => boolean): number {
     const prefix = toPosix(archiveDirPrefix).replace(/\/$/, '') + '/';
     let written = 0;
     for (const entry of this.zip.getEntries()) {
@@ -100,6 +101,7 @@ export class AdmZipArchive implements Archive {
       if (entry.isDirectory || !name.startsWith(prefix)) { continue; }
       const rel = name.slice(prefix.length);
       if (!rel || rel.includes('..')) { continue; } // guard against zip-slip
+      if (accept && !accept(rel)) { continue; }
       const dest = path.join(destAbsDir, rel);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       try {

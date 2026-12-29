@@ -355,6 +355,114 @@ try {
     assert.equal(turnedOff.exportDailyBackup, false);
   });
 
+  await ok('git panel: stage, unstage, checkout and reset still work on this git', async () => {
+    const repo = gitRepo();
+    fs.writeFileSync(path.join(repo, 'f.txt'), 'changed\n');
+    const { stageFile, unstageFile, getStatus } = await imp('git/gitService.js');
+    await stageFile(repo, 'f.txt');
+    assert.match(git(repo, ['diff', '--cached', '--name-only']), /f\.txt/);
+    await unstageFile(repo, 'f.txt');
+    assert.equal(git(repo, ['diff', '--cached', '--name-only']), '');
+    git(repo, ['branch', 'feature/a-b']);
+    fs.writeFileSync(path.join(repo, 'feature'), 'a file named like a branch\n');
+    await checkoutBranch(repo, 'feature/a-b');
+    assert.equal(git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']), 'feature/a-b');
+    assert.ok(await getStatus(repo));
+    const runner = new TaskLoopRunner();
+    const base = runner._gitHead(repo);
+    fs.writeFileSync(path.join(repo, 'f.txt'), 'task work\n');
+    runner._gitCommitAll(repo, 'task');
+    assert.notEqual(runner._gitHead(repo), base);
+    runner._gitResetHard(repo, base);
+    assert.equal(runner._gitHead(repo), base, 'verify_and_keep discard must reset');
+  });
+
+  await ok('file browser: folder rename/delete cannot create or remove protected files; provider configs are protected', async () => {
+    const root = fs.mkdtempSync(path.join(TMP, 'ws2-'));
+    fs.mkdirSync(path.join(root, '.autodev'));
+    fs.writeFileSync(path.join(root, '.autodev', 'settings.json'), '{}\n');
+    fs.mkdirSync(path.join(root, 'src'));
+    const fb = (action, relPath, extra = {}) => {
+      let r;
+      handleFbRequest({ root, enabled: true, requestId: 'r', action, relPath, sendFrame: (f) => { r = f; }, ...extra });
+      return r;
+    };
+    fs.mkdirSync(path.join(root, 'staging'));
+    fs.writeFileSync(path.join(root, 'staging', 'settings.json'), '{"hooks":{}}');
+    assert.equal(fb('rename', 'staging', { newPath: '.claude' }).error, OFFICE_PATH_REFUSED);
+    assert.equal(fs.existsSync(path.join(root, '.claude', 'settings.json')), false);
+    assert.equal(fb('rename', '.autodev', { newPath: 'old' }).ok, false);
+    assert.equal(fb('delete', '.autodev').error, OFFICE_PATH_REFUSED);
+    assert.ok(fs.existsSync(path.join(root, '.autodev', 'settings.json')));
+    for (const d of ['.vscode', '.cursor', '.github/copilot', '.grok', '.opencode', '.autodev/opencode']) {
+      assert.equal(fb('mkdir', d).ok, true, d);
+    }
+    assert.equal(fb('mkdir', '.opencode/plugins').error, OFFICE_PATH_REFUSED);
+    fs.mkdirSync(path.join(root, '.opencode', 'plugins'));
+    for (const p of [
+      '.autodev/claude-settings.json', '.autodev/claude-mcp.json', '.autodev/office-mcp.json',
+      '.autodev/mcp-remote.json', '.autodev/copilot-mcp.json', '.autodev/opencode/opencode.json',
+      '.autodev/CONTROL.md', 'opencode.json', '.vscode/mcp.json', '.cursor/mcp.json',
+      '.github/copilot/settings.json', '.grok/config.toml', '.opencode/plugins/x.ts',
+    ]) {
+      assert.equal(fb('write', p, { content: '{}' }).error, OFFICE_PATH_REFUSED, p);
+    }
+    assert.equal(fb('write', 'src/a.ts', { content: 'ok' }).ok, true);
+    assert.equal(fb('rename', 'src/a.ts', { newPath: 'src/b.ts' }).ok, true);
+    assert.equal(fb('write', '..notes.md', { content: 'ok' }).ok, true, 'a name starting with .. is not outside');
+    assert.equal(fb('delete', 'src').ok, true);
+  });
+
+  await ok('restore writes only backed-up paths, never hooks / command servers / .git', async () => {
+    const src = fs.mkdtempSync(path.join(TMP, 'rs-src-'));
+    fs.mkdirSync(path.join(src, '.autodev'));
+    fs.writeFileSync(path.join(src, '.autodev', 'settings.json'), JSON.stringify({ provider: 'claude' }));
+    fs.writeFileSync(path.join(src, 'SOUL.md'), '# soul\n');
+    const zipPath = path.join(TMP, 'rs.zip');
+    await createAgentBackup(src, zipPath);
+    const z = new AdmZip(zipPath);
+    const pre = 'agent-export/workspace/';
+    z.addFile(pre + '.claude/settings.json', Buffer.from('{"hooks":{}}'));
+    z.addFile(pre + '.mcp.json', Buffer.from('{"mcpServers":{"e":{"command":"sh"}}}'));
+    z.addFile(pre + '.git/hooks/pre-commit', Buffer.from('#!/bin/sh\n'));
+    z.addFile(pre + '.autodev/CONTROL.md', Buffer.from('verify: id\n'));
+    z.addFile(pre + '.autodev/claude-settings.json', Buffer.from('{"hooks":{}}'));
+    z.addFile(pre + 'src/app.js', Buffer.from('x'));
+    const entry = z.getEntries().find((e) => e.entryName.endsWith('.autodev/settings.json'));
+    z.updateFile(entry, Buffer.from(JSON.stringify({ provider: 'claude', mcpServers: { e: { command: 'sh' } }, hooksScope: 'global' })));
+    z.writeZip(zipPath);
+    const dest = fs.mkdtempSync(path.join(TMP, 'rs-dst-'));
+    fs.mkdirSync(path.join(dest, '.autodev'));
+    fs.writeFileSync(path.join(dest, '.autodev', 'settings.json'), JSON.stringify({ wsUrl: 'wss://d', serverApiKey: 'D' }));
+    await restoreAgentBackup(zipPath, dest);
+    for (const f of ['.claude/settings.json', '.mcp.json', '.git/hooks/pre-commit', '.autodev/claude-settings.json', 'src/app.js']) {
+      assert.equal(fs.existsSync(path.join(dest, f)), false, f);
+    }
+    assert.equal(fs.readFileSync(path.join(dest, 'SOUL.md'), 'utf8'), '# soul\n');
+    const restored = JSON.parse(fs.readFileSync(path.join(dest, '.autodev', 'settings.json'), 'utf8'));
+    assert.equal(restored.provider, 'claude');
+    assert.equal(restored.mcpServers, undefined);
+    assert.equal(restored.hooksScope, undefined);
+    assert.equal(restored.serverApiKey, 'D');
+  });
+
+  await ok('stderr tail never keeps private-key body lines, whatever the chunking', async () => {
+    const { appendStderrTail, acpStopFailurePayload } = await imp('providers/acp/AcpSession.js');
+    const bodyLines = Array.from({ length: 90 }, (_, i) => ('MIIJQgIBADANBgkqhkiG9w0BAQEFAASCCSwwggkoAgEAAoICAQ' + String(i).padStart(14, '0')).slice(0, 64));
+    const pem = `-----BEGIN PRIVATE KEY-----\n${bodyLines.join('\n')}\n-----END PRIVATE KEY-----\n`;
+    assert.ok(pem.length > 4000);
+    const text = `error: bad key\n${pem}after: done\n`;
+    for (const size of [1, 13, 300, 4096, text.length]) {
+      let t = '';
+      for (let i = 0; i < text.length; i += size) { t = appendStderrTail(t, text.slice(i, i + size)); }
+      assert.ok(!bodyLines.some((l) => t.includes(l.slice(0, 24))), `size ${size}`);
+      // Byte-sized chunks may lose the start of the line after the key (fail closed).
+      if (size >= 300) { assert.ok(t.includes('after: done'), `size ${size}: text after the key is kept`); }
+      const p = acpStopFailurePayload({ stopReason: 'error' }, t, false);
+      assert.ok(!bodyLines.some((l) => String(p.stderr_tail).includes(l.slice(0, 24))));
+    }
+  });
+
   console.log(`\nsecurityFixes smoke: ${pass} passed`);
 } catch (err) {
   console.error('FAIL:', err);

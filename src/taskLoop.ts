@@ -813,7 +813,7 @@ export class TaskLoopRunner implements LoopControl {
   private _gitHead(root: string): string { return this._git(root, ['rev-parse', 'HEAD']); }
   /** Hard-reset the working tree back to a previous commit (discard the task's work). */
   private _gitResetHard(root: string, sha: string): void {
-    if (/^[0-9a-f]{4,64}$/.test(sha)) { this._git(root, ['reset', '--hard', '--end-of-options', sha]); }
+    if (/^[0-9a-f]{4,64}$/.test(sha)) { this._git(root, ['reset', '--hard', sha]); /* sha is hex: not an option. `reset --hard --end-of-options` fails on git 2.34 */ }
   }
   /** Stage everything and commit; a no-op commit (nothing changed) is swallowed. */
   private _gitCommitAll(root: string, message: string, taskId?: string): void {

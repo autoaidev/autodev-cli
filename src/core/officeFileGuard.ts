@@ -17,20 +17,48 @@ import { parseJsonConfigText } from './jsoncFile';
 
 export const OFFICE_PATH_REFUSED =
   'Refusing to change this path. The file browser will not write, rename, delete, or create '
-  + '.git (at any depth), .autodev/settings.json, .autodev/consent.json, .claude/settings.json, '
-  + '.claude/settings.local.json, .vscode/tasks.json, or .vscode/settings.json, including through a symlink.';
+  + '.git (at any depth), the settings, hook, MCP and verify files that decide what runs here '
+  + '(.autodev/settings.json, .autodev/consent.json, .autodev/CONTROL.md, .autodev/claude-settings.json, '
+  + '.claude/settings.json, .vscode/tasks.json, .vscode/mcp.json, opencode.json, and the like), '
+  + 'or a folder that holds one, including through a symlink.';
 
 export const MCP_COMMAND_REFUSED =
   'Refusing to change .mcp.json: that would add or change a command (stdio) server or headersHelper. Edit it on this computer.';
 
-/** Workspace-relative files the office must not create, replace, or remove. */
+/**
+ * Workspace-relative files the office must not create, replace, or remove.
+ * Each one decides what runs here: settings and gates, hooks, MCP command
+ * servers for every provider the CLI configures (core/mcpConfigFiles), and the
+ * verify commands of the verify_and_keep gate (run through a shell).
+ */
 const PROTECTED_FILES = [
   '.autodev/settings.json',
   '.autodev/consent.json',
+  '.autodev/CONTROL.md',
+  '.autodev/claude-settings.json',
+  '.autodev/claude-mcp.json',
+  '.autodev/office-mcp.json',
+  '.autodev/mcp-remote.json',
+  '.autodev/copilot-mcp.json',
+  '.autodev/opencode/opencode.json',
   '.claude/settings.json',
   '.claude/settings.local.json',
   '.vscode/tasks.json',
   '.vscode/settings.json',
+  '.vscode/mcp.json',
+  '.cursor/mcp.json',
+  '.github/copilot/settings.json',
+  '.github/copilot/settings.local.json',
+  '.grok/config.toml',
+  'opencode.json',
+  'opencode.jsonc',
+  '.opencode.json',
+];
+
+/** Folders whose every file is code a provider loads by itself. */
+const PROTECTED_DIRS = [
+  '.opencode/plugins',
+  '.opencode/plugin',
 ];
 
 function foldRel(rel: string, platform: string): string {
@@ -47,7 +75,8 @@ function foldRel(rel: string, platform: string): string {
 /** Follow the leaf and every ancestor symlink. Broken links are read, not skipped. */
 function resolveForGuard(absPath: string, depth = 0): string {
   if (depth > 40) { return absPath; }
-  try { return fs.realpathSync(absPath); } catch { /* missing, broken, or a loop */ }
+  // Native realpath: on Windows it expands 8.3 short names (`AUTODE~1`).
+  try { return fs.realpathSync.native(absPath); } catch { /* missing, broken, or a loop */ }
   try {
     if (fs.lstatSync(absPath).isSymbolicLink()) {
       let target = fs.readlinkSync(absPath);
@@ -62,19 +91,38 @@ function resolveForGuard(absPath: string, depth = 0): string {
 
 function relativeToRoot(root: string, absPath: string, platform: string): { rel: string; escaped: boolean } {
   let realRoot: string;
-  try { realRoot = fs.realpathSync(root); } catch { realRoot = path.resolve(root); }
+  try { realRoot = fs.realpathSync.native(root); } catch { realRoot = path.resolve(root); }
   const realAbs = resolveForGuard(path.resolve(absPath));
   const rel = path.relative(realRoot, realAbs);
-  if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+  if (rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
     return { rel: foldRel(rel, platform), escaped: rel !== '' };
   }
   return { rel: foldRel(rel, platform), escaped: false };
 }
 
-function isProtectedRel(rel: string): boolean {
+/** Compare with the lists above: case-folded the same way as `rel` off Linux. */
+function listed(platform: string): { files: string[]; dirs: string[] } {
+  const f = (x: string): string => (platform === 'linux' ? x : x.toLowerCase());
+  return {
+    files: PROTECTED_FILES.map(f),
+    dirs: PROTECTED_DIRS.map(f),
+  };
+}
+
+/**
+ * `wholeTree` is set for delete and rename: those act on a folder's contents
+ * too, so a folder that holds a protected file (`.claude`, `.autodev`) is
+ * protected. Otherwise `mv staging .claude` would create .claude/settings.json.
+ */
+function isProtectedRel(rel: string, platform: string, wholeTree: boolean): boolean {
   if (!rel) { return false; }
-  if (rel.split('/').includes('.git')) { return true; }
-  return PROTECTED_FILES.includes(rel);
+  const parts = rel.split('/');
+  if (parts.includes('.git')) { return true; }
+  const { files, dirs } = listed(platform);
+  if (files.includes(rel)) { return true; }
+  if (dirs.some((d) => rel === d || rel.startsWith(d + '/'))) { return true; }
+  if (wholeTree && [...files, ...dirs].some((p) => p.startsWith(rel + '/'))) { return true; }
+  return false;
 }
 
 interface McpEntry {
@@ -139,11 +187,24 @@ export function isMcpConfigPath(root: string, absPath: string, platform: string 
  * `content` is the new file text for a write, or the bytes being renamed onto
  * a `.mcp.json`. Omit it for delete and mkdir.
  */
-export function officeMutationRefusal(root: string, absPath: string, content?: string, platform: string = process.platform): string | null {
+export function officeMutationRefusal(
+  root: string, absPath: string, content?: string, platform: string = process.platform,
+  opts: { wholeTree?: boolean } = {},
+): string | null {
   const { rel, escaped } = relativeToRoot(root, absPath, platform);
-  if (escaped || isProtectedRel(rel)) { return OFFICE_PATH_REFUSED; }
+  if (escaped || isProtectedRel(rel, platform, opts.wholeTree === true)) { return OFFICE_PATH_REFUSED; }
   if (rel.split('/').pop() !== '.mcp.json' || content === undefined) { return null; }
   let before = '';
   try { before = fs.readFileSync(absPath, 'utf8'); } catch { /* new file, or a directory */ }
   return mcpStdioOrHelperChanged(before, content) ? MCP_COMMAND_REFUSED : null;
+}
+
+/**
+ * True when `absPath` is outside `root` or is one of the protected paths
+ * above (symlinks resolved). Used by backup restore: an archive must not
+ * write what the office file browser may not.
+ */
+export function isOfficeProtectedPath(root: string, absPath: string, platform: string = process.platform): boolean {
+  const { rel, escaped } = relativeToRoot(root, absPath, platform);
+  return escaped || isProtectedRel(rel, platform, false) || rel.split('/').pop() === '.mcp.json';
 }

@@ -159,13 +159,14 @@ export async function getCommitDiff(cwd: string, hash: string, filePath?: string
 
 export async function stageFile(cwd: string, filePath: string): Promise<void> {
   assertRepoPath(filePath);
-  await git(cwd, ['add', '--end-of-options', '--', filePath]);
+  // No `--end-of-options` before `--`: git then reads `--` as a pathspec.
+  await git(cwd, ['add', '--', filePath]);
 }
 
 export async function unstageFile(cwd: string, filePath: string): Promise<void> {
   assertRepoPath(filePath);
-  await git(cwd, ['restore', '--staged', '--end-of-options', '--', filePath]).catch(() =>
-    git(cwd, ['reset', 'HEAD', '--end-of-options', '--', filePath])
+  await git(cwd, ['restore', '--staged', '--', filePath]).catch(() =>
+    git(cwd, ['reset', 'HEAD', '--', filePath])
   );
 }
 
@@ -196,6 +197,7 @@ export async function getBranches(cwd: string): Promise<{ name: string; current:
 
 export async function checkoutBranch(cwd: string, branch: string): Promise<void> {
   if (!isSafeGitRef(branch)) { throw new Error('Invalid git ref'); }
-  // `--end-of-options` so a ref that looks like an option cannot be one.
-  await git(cwd, ['checkout', '--end-of-options', branch]);
+  // The ref is validated (no leading `-`). A trailing `--` makes git read it as
+  // a ref, never a path. `checkout --end-of-options` fails on git 2.34.
+  await git(cwd, ['checkout', branch, '--']);
 }

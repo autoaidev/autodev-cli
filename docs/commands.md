@@ -128,7 +128,7 @@ AutoAIDev — autonomous AI task loop with optional IDE launcher and pixel-offic
 | `mcp-operate [options] [path]` | Run an MCP server that operates a pixel-office agent (bridges to …/api/office-mcp). Adds two bridge-synthesized tools on top of the office tools: wait_for_events (block on live office activity) and ask_user (ask the user a decision / multi-step wizard and BLOCK for their answer). Speaks stdio by default; add --http-port to run a PERSISTENT streamable-HTTP sidecar an opencode `type: remote` MCP can attach to. Add stdio with: claude mcp add pixel-office-<agent-slug> -- autodev mcp-operate --key <api_key> --url <url> (per-agent name lets one client run several characters at once). All outbound agent content (hook events, tool output, assistant narration, task results / A2A replies) is secret-redacted before it leaves the machine. |
 | `office [options] <slug>` | Run a WHOLE pixel-office: bind + start every character, and auto-start new ones as they appear |
 | `deprovision [options] [path]` | Remove the pixel-office MCP server + stale mcp__pixel-office permissions from every config layer (global + this workspace) so it stops respawning / being inherited everywhere. On a still-bound workspace it also sets disabledBuiltinMcp: ["pixel-office"] so the next sync does not re-add it (undo: autodev mcp enable pixel-office, or autodev connect) |
-| `login [options]` | Authenticate to a pixel-office server and store a token so `autodev office` needs no --url/--token |
+| `login [options]` | Sign in with the browser and store a token so `autodev office` needs no --url/--token. Password flags remain a fallback unless the office requires single sign-on. |
 | `models [options]` | List the model catalog every provider family supports (id, label, context) |
 | `providers [options]` | List every runner/provider with install + sign-in status on this machine, plus your defaults |
 | `defaults [options]` | Show or set the global default runner + model used when an agent has none of its own |
@@ -537,18 +537,18 @@ Remove the pixel-office MCP server + stale mcp__pixel-office permissions from ev
 autodev login [options]
 ```
 
-Authenticate to a pixel-office server and store a token so `autodev office` needs no --url/--token
+Sign in with the browser and store a token so `autodev office` needs no --url/--token. Password flags remain a fallback unless the office requires single sign-on.
 
 ### Options
 
 | Flag | Description |
 |---|---|
 | `--url <baseUrl>` | Pixel-office base URL |
-| `--email <email>` | Account email (else prompted) |
-| `--password <password>` | Account password (else prompted, hidden) |
-| `--token <pat_…>` | Store a pasted personal-access token instead of email/password |
+| `--email <email>` | Password fallback: account email (else prompted) |
+| `--password <password>` | Password fallback: account password (else prompted, hidden) |
+| `--token <pat_…>` | Store a pasted personal-access token instead of signing in |
 | `--token-stdin` | Read the personal-access token from stdin (keeps it out of argv) |
-| `--password-stdin` | Read the password from stdin (with --email; keeps it out of argv) |
+| `--password-stdin` | Password fallback: read the password from stdin (with --email; keeps it out of argv) |
 | `--name <name>` | Name for the minted token (default: "autodev-cli <hostname>") |
 | `--status` | Show whether you are logged in (never prints the token) |
 | `--json` | Machine-readable output (with --status, and for the login result) |

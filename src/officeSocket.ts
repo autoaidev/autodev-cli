@@ -3,6 +3,7 @@ import * as net from 'net';
 import * as tls from 'tls';
 import { URL } from 'url';
 import { buildWsUpgradeRequest } from './wsHandshake';
+import { authReconnectDelayMs, isAuthUpgradeStatus, noteAuthKeyRevoked } from './core/authReconnect';
 
 /**
  * OfficeSocket — a minimal, self-contained WebSocket client used by
@@ -18,7 +19,8 @@ import { buildWsUpgradeRequest } from './wsHandshake';
  * as MCP notifications the instant they arrive.
  *
  * It is deliberately tiny: connect, send agent_online, answer pings, parse text
- * frames, reconnect with a fixed backoff. All the WebSocket framing is copied
+ * frames, reconnect with backoff. An auth refusal (HTTP 401/403) waits
+ * 3s→60s; other failures keep the fixed delay. All the WebSocket framing is copied
  * from the CLI's proven raw implementation (no `ws` dependency in this repo).
  */
 
@@ -41,6 +43,16 @@ export class OfficeSocket {
   private _connected = false;
   private _destroyed = false;
   private _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Delay the next _scheduleReconnect will use. Auth failures replace the fixed 3s. */
+  private _reconnectDelayMs = RECONNECT_DELAY_MS;
+  /** How many 401/403 upgrades this socket has seen. Reset on a successful handshake. */
+  private _authFailCount = 0;
+  /**
+   * The upgrade we just refused was 401/403. The close that follows destroy()
+   * must keep {@link _reconnectDelayMs}. A later close with no HTTP status
+   * (FIN/RST before a response) is not an auth failure and uses the fixed delay.
+   */
+  private _preserveAuthDelay = false;
   private _pingTimer: ReturnType<typeof setInterval> | null = null;
   private _lastPongAt = 0;
   // Reassembly state for fragmented data messages (FIN=0 + continuation frames).
@@ -82,6 +94,10 @@ export class OfficeSocket {
 
   private _connect(): void {
     if (this._destroyed) { return; }
+    // The previous attempt's close may have been detached before it could
+    // consume this. A new handshake starts clean: only a 401/403 on THIS
+    // socket may keep the auth delay across its own close.
+    this._preserveAuthDelay = false;
 
     let parsed: URL;
     try { parsed = new URL(this.wsUrl); }
@@ -123,13 +139,27 @@ export class OfficeSocket {
         if (sep === -1) { return; }
         if (!headerBuf.includes('101 Switching Protocols')) {
           const statusLine = headerBuf.split('\r\n')[0] ?? '(no response)';
-          this._log(`OfficeSocket: upgrade rejected: "${statusLine}" — retrying in ${RECONNECT_DELAY_MS}ms`);
+          // AUTH-RECONNECT: 401/403 (revoked or rotated key) backs off 3s→60s.
+          // Any other reject keeps the fixed delay. The revoked-key line is once per process.
+          if (isAuthUpgradeStatus(statusLine)) {
+            this._reconnectDelayMs = authReconnectDelayMs(this._authFailCount);
+            this._authFailCount += 1;
+            this._preserveAuthDelay = true;
+            noteAuthKeyRevoked((line) => this._log(line));
+          } else {
+            this._reconnectDelayMs = RECONNECT_DELAY_MS;
+            this._preserveAuthDelay = false;
+          }
+          this._log(`OfficeSocket: upgrade rejected: "${statusLine}" — retrying in ${this._reconnectDelayMs}ms`);
           sock.destroy();
           this._scheduleReconnect();
           return;
         }
         headersDone = true;
         this._connected = true;
+        this._authFailCount = 0;
+        this._reconnectDelayMs = RECONNECT_DELAY_MS;
+        this._preserveAuthDelay = false;
         this._log(`OfficeSocket: presence connected (slug: ${this.slug})`);
 
         // agent_online → server sets status=active (is_connected is already true
@@ -156,10 +186,22 @@ export class OfficeSocket {
     sock.on('error', (err) => {
       this._log(`OfficeSocket: error ${err.message} — retrying`);
       this._connected = false;
+      // A transport error is not an auth refusal.
+      this._preserveAuthDelay = false;
+      this._reconnectDelayMs = RECONNECT_DELAY_MS;
       this._scheduleReconnect();
     });
     sock.on('close', () => {
-      if (this._connected) { this._log('OfficeSocket: disconnected — retrying'); }
+      if (this._preserveAuthDelay) {
+        // This close is the 401/403 socket we just destroyed. Keep that delay.
+        this._preserveAuthDelay = false;
+      } else {
+        if (this._connected) {
+          this._log('OfficeSocket: disconnected — retrying');
+        }
+        // Live drop, or a handshake that ended with no HTTP status: fixed delay.
+        this._reconnectDelayMs = RECONNECT_DELAY_MS;
+      }
       this._connected = false;
       this._scheduleReconnect();
     });
@@ -185,7 +227,7 @@ export class OfficeSocket {
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
       this._connect();
-    }, RECONNECT_DELAY_MS);
+    }, this._reconnectDelayMs);
   }
 
   // ── framing (copied from the CLI's proven raw WS client) ─────────────────────

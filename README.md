@@ -66,7 +66,7 @@ Create an office and its characters in the [Pixel Office](https://app.pixeloffic
 web UI, then:
 
 ```bash
-autodev login               # once; stores a pat_ token in ~/.autodev/config.json
+autodev login               # once, in the browser; stores a pat_ token in ~/.autodev/config.json
 autodev office <slug>       # one loop per character, new characters start automatically
 autodev office <slug> --leader   # …and make sure the team has a leader (★) first
 ```

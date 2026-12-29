@@ -14,6 +14,7 @@ import { capOfficeText } from './pendingSteers';
 import { handleFbRequest } from './fileBrowser';
 import { handleGitRequest } from './git/gitRequest';
 import { buildWsUpgradeRequest } from './wsHandshake';
+import { authReconnectDelayMs, isAuthUpgradeStatus, noteAuthKeyRevoked } from './core/authReconnect';
 import { applyPersonaToSoul, type AgentPersona } from './connect';
 import { matchAgentRemovedFrame, type AgentRemovedInfo } from './core/agentRemoved';
 import { readMcpUpdateFrame } from './core/pushedMcp';
@@ -24,6 +25,7 @@ import type { CredOffer } from './core/mcpCredRefs';
 // ---------------------------------------------------------------------------
 
 export class WebSocketPoller {
+  private static readonly RECONNECT_DELAY_MS = 5_000;
   private _socket: net.Socket | null = null;
   private _connected = false;
   private _buffer = Buffer.alloc(0);
@@ -32,8 +34,17 @@ export class WebSocketPoller {
   private _presenceLockPath: string | undefined;
   private _destroyed = false;
   private _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Delay the next _scheduleReconnect will use. Auth failures replace the fixed delay. */
+  private _reconnectDelayMs = WebSocketPoller.RECONNECT_DELAY_MS;
+  /** How many 401/403 upgrades this socket has seen. Reset on a successful handshake. */
+  private _authFailCount = 0;
+  /**
+   * The upgrade we just refused was 401/403. The close that follows destroy()
+   * must keep {@link _reconnectDelayMs}. A later close with no HTTP status
+   * is not an auth failure and uses the fixed delay.
+   */
+  private _preserveAuthDelay = false;
   private _log: (msg: string) => void = () => {};
-  private static readonly RECONNECT_DELAY_MS = 5_000;
 
   // VNC / RDP remote-desktop sessions are managed by shared session managers so
   // the MCP-only bridge (mcp-operate) can reuse the exact same machinery.
@@ -303,7 +314,10 @@ export class WebSocketPoller {
 
   private _connect(): void {
     if (this._destroyed) { return; }
-
+    // The previous attempt's close may have been detached before it could
+    // consume this. A new handshake starts clean: only a 401/403 on THIS
+    // socket may keep the auth delay across its own close.
+    this._preserveAuthDelay = false;
 
     const parsed = new URL(this.wsUrl);
     const isSecure = parsed.protocol === 'wss:';
@@ -354,7 +368,18 @@ export class WebSocketPoller {
 
         if (!headerBuf.includes('101 Switching Protocols')) {
           const statusLine = headerBuf.split('\r\n')[0] ?? '(no response)';
-          this._log(`WS upgrade rejected by ${host}:${port}: "${statusLine}" — reconnecting in ${WebSocketPoller.RECONNECT_DELAY_MS}ms`);
+          // AUTH-RECONNECT: 401/403 (revoked or rotated key) backs off 3s→60s.
+          // Any other reject keeps the fixed delay. The revoked-key line is once per process.
+          if (isAuthUpgradeStatus(statusLine)) {
+            this._reconnectDelayMs = authReconnectDelayMs(this._authFailCount);
+            this._authFailCount += 1;
+            this._preserveAuthDelay = true;
+            noteAuthKeyRevoked((line) => this._log(line));
+          } else {
+            this._reconnectDelayMs = WebSocketPoller.RECONNECT_DELAY_MS;
+            this._preserveAuthDelay = false;
+          }
+          this._log(`WS upgrade rejected by ${host}:${port}: "${statusLine}" — reconnecting in ${this._reconnectDelayMs}ms`);
           sock.destroy();
           this._scheduleReconnect();
           return;
@@ -362,6 +387,9 @@ export class WebSocketPoller {
 
         headersDone = true;
         this._connected = true;
+        this._authFailCount = 0;
+        this._reconnectDelayMs = WebSocketPoller.RECONNECT_DELAY_MS;
+        this._preserveAuthDelay = false;
 
         this._log(`WS connected → ${host}:${port} (slug: ${this.slug})`);
         this._writePresenceLock();
@@ -397,12 +425,22 @@ export class WebSocketPoller {
     sock.on('error', (err) => {
       this._log(`WS error (${host}:${port}): ${err.message} — reconnecting in ${WebSocketPoller.RECONNECT_DELAY_MS}ms`);
       this._connected = false;
+      // A transport error is not an auth refusal.
+      this._preserveAuthDelay = false;
+      this._reconnectDelayMs = WebSocketPoller.RECONNECT_DELAY_MS;
       this._scheduleReconnect();
     });
 
     sock.on('close', () => {
-      if (this._connected) {
-        this._log(`WS disconnected from ${host}:${port} — reconnecting`);
+      if (this._preserveAuthDelay) {
+        // This close is the 401/403 socket we just destroyed. Keep that delay.
+        this._preserveAuthDelay = false;
+      } else {
+        if (this._connected) {
+          this._log(`WS disconnected from ${host}:${port} — reconnecting`);
+        }
+        // Live drop, or a handshake that ended with no HTTP status: fixed delay.
+        this._reconnectDelayMs = WebSocketPoller.RECONNECT_DELAY_MS;
       }
       this._connected = false;
       this._scheduleReconnect();
@@ -473,7 +511,7 @@ export class WebSocketPoller {
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
       this._connect();
-    }, WebSocketPoller.RECONNECT_DELAY_MS);
+    }, this._reconnectDelayMs);
   }
 
   /** Parse and consume complete WebSocket frames from _buffer. */

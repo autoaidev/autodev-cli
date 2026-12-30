@@ -20,7 +20,7 @@ import { RdpSessionManager } from '../rdp/manager';
 import { applyPushedMcp, readMcpUpdateFrame } from '../core/pushedMcp';
 import { mcpCredRefsMeta, type CredOffer } from '../core/mcpCredRefs';
 import { clearSessionBridgeMarker, isAttachedRoot, isLoopProcess, loopOwnsConnectionNotice, writeSessionBridgeMarker } from '../core/attachedFolder';
-import { sanitizeRemoteSkills, saveProjectSkills, foldSkillsIntoProfile, providerConsumesSkills } from '../core/projectSkills';
+import { applyRemoteSkillFrame } from '../core/projectSkills';
 import { applySkillsToSoul } from '../connect';
 import { ConfigManager } from '../configManager';
 import { CONSENT_KEYS, consentIgnored, consentSince, WAKE_HEADER } from '../core/localConsent';
@@ -254,7 +254,7 @@ export function mcpOperateCommand(program: Command): void {
     .option('--vnc', 'Serve office VNC remote-desktop sessions for this MCP-only agent (input forwarding + framebuffer streaming).')
     .option('--rdp', 'Serve office RDP remote-desktop sessions for this MCP-only agent (input forwarding + framebuffer streaming).')
     .option('--mcp-update', 'Honor mcp_update frames: sync remote-supplied MCP config into the workspace (relaunch to pick up spawn changes).')
-    .option('--skill-update', 'Honor skill_update frames: sync remote-supplied Claude Code skills into the workspace (.claude/skills/<slug>/SKILL.md; live-reloads, no relaunch).')
+    .option('--skill-update', 'Honor skill_update frames: write the assigned skills and report what loaded (no relaunch).')
     .action(async (workspacePath: string | undefined, opts: { url?: string; key?: string; socket?: boolean; worker?: boolean; fileBrowser?: boolean; git?: boolean; vnc?: boolean; rdp?: boolean; mcpUpdate?: boolean; skillUpdate?: boolean; httpPort?: number; httpHost?: string }) => {
       const cwd = workspacePath ? path.resolve(workspacePath) : process.cwd();
       // `harness serve --no-office` runs (and their provider children) must not
@@ -787,37 +787,39 @@ export function mcpOperateCommand(program: Command): void {
       };
 
       // ── Live skill reload (skill_update frame) ───────────────────────────────
-      // The office pushes the agent's FULL effective skill set. Skills live-reload
-      // (Claude re-reads .claude/skills each run), so there is nothing to relaunch —
-      // sanitize, full-replace on disk, fold prose for non-Claude providers, report.
-      const handleSkillUpdate = (skills: unknown[]): void => {
-        reloadBridgeSettings();
-        if (!skillUpdateEnabled) {
-          logErr('🔒 skill_update ignored — skillUpdateEnabled is off (set it in .autodev/settings.json or pass --skill-update to allow)');
-          return;
-        }
-        logErr('🧩 skill_update received — validating and writing .claude/skills…');
-        const { safe, rejected } = sanitizeRemoteSkills(cwd, skills);
-        if (rejected.length) {
-          logErr(`⚠️ skill_update dropped ${rejected.length} entr${rejected.length === 1 ? 'y' : 'ies'}: ${rejected.map(r => `${r.name} (${r.reason})`).join(', ')}`);
-        }
+      // The sender pushes the agent's FULL effective skill set. Files are
+      // replaced in place (no relaunch). A frame that arrives while the opt-in
+      // is off is kept and applied if a settings frame turns it on.
+      let bufferedSkills: unknown[] | null = null;
+      const commitSkillFrame = (skills: unknown[]): void => {
+        logErr('🧩 skill_update received — validating and writing skills…');
         try {
-          const { written, removed, skipped, adopted } = saveProjectSkills(cwd, safe);
-          if (adopted.length) { logErr(`🧩 adopted ${adopted.length} existing skill(s) identical to the office/bundled version: ${adopted.join(', ')}`); }
-          if (skipped.length) { logErr(`⚠️ skipped ${skipped.length} office skill(s) — a different skill with that name already exists (yours is never overwritten; see .autodev/warnings.json): ${skipped.join(', ')}`); }
-          if (!providerConsumesSkills(settings.provider)) {
-            foldSkillsIntoProfile(cwd, safe);
+          const outcome = applyRemoteSkillFrame(cwd, settings.provider, skills);
+          if (outcome.adopted.length) { logErr(`🧩 adopted ${outcome.adopted.length} existing skill(s) identical to the pushed version: ${outcome.adopted.join(', ')}`); }
+          if (outcome.failures.length) {
+            logErr(`⚠️ skill_update: ${outcome.failures.length} not loaded: ${outcome.failures.map(r => `${r.name} (${r.reason})`).join(', ')}`);
           }
-          // Mirror the on-disk skill set into SOUL.md as a managed block of
-          // `file://./.claude/skills/<slug>/SKILL.md` reference lines (attach adds,
-          // detach drops, zero removes the block). Reuse the reconcile's slugs; a
-          // SOUL write failure must never break skill sync.
-          try { applySkillsToSoul(cwd, written); } catch { /* non-fatal */ }
-          void ConfigManager.reportProjectSkills(cwd, written, logErr);
-          logErr(`✅ skills synced — wrote ${written.length}, removed ${removed.length} (.claude/skills). Live-reloads on the next run — no relaunch.`);
+          try { applySkillsToSoul(cwd, outcome.loaded); } catch { /* non-fatal */ }
+          void ConfigManager.reportProjectSkills(cwd, { skills: outcome.loaded, failed: outcome.failures, via: outcome.via }, logErr);
+          logErr(`✅ skills synced — loaded ${outcome.loaded.length}, removed ${outcome.removed.length} (${outcome.via}).`);
         } catch (err) {
           logErr(`⚠️ skill update failed: ${err instanceof Error ? err.message : String(err)}`);
         }
+      };
+      const applyBufferedSkills = (): void => {
+        if (!skillUpdateEnabled || !bufferedSkills) { return; }
+        const skills = bufferedSkills;
+        bufferedSkills = null;
+        commitSkillFrame(skills);
+      };
+      const handleSkillUpdate = (skills: unknown[]): void => {
+        reloadBridgeSettings();
+        bufferedSkills = skills;
+        if (!skillUpdateEnabled) {
+          logErr('🔒 skill_update buffered — skill updates are off (set skillUpdateEnabled or pass --skill-update). It will apply if that is turned on.');
+          return;
+        }
+        applyBufferedSkills();
       };
 
       // ── Live settings toggle (settings_update frame) ─────────────────────────
@@ -843,6 +845,7 @@ export function mcpOperateCommand(program: Command): void {
           // Refresh the bridge's feature gates from disk so the flip is live
           // (reloadBridgeSettings merges opts.* CLI flags over the fresh file).
           reloadBridgeSettings();
+          applyBufferedSkills();
           const parts = Object.entries(whitelisted).map(([k, v]) => `${k}=${v}`).join(', ');
           logErr(`⚙ settings_update applied: ${parts}`);
         } catch (err) {

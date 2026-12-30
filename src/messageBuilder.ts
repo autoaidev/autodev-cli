@@ -226,8 +226,17 @@ export function parseFrontmatter(content: string): { meta: ProfileMeta; body: st
  * profile pillars were written for AutoDev's own scratch workspaces (root
  * SOUL.md/TODO.md, "update AGENTS.md", living docs at the root, …).
  */
+/** One sentence naming pushed skills a non-native runner must read. Empty when none are folded. */
+function skillReminder(root: string): string {
+  let text = '';
+  try { text = fs.readFileSync(attachedPaths(root).skillsProse, 'utf8'); } catch { return ''; }
+  const names = [...text.matchAll(/^### ([a-z0-9][a-z0-9-]*)$/gm)].map((m) => m[1]);
+  if (names.length === 0) { return ''; }
+  return ` Pushed skills for runners that do not scan SKILL.md are in \`.autodev/SKILLS.md\` — read it and follow a skill when its description matches the task. Skills: ${names.join(', ')}.`;
+}
+
 export function attachedFolderRules(root: string, todoRel = '.autodev/TODO.md'): string {
-  const skillsProse = fs.existsSync(attachedPaths(root).skillsProse) ? ' Office skills for non-Claude runners: `.autodev/SKILLS.md`.' : '';
+  const skillsProse = skillReminder(root);
   // A team may commit some .autodev files on purpose (SOUL.md, skills/…): then
   // `.autodev/` is NOT entirely git-excluded — say so instead of claiming it is.
   const team = teamTrackedAutodevFiles(root).map((f) => f.replace(/^\.autodev\//i, ''));

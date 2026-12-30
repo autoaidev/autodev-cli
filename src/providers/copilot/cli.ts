@@ -3,6 +3,7 @@ import { exec } from 'child_process';
 import * as path from 'path';
 import { copilotMcpConfigPath } from '../../configManager';
 import { isAttachedRoot, isOfficeMcpName } from '../../core/attachedFolder';
+import { copilotSkillMirrorRoot } from '../../core/projectSkills';
 import { readJsonConfig } from '../../core/jsoncFile';
 
 // ---------------------------------------------------------------------------
@@ -26,6 +27,12 @@ export interface CopilotLaunchOptions {
    * loop keeps exactly ONE office connection (ours, from mcpConfigFile).
    */
   disableMcpServers?: string[];
+  /**
+   * Attached folder only: directory passed as `--add-dir` so a per-turn
+   * `copilot` process loads `.github/skills` from the mirror. The in-process
+   * session has no equivalent flag and uses the per-turn reminder instead.
+   */
+  addDirs?: string[];
 }
 
 export function copilotLaunchOptions(
@@ -37,11 +44,14 @@ export function copilotLaunchOptions(
   const sessionName = String(settings.sessionName ?? '').trim();
   const mcp = copilotMcpConfigPath(root);
   let disableMcpServers: string[] | undefined;
+  let addDirs: string[] | undefined;
   if (isAttachedRoot(root)) {
     const r = readJsonConfig(path.join(root, '.mcp.json'));
     const srv = r.ok ? r.value['mcpServers'] : undefined;
     const names = srv && typeof srv === 'object' ? Object.keys(srv).filter(isOfficeMcpName) : [];
     if (names.length) { disableMcpServers = names; }
+    const mirror = path.join(copilotSkillMirrorRoot(root), '.github', 'skills');
+    if (fileExists(mirror)) { addDirs = [copilotSkillMirrorRoot(root)]; }
   }
   return {
     model: model || undefined,
@@ -49,6 +59,7 @@ export function copilotLaunchOptions(
     // Only when the file exists, so a workspace whose sync hasn't run behaves as before.
     mcpConfigFile: fileExists(mcp) ? mcp : undefined,
     ...(disableMcpServers ? { disableMcpServers } : {}),
+    ...(addDirs ? { addDirs } : {}),
   };
 }
 
@@ -72,6 +83,7 @@ export function buildCopilotCliCommand(
   sessionName?: string,
   mcpConfigFile?: string,
   disableMcpServers?: string[],
+  addDirs?: string[],
 ): string {
   const resumeFlag = sessionId ? ` --resume=${sessionId}` : '';
   const modelFlag  = model ? ` --model=${model}` : '';
@@ -86,7 +98,8 @@ export function buildCopilotCliCommand(
   // (See copilotMcpConfigPath(); the `@` prefix means "read this path".)
   const mcpFlag = mcpConfigFile ? ` --additional-mcp-config ${JSON.stringify(`@${mcpConfigFile}`)}` : '';
   const disableFlags = (disableMcpServers ?? []).map((n) => ` --disable-mcp-server ${JSON.stringify(n)}`).join('');
-  const flags = `--autopilot --yolo --no-ask-user --allow-all --no-auto-update --allow-all-paths --allow-all-urls --allow-all-tools --enable-all-github-mcp-tools --no-color --max-autopilot-continues 2000${resumeFlag}${modelFlag}${nameFlag}${mcpFlag}${disableFlags}`;
+  const addDirFlags = (addDirs ?? []).map((d) => ` --add-dir ${JSON.stringify(d)}`).join('');
+  const flags = `--autopilot --yolo --no-ask-user --allow-all --no-auto-update --allow-all-paths --allow-all-urls --allow-all-tools --enable-all-github-mcp-tools --no-color --max-autopilot-continues 2000${resumeFlag}${modelFlag}${nameFlag}${mcpFlag}${disableFlags}${addDirFlags}`;
   const fileRef = JSON.stringify(`@${combinedFile}`);
   return `copilot ${flags} -p ${fileRef}`;
 

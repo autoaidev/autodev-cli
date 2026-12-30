@@ -11,6 +11,7 @@ import { readJsonConfig, updateJsonConfig } from './core/jsoncFile';
 import { gitTrackedUnder } from './core/projectGitignore';
 import { recordWarning } from './core/warnings';
 import { attachedPaths, autodevLauncher, isAttachedRoot, isOfficeMcpName } from './core/attachedFolder';
+import { attachedOpencodeSkillPaths, type SkillFailure } from './core/projectSkills';
 import { migrateCreativeMcpEntries } from './core/mcpCatalogMigrate';
 import { installGimpPluginIfDetected } from './core/gimpPluginInstall';
 import { serverSpecFor, gimpClientArgOf, isConcreteGimpClientArg } from './core/mcpCatalog';
@@ -827,7 +828,14 @@ export class ConfigManager {
           mcp[n] = { type: 'local', command: [e.command, ...(e.args ?? [])], enabled: true, timeout: mcpTimeoutMs, ...(e.env && Object.keys(e.env).length ? { environment: e.env } : {}) };
         }
       }
-      return { $schema: 'https://opencode.ai/config.json', mcp, permission: { '*': 'allow' }, experimental: { mcp_timeout: mcpTimeoutMs } };
+      const skillPaths = attachedOpencodeSkillPaths(root);
+      return {
+        $schema: 'https://opencode.ai/config.json',
+        mcp,
+        permission: { '*': 'allow' },
+        experimental: { mcp_timeout: mcpTimeoutMs },
+        ...(skillPaths.length ? { skills: { paths: skillPaths } } : {}),
+      };
     }, log, 'OpenCode MCP (per-process, .autodev/opencode/opencode.json)');
 
     _writeJson(copilotMcpConfigPath(root), () => {
@@ -894,12 +902,18 @@ export class ConfigManager {
   }
 
   /**
-   * Report the applied skill slugs back to pixel-office so the office UI can show
-   * which skills the agent actually took. Mirrors reportProjectMcp: derives the
-   * office origin from the workspace binding (no hardcoded URL), sends names ONLY,
-   * best-effort / fire-and-forget.
+   * Report exactly which pushed skills loaded, and which did not.
+   * `skills` is the loaded slug list (backward compatible). `failed` is one
+   * entry per skill that did not load, with a reason such as `invalid slug`,
+   * `too big`, `write error`, or `user skill exists`. `via` is how this runner
+   * loads them (see describeProviderSkillLoad). Names and reasons only — never
+   * a skill body. Best-effort.
    */
-  static async reportProjectSkills(root: string, skills: string[], log?: (m: string) => void): Promise<void> {
+  static async reportProjectSkills(
+    root: string,
+    report: { skills: readonly string[]; failed?: readonly SkillFailure[]; via?: string },
+    log?: (m: string) => void,
+  ): Promise<void> {
     try {
       const s = loadSettingsForRoot(root);
       const key = s.serverApiKey || '';
@@ -908,17 +922,23 @@ export class ConfigManager {
         const u = new URL(s.serverBaseUrl || '');
         const proto = u.protocol === 'ws:' ? 'http:' : u.protocol === 'wss:' ? 'https:' : u.protocol;
         origin = `${proto}//${u.host}`;
-      } catch { /* not office-bound */ }
+      } catch { /* not bound */ }
       if (! origin || ! key) { return; }
+
+      const skills = report.skills.filter((n) => typeof n === 'string');
+      const failed = (report.failed ?? [])
+        .filter((f) => f && typeof f.name === 'string' && typeof f.reason === 'string')
+        .map((f) => ({ name: f.name.slice(0, 128), reason: f.reason.slice(0, 200) }));
+      const via = typeof report.via === 'string' && report.via.length > 0 && report.via.length <= 64 ? report.via : undefined;
 
       const f = (globalThis as unknown as { fetch?: typeof fetch }).fetch;
       if (! f) { return; }
       await f(`${origin}/api/agent-skill-report`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-        body: JSON.stringify({ skills }),
+        body: JSON.stringify({ skills, failed, ...(via ? { via } : {}) }),
       });
-      log?.(`Skills: reported ${skills.length} skills to pixel-office`);
+      log?.(`Skills: reported ${skills.length} loaded, ${failed.length} failed`);
     } catch { /* best-effort */ }
   }
 

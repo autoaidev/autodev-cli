@@ -20,6 +20,8 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { isAttachedRoot } from '../../core/attachedFolder';
+import { grokHomeDir } from '../../core/binDetect';
 
 /**
  * TOML-escape a value destined for a DOUBLE-QUOTED key/string: backslash `\`→`\\`
@@ -145,6 +147,32 @@ export function ensureGrokTrustAt(tf: string, absRoot: string): 'present' | 'app
     return 'appended';
   } catch {
     return 'error';
+  }
+}
+
+/**
+ * Trust `root` in the user's Grok trust store so project skills under
+ * `.claude/skills` are discovered. Grok skips project skills in a folder it
+ * does not trust. An attached folder is never written: that store also skips
+ * the trust prompt for the user's own Grok sessions.
+ * Best-effort. Never throws.
+ */
+/** Grok's trust store. `$GROK_HOME/trusted_folders.toml` when that env is set, else `~/.grok`. */
+export function grokTrustFile(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(grokHomeDir(env), 'trusted_folders.toml');
+}
+
+export function trustGrokWorkspace(root: string, log?: (m: string) => void): void {
+  if (!root) { return; }
+  let attached = false;
+  try { attached = isAttachedRoot(root); } catch { return; }
+  if (attached) { return; }
+  const tf = grokTrustFile();
+  const status = ensureGrokTrustAt(tf, path.resolve(root));
+  if (status === 'appended') {
+    log?.('Grok: trusted this workspace so project skills load (trusted_folders.toml)');
+  } else if (status === 'repaired') {
+    log?.('Grok: repaired trusted_folders.toml and trusted this workspace so project skills load');
   }
 }
 

@@ -43,7 +43,7 @@ import * as crypto from 'crypto';
 import * as readline from 'readline';
 import * as child_process from 'child_process';
 import { randomUUID } from 'crypto';
-import { ensureGrokTrustAt, isGrokTrustedAt } from './trustStore';
+import { ensureGrokTrustAt, grokTrustFile, isGrokTrustedAt, trustGrokWorkspace } from './trustStore';
 import { grokAttachedAcpMcpServers, isAttachedRoot } from '../../core/attachedFolder';
 import { eventTypeFor } from '../../hookEventNormalizer';
 import { recordHookEvent } from '../../core/hookSink';
@@ -641,7 +641,7 @@ function launchSession(root: string, sessionId: string, resume: boolean, model: 
     // Trust the workspace dir so grok skips its "Do you trust this directory?"
     // gate (a first-run-only prompt that otherwise kills the turn — see fn doc).
     if (!attached) { ensureGrokDirTrusted(root, log); }
-    else if (!isGrokTrustedAt(path.join(os.homedir(), '.grok', 'trusted_folders.toml'), root)) {
+    else if (!isGrokTrustedAt(grokTrustFile(), root)) {
       log(`Grok TUI: ⚠ ${root} is your own folder and grok doesn't trust it yet — AutoDev won't change your grok trust settings, so grok's "trust this folder?" prompt may end the turn. Run \`grok\` in that folder once and trust it, or use another runner (grok-acp / claude).`);
     }
     // Pre-create grok's per-session dir + an empty transcript for a NEW session so
@@ -775,7 +775,7 @@ function ensureGrokDirTrusted(root: string, log: (m: string) => void): void {
   // the path MUST be TOML-escaped (backslashes doubled) or a Windows path breaks
   // grok's TOML parser. ensureGrokTrustAt owns that escape and also repairs a
   // store the old raw-path bug corrupted. Best-effort — never throws.
-  const tf = path.join(os.homedir(), '.grok', 'trusted_folders.toml');
+  const tf = grokTrustFile();
   const r = ensureGrokTrustAt(tf, root);
   if (r === 'appended') {
     log(`Grok TUI: trusted workspace dir in trusted_folders.toml (skips grok's trust gate)`);
@@ -1529,6 +1529,9 @@ export function sendGrokPrompt(
   log: (msg: string) => void,
   opts: GrokRunOptions = {},
 ): void {
+  // Project skills are skipped until the folder is trusted. The tmux path
+  // records that itself; this covers the headless command.
+  trustGrokWorkspace(root, log);
   opts.showOutput?.();
 
   const modelArgs = opts.model ? ['-m', opts.model] : [];
@@ -2242,6 +2245,9 @@ async function ensureAcpSessionOnce(
   root: string, providerId: GrokPersistentProviderId, model: string | undefined, log: (msg: string) => void,
   resolvedSessionId: string | undefined,
 ): Promise<GrokAcpSession> {
+  // Before the leader or the agent process starts. Project skills are not
+  // loaded from an untrusted folder, and --always-approve does not grant trust.
+  trustGrokWorkspace(root, log);
   // A recycle asked for while a turn was running (office restart) runs here, at
   // the next boundary, before any session is reused.
   if (_recycleRequested.has(root)) { await maybeRecycleBackend(root, log); }

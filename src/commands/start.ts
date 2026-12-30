@@ -9,6 +9,7 @@ import { TODO_TEMPLATE } from './init';
 import { installHooks, areHooksInstalled } from '../hooksManager';
 import { clearUserStopped } from '../core/stopMarker';
 import { attachedPaths, ensureAttachedIgnoreConfirmed, isAttachedRoot, liveSessionBridge, LOOP_ROOT_ENV, resolveTodoPath } from '../core/attachedFolder';
+import { attachedOpencodeConfigContent } from '../core/projectSkills';
 import { fewFiles, gitIgnoreModeOf, teamTrackedAutodevFiles } from '../core/projectGitignore';
 import { hasExplicitSetting, loadSettingsForRoot, mergeSettingsForRoot } from '../core/settingsLoader';
 import { loadUserConfig } from '../core/userConfig';
@@ -219,6 +220,10 @@ export async function runLoopProcess(cwd: string, opts: LoopProcessOptions, hook
     const ap = attachedPaths(cwd);
     process.env['OPENCODE_CONFIG'] = ap.opencodeConfig;
     process.env['OPENCODE_CONFIG_DIR'] = ap.opencodeDir;
+    // Project skills.paths replaces the same key from OPENCODE_CONFIG. This
+    // overlay is merged last, keeps the project's paths, and adds ours.
+    const opencodeContent = attachedOpencodeConfigContent(cwd, process.env['OPENCODE_CONFIG_CONTENT']);
+    if (opencodeContent) { process.env['OPENCODE_CONFIG_CONTENT'] = opencodeContent; }
     // The user's own session may ALSO be connected as this character (its
     // .mcp.json bridge). The loop owns the office connection then — say so
     // (once per session bridge) rather than splitting silently.

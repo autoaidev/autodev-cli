@@ -1,7 +1,10 @@
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { resolveWithinRoot } from './pathSafe';
 import { attachedPaths, isAttachedRoot } from './attachedFolder';
+import { readJsonConfig } from './jsoncFile';
 import { clearWarning, recordWarning } from './warnings';
 
 // ---------------------------------------------------------------------------
@@ -24,8 +27,14 @@ import { clearWarning, recordWarning } from './warnings';
 //      CLI-bundled skills (from applyAllSkills / media/skills) or user hand-made
 //      ones.
 //
-// Providers that cannot load SKILL.md (opencode/grok/copilot) get a best-effort
-// prose fold instead — see foldSkillsIntoProfile.
+// Claude Code, Grok, OpenCode and Copilot all discover `.claude/skills/<slug>/SKILL.md`
+// in a normal workspace (Grok only after the workspace is trusted, which the
+// loop does before the first Grok turn). An attached folder must not receive
+// those files in the repo's own skill dirs: Claude is pointed at
+// `.autodev/claude` with `--add-dir`, OpenCode gets that directory on
+// `skills.paths` in its per-process config, and every other runner gets the
+// bodies in `.autodev/SKILLS.md` plus a per-turn pointer. Copilot's per-turn
+// CLI also receives `--add-dir` for a mirror under `.autodev/copilot-skills`.
 // ---------------------------------------------------------------------------
 
 export interface RemoteSkill {
@@ -40,6 +49,33 @@ export interface RemoteSkill {
 export type SafeSkill = RemoteSkill;
 
 export interface RejectedSkill { name: string; reason: string; }
+
+/** A skill that was not loaded, with a stable reason (no file contents). */
+export interface SkillFailure { name: string; reason: string; }
+
+export interface SkillApplyOutcome {
+  written: string[];
+  removed: string[];
+  skipped: string[];
+  adopted: string[];
+  /** Write failures. A previously synced skill that fails to rewrite stays owned. */
+  failed: SkillFailure[];
+  rejected: SkillFailure[];
+  /** Slugs now loadable by the active provider. */
+  loaded: string[];
+  /** Rejected + skipped + write failures, in that order. */
+  failures: SkillFailure[];
+  /** How the active provider loads the skills. See describeProviderSkillLoad. */
+  via: string;
+}
+
+/**
+ * How long the loop waits, on its first turn only, for the connect-time
+ * `skill_update` frame. The frame is the full assigned set; writing it before
+ * the provider process starts is what makes that process discover the skills.
+ * A later frame still applies. The wait is not repeated after a reconnect.
+ */
+export const INITIAL_SKILL_FRAME_WAIT_MS = 10_000;
 
 // A skill slug is a plain directory name: lowercase alnum + hyphen only. No
 // separators, no dots — this alone rejects "../evil", "a/b", ".hidden", etc.
@@ -65,9 +101,88 @@ export function skillsRelDir(root: string): string {
   return isAttachedRoot(root) ? path.posix.join('.autodev', 'claude', SKILLS_REL_DIR) : SKILLS_REL_DIR;
 }
 
-/** True for providers that natively load `.claude/skills/<slug>/SKILL.md` (Claude only). */
-export function providerConsumesSkills(provider: string | undefined): boolean {
-  return provider === 'claude-cli' || provider === 'claude-tui';
+const NATIVE_SKILL_PROVIDERS = new Set([
+  'claude-cli', 'claude-tui',
+  'grok-acp', 'grok-cli', 'grok-tui',
+  'opencode-cli', 'opencode-sdk',
+  'copilot-cli', 'copilot-sdk',
+]);
+
+/**
+ * True when `provider` will read the SKILL.md files `saveProjectSkills` writes,
+ * so folding the same bodies into AGENTS.md would load them twice.
+ *
+ * Pass `root` when you have it. In an attached folder the files live under
+ * `.autodev/claude/.claude/skills`, which only Claude is pointed at (`--add-dir`).
+ * Grok, OpenCode and Copilot scan the repo's own skill directories, and those
+ * are not written in an attached folder.
+ */
+export function providerConsumesSkills(provider: string | undefined, root?: string): boolean {
+  if (!provider || !NATIVE_SKILL_PROVIDERS.has(provider)) { return false; }
+  if (root && isAttachedRoot(root)) {
+    return provider === 'claude-cli' || provider === 'claude-tui';
+  }
+  return true;
+}
+
+export interface ProviderSkillLoad {
+  /** Short token reported with the applied set. */
+  via: string;
+  /** What "loaded" means for this provider. */
+  detail: string;
+}
+
+/**
+ * Per-provider meaning of "loaded". The files are always the sanitized
+ * SKILL.md set; this says which mechanism actually puts them in front of the
+ * model.
+ */
+export function describeProviderSkillLoad(provider: string | undefined, root?: string): ProviderSkillLoad {
+  const attached = !!root && isAttachedRoot(root);
+  const id = provider || 'unknown';
+  if (id === 'claude-cli' || id === 'claude-tui') {
+    return attached
+      ? { via: 'claude-add-dir', detail: 'Claude Code loads SKILL.md from .autodev/claude/.claude/skills because the loop passes --add-dir .autodev/claude. Loaded means those files exist before the Claude process starts.' }
+      : { via: 'claude-skills', detail: 'Claude Code loads SKILL.md from .claude/skills when the session starts and re-reads that directory each run. Loaded means the file exists before the Claude process starts.' };
+  }
+  if (id.startsWith('grok')) {
+    return attached
+      ? { via: 'skills-prose', detail: 'Grok loads project skills from .claude/skills, .grok/skills, .agents/skills and .cursor/skills only in a trusted folder. An attached folder is not given those files and is not added to Grok\'s trust store, so the bodies are written to .autodev/SKILLS.md and the per-turn reminder names them. Loaded means that file and the reminder are in place before the first turn.' }
+      : { via: 'grok-skills', detail: 'Grok scans .claude/skills (Claude-compatible skills) when the workspace is trusted. The loop records that trust in the file Grok reads ($GROK_HOME/trusted_folders.toml when GROK_HOME is set, otherwise ~/.grok/trusted_folders.toml) before the persistent agent, the headless command, and the terminal session. Loaded means the SKILL.md exists before the Grok process starts; Grok matches the description and reads the body when the task fits.' };
+  }
+  if (id.startsWith('opencode')) {
+    return attached
+      ? { via: 'opencode-skill-paths', detail: 'OpenCode discovers SKILL.md under the repo .claude/skills and .agents/skills, which are not written in an attached folder. A project skills.paths replaces the same key from OPENCODE_CONFIG, so the loop puts .autodev/claude/.claude/skills on skills.paths in OPENCODE_CONFIG_CONTENT (the last merge). That list starts from the paths OpenCode would already load (global config, then project config from the git root down through opencode.json, opencode.jsonc, and .opencode/opencode.json / .jsonc), unless OPENCODE_CONFIG_CONTENT already set skills.paths, which is kept instead. The skills are also listed in .autodev/SKILLS.md. Loaded means that content is in the environment before the OpenCode process starts.' }
+      : { via: 'opencode-skills', detail: 'OpenCode discovers SKILL.md under .claude/skills and .agents/skills and shows each description to the model, which loads the body with the skill tool. Loaded means the file exists before the OpenCode process starts.' };
+  }
+  if (id.startsWith('copilot')) {
+    return attached
+      ? { via: 'skills-prose', detail: 'Copilot discovers project skills in .github/skills, .claude/skills and .agents/skills. Those repo directories are not written in an attached folder. The bodies are in .autodev/SKILLS.md (named by the per-turn reminder). A per-turn `copilot` command also gets --add-dir for a mirror at .autodev/copilot-skills/.github/skills; the in-process Copilot session does not, and uses the reminder. Loaded means the reminder and the mirror exist before the first turn.' }
+      : { via: 'copilot-skills', detail: 'Copilot discovers project skills in .claude/skills, .github/skills and .agents/skills. Loaded means the SKILL.md exists under .claude/skills before the Copilot process starts.' };
+  }
+  return {
+    via: 'skills-prose',
+    detail: 'This runner does not scan SKILL.md. The installed bodies are folded into a managed Skills section (AGENTS.md, or .autodev/SKILLS.md in an attached folder) that the prompt points at. Loaded means that section is on disk before the first turn.',
+  };
+}
+
+/**
+ * Resolve when `seen` settles, or after `timeoutMs`, whichever is first.
+ * Used to hold the first provider turn until the connect-time skill frame
+ * has been observed. `seen` rejecting is treated the same as resolving.
+ */
+export function waitForInitialSkillFrame(seen: Promise<void>, timeoutMs = INITIAL_SKILL_FRAME_WAIT_MS): Promise<'frame' | 'timeout'> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (v: 'frame' | 'timeout'): void => {
+      if (settled) { return; }
+      settled = true;
+      clearTimeout(timer);
+      resolve(v);
+    };
+    const timer = setTimeout(() => finish('timeout'), timeoutMs);
+    seen.then(() => finish('frame'), () => finish('frame'));
+  });
 }
 
 /**
@@ -94,7 +209,7 @@ export function sanitizeRemoteSkills(
     const label = rawName || '(unnamed)';
 
     if (!entry || typeof entry !== 'object') { rejected.push({ name: label, reason: 'not an object' }); continue; }
-    if (!SKILL_NAME_RE.test(rawName)) { rejected.push({ name: label, reason: 'invalid slug (must match ^[a-z0-9][a-z0-9-]*$)' }); continue; }
+    if (!SKILL_NAME_RE.test(rawName)) { rejected.push({ name: label, reason: 'invalid slug' }); continue; }
     if (rawName.length > MAX_NAME_LEN) { rejected.push({ name: label, reason: 'slug too long' }); continue; }
     if (seen.has(rawName)) { rejected.push({ name: rawName, reason: 'duplicate slug' }); continue; }
     if (typeof entry.description !== 'string') { rejected.push({ name: rawName, reason: 'description not a string' }); continue; }
@@ -102,8 +217,8 @@ export function sanitizeRemoteSkills(
 
     const descBytes = Buffer.byteLength(entry.description, 'utf8');
     const bodyBytes = Buffer.byteLength(entry.body, 'utf8');
-    if (descBytes > MAX_DESC_BYTES) { rejected.push({ name: rawName, reason: `description too large (${descBytes} > ${MAX_DESC_BYTES})` }); continue; }
-    if (bodyBytes > MAX_BODY_BYTES) { rejected.push({ name: rawName, reason: `body too large (${bodyBytes} > ${MAX_BODY_BYTES})` }); continue; }
+    if (descBytes > MAX_DESC_BYTES) { rejected.push({ name: rawName, reason: 'too big: description' }); continue; }
+    if (bodyBytes > MAX_BODY_BYTES) { rejected.push({ name: rawName, reason: 'too big: body' }); continue; }
 
     // Path-safety: the composed target must resolve INSIDE the workspace, even
     // after symlink resolution. (The slug regex already blocks ../ and /, this
@@ -111,8 +226,8 @@ export function sanitizeRemoteSkills(
     const target = resolveWithinRoot(root, path.posix.join(skillsRelDir(root), rawName, 'SKILL.md'), false);
     if (!target) { rejected.push({ name: rawName, reason: 'path escapes workspace' }); continue; }
 
-    if (safe.length >= MAX_SKILLS) { rejected.push({ name: rawName, reason: `over skill count cap (${MAX_SKILLS})` }); continue; }
-    if (totalBytes + descBytes + bodyBytes > MAX_TOTAL_BYTES) { rejected.push({ name: rawName, reason: `over total bytes cap (${MAX_TOTAL_BYTES})` }); continue; }
+    if (safe.length >= MAX_SKILLS) { rejected.push({ name: rawName, reason: 'too big: count' }); continue; }
+    if (totalBytes + descBytes + bodyBytes > MAX_TOTAL_BYTES) { rejected.push({ name: rawName, reason: 'too big: total' }); continue; }
 
     totalBytes += descBytes + bodyBytes;
     seen.add(rawName);
@@ -156,7 +271,7 @@ function _writeManifest(root: string, slugs: string[]): void {
 export function saveProjectSkills(
   root: string,
   safeSkills: SafeSkill[],
-): { written: string[]; removed: string[]; skipped: string[]; adopted: string[] } {
+): { written: string[]; removed: string[]; skipped: string[]; adopted: string[]; failed: SkillFailure[] } {
   const prev = _readManifest(root);
   const owned = new Set(prev);
   const nextSet = new Set(safeSkills.map(s => s.name));
@@ -164,6 +279,11 @@ export function saveProjectSkills(
   const removed: string[] = [];
   const skipped: string[] = [];
   const adopted: string[] = [];
+  const failed: SkillFailure[] = [];
+  // A rewrite that throws must not drop ownership: the file is still ours, and
+  // the next full-replace has to be able to update or remove it. Forgetting it
+  // would make the next sync treat the leftover as a user skill and skip it.
+  const keepOwned: string[] = [];
   const relDir = skillsRelDir(root);
   // Lazy: protocolSections imports this module.
   const bundled = (slug: string): string | null => {
@@ -199,7 +319,10 @@ export function saveProjectSkills(
       fs.writeFileSync(target, _composeSkillFile(s), 'utf8');
       written.push(s.name);
       clearWarning(root, 'skill-skipped', target);
-    } catch { /* ignore individual write errors */ }
+    } catch (err) {
+      failed.push({ name: s.name, reason: _writeErrorReason(err) });
+      if (owned.has(s.name)) { keepOwned.push(s.name); }
+    }
   }
 
   // Remove previously-synced skills that are gone from the new set — but ONLY
@@ -214,18 +337,33 @@ export function saveProjectSkills(
       const dir = path.dirname(target);
       if (fs.existsSync(dir) && fs.readdirSync(dir).length === 0) { fs.rmdirSync(dir); }
       removed.push(slug);
-    } catch { /* ignore */ }
+    } catch (err) {
+      // Forgetting a slug whose file we could not remove makes the next sync
+      // treat the leftover as a user skill and refuse to update or delete it.
+      failed.push({ name: slug, reason: _writeErrorReason(err) });
+      keepOwned.push(slug);
+    }
   }
 
-  _writeManifest(root, written);
-  return { written, removed, skipped, adopted };
+  _writeManifest(root, [...written, ...keepOwned]);
+  return { written, removed, skipped, adopted, failed };
+}
+
+function _writeErrorReason(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  if (code === 'EACCES' || code === 'EPERM') { return 'write error: permission denied'; }
+  if (code === 'ENOSPC') { return 'write error: no space'; }
+  if (code === 'EROFS') { return 'write error: read-only filesystem'; }
+  if (code === 'EISDIR' || code === 'ENOTDIR') { return 'write error: not a file'; }
+  return 'write error';
 }
 
 // ---------------------------------------------------------------------------
-// Prose fold — for non-Claude providers (opencode/grok/copilot) that cannot
-// load SKILL.md, fold a short managed "## Skills" section into AGENTS.md so
-// those agents still benefit. Idempotent: replaces a marker block, never
-// appends forever. Passing an empty list removes the block.
+// Prose fold — runners that do not scan the directory we wrote. Idempotent:
+// replaces a marker block, never appends forever. An empty list removes it.
+// Attached folders get `.autodev/SKILLS.md` (the user's AGENTS.md is never
+// edited). Native runners should pass an empty list so a stale block from an
+// earlier runner is removed instead of loaded twice.
 // ---------------------------------------------------------------------------
 
 const SKILLS_FOLD_BEGIN = '<!-- autodev:skills:begin -->';
@@ -233,10 +371,9 @@ const SKILLS_FOLD_END   = '<!-- autodev:skills:end -->';
 const SKILLS_FOLD_RE    = /\n*<!-- autodev:skills:begin -->[\s\S]*?<!-- autodev:skills:end -->\n*/;
 
 /**
- * Fold the given skills into a managed "## Skills" block in `<root>/AGENTS.md`
- * (best-effort, idempotent). Non-Claude agents read AGENTS.md but cannot load
- * `.claude/skills`, so this is how they gain the skill instructions. An empty
- * list strips the block.
+ * Fold the given skills into a managed "## Skills" block (best-effort,
+ * idempotent). An empty list strips the block. Callers pass only the skills
+ * that were actually installed — a skipped user skill is not folded over.
  */
 export function foldSkillsIntoProfile(root: string, safeSkills: SafeSkill[]): void {
   if (!root) { return; }
@@ -265,4 +402,256 @@ export function foldSkillsIntoProfile(root: string, safeSkills: SafeSkill[]): vo
   }
 
   try { fs.writeFileSync(target, content, 'utf8'); } catch { /* best-effort */ }
+}
+
+/** Directory Copilot's `--add-dir` reads for `.github/skills` in an attached folder. */
+export function copilotSkillMirrorRoot(root: string): string {
+  return path.join(root, '.autodev', 'copilot-skills');
+}
+
+/**
+ * Skill directory OpenCode should add via `skills.paths` in an attached folder:
+ * the same tree Claude's `--add-dir` sees. Empty when there is nothing to load
+ * or the folder is not attached (OpenCode already scans `.claude/skills`).
+ */
+export function attachedOpencodeSkillPaths(root: string): string[] {
+  if (!isAttachedRoot(root)) { return []; }
+  const dir = path.join(attachedPaths(root).claudeAddDir, '.claude', 'skills');
+  try {
+    if (!fs.statSync(dir).isDirectory()) { return []; }
+    if (fs.readdirSync(dir).length === 0) { return []; }
+  } catch { return []; }
+  return [dir];
+}
+
+/**
+ * Point the loop's private OpenCode config at the attached skill tree.
+ * Never touches the repo's `opencode.json`. Missing config files are left
+ * for the MCP sync to create; that sync includes the same paths.
+ */
+/**
+ * `skills.paths` from one OpenCode config file.
+ * `null` when the file does not set the key (the previous layer stands).
+ * An array, possibly empty, when it does (that layer replaces the previous one).
+ */
+function opencodeSkillPathsInFile(file: string): string[] | null {
+  const read = readJsonConfig(file);
+  if (!read.ok || !read.exists) { return null; }
+  const skills = read.value['skills'];
+  if (!skills || typeof skills !== 'object' || Array.isArray(skills)) { return null; }
+  if (!Object.prototype.hasOwnProperty.call(skills, 'paths')) { return null; }
+  const listed = (skills as Record<string, unknown>)['paths'];
+  if (!Array.isArray(listed)) { return null; }
+  const out: string[] = [];
+  for (const entry of listed) {
+    if (typeof entry !== 'string') { continue; }
+    const trimmed = entry.trim();
+    if (trimmed && !out.includes(trimmed)) { out.push(trimmed); }
+  }
+  return out;
+}
+
+/** Later files replace `skills.paths`. This is the order OpenCode applies inside one directory. */
+const OPENCODE_CONFIG_RELS = [
+  'opencode.json',
+  'opencode.jsonc',
+  path.join('.opencode', 'opencode.json'),
+  path.join('.opencode', 'opencode.jsonc'),
+];
+
+function applyOpencodeDir(dir: string, paths: string[]): string[] {
+  let next = paths;
+  for (const rel of OPENCODE_CONFIG_RELS) {
+    const got = opencodeSkillPathsInFile(path.join(dir, rel));
+    // An empty list is a real replacement. Only a missing key leaves the previous list.
+    if (got !== null) { next = got; }
+  }
+  return next;
+}
+
+/**
+ * Directories OpenCode reads for project config, outermost first.
+ * Inside a git worktree that stops at the worktree root. Otherwise it walks
+ * parents, which is what OpenCode does when there is no worktree.
+ */
+function opencodeProjectDirs(cwd: string): string[] {
+  const start = path.resolve(cwd);
+  let top: string | null = null;
+  try {
+    const env = { ...process.env } as NodeJS.ProcessEnv;
+    delete env.GIT_DIR;
+    delete env.GIT_WORK_TREE;
+    const out = execFileSync('git', ['-C', start, 'rev-parse', '--show-toplevel'], {
+      encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'], env,
+    }).trim();
+    if (out) { top = path.resolve(out); }
+  } catch { /* not a worktree, or git is missing */ }
+  const dirs: string[] = [];
+  let cur = start;
+  for (let i = 0; i < 64; i++) {
+    dirs.push(cur);
+    if (top && cur === top) { break; }
+    const parent = path.dirname(cur);
+    if (parent === cur) { break; }
+    cur = parent;
+  }
+  dirs.reverse();
+  return dirs;
+}
+
+/**
+ * The `skills.paths` list OpenCode would use before our overlay: global config,
+ * then each project file from the worktree root down to `root`. A file that
+ * sets the key replaces the list. Read-only.
+ */
+function discoveredOpencodeSkillPaths(root: string): string[] {
+  const xdg = (process.env['XDG_CONFIG_HOME'] ?? '').trim();
+  const globalDir = path.join(xdg || path.join(os.homedir(), '.config'), 'opencode');
+  let paths: string[] = [];
+  for (const name of ['opencode.json', 'opencode.jsonc']) {
+    const got = opencodeSkillPathsInFile(path.join(globalDir, name));
+    if (got) { paths = got; }
+  }
+  for (const dir of opencodeProjectDirs(root)) {
+    paths = applyOpencodeDir(dir, paths);
+  }
+  return paths;
+}
+
+/**
+ * JSON for `OPENCODE_CONFIG_CONTENT` in an attached folder.
+ * That variable is merged last and replaces `skills.paths`, so a project
+ * `skills.paths` would otherwise drop the directory this sync writes.
+ * The returned list keeps the project's paths and appends ours.
+ * Undefined when the folder is not attached.
+ */
+export function attachedOpencodeConfigContent(root: string, existing?: string): string | undefined {
+  if (!isAttachedRoot(root)) { return undefined; }
+  let base: Record<string, unknown> = {};
+  const raw = (existing ?? '').trim();
+  if (raw && raw !== '{}') {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        base = { ...(parsed as Record<string, unknown>) };
+      }
+    } catch { /* a broken overlay is replaced with just the skill path */ }
+  }
+  const ours = path.resolve(path.join(attachedPaths(root).claudeAddDir, '.claude', 'skills'));
+  const prev = base['skills'];
+  const prevObj = prev && typeof prev === 'object' && !Array.isArray(prev)
+    ? { ...(prev as Record<string, unknown>) }
+    : {};
+  // An overlay that already sets skills.paths is the last layer and replaces
+  // the project list. Otherwise start from the paths OpenCode would have used.
+  const overlayPaths = prevObj['paths'];
+  const prevPaths = (raw !== '' && raw !== '{}' && Array.isArray(overlayPaths))
+    ? overlayPaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+    : discoveredOpencodeSkillPaths(root);
+  const paths: string[] = [];
+  for (const entry of [...prevPaths, ours]) {
+    if (!paths.includes(entry)) { paths.push(entry); }
+  }
+  prevObj['paths'] = paths;
+  base['skills'] = prevObj;
+  return JSON.stringify(base);
+}
+
+export function writeAttachedOpencodeSkillPaths(root: string): void {
+  if (!isAttachedRoot(root)) { return; }
+  const paths = attachedOpencodeSkillPaths(root);
+  const files = [
+    attachedPaths(root).opencodeConfig,
+    path.join(root, '.autodev', 'opencode-acp.json'),
+  ];
+  for (const file of files) {
+    let cfg: Record<string, unknown> | null = null;
+    try {
+      if (!fs.existsSync(file)) { continue; }
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { continue; }
+      cfg = parsed as Record<string, unknown>;
+    } catch { continue; }
+    const prev = cfg['skills'];
+    const prevObj = prev && typeof prev === 'object' && !Array.isArray(prev) ? { ...(prev as Record<string, unknown>) } : {};
+    if (paths.length === 0) {
+      delete prevObj['paths'];
+      if (Object.keys(prevObj).length === 0) { delete cfg['skills']; }
+      else { cfg['skills'] = prevObj; }
+    } else {
+      cfg['skills'] = { ...prevObj, paths };
+    }
+    try { fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + '\n', 'utf8'); } catch { /* best-effort */ }
+  }
+}
+
+/**
+ * Full-replace the Copilot `--add-dir` mirror. The directory is created by
+ * this sync and holds only pushed skills, so replacing its children cannot
+ * delete a user skill. No-op outside an attached folder.
+ */
+function _syncCopilotSkillMirror(root: string, installed: SafeSkill[]): void {
+  if (!isAttachedRoot(root)) { return; }
+  const base = path.join(copilotSkillMirrorRoot(root), '.github', 'skills');
+  const resolved = resolveWithinRoot(root, path.relative(root, base), false);
+  if (!resolved) { return; }
+  try {
+    if (fs.existsSync(resolved)) { fs.rmSync(resolved, { recursive: true, force: true }); }
+  } catch { /* rewrite what we can */ }
+  if (installed.length === 0) { return; }
+  for (const s of installed) {
+    if (!SKILL_NAME_RE.test(s.name)) { continue; }
+    const target = resolveWithinRoot(root, path.posix.join('.autodev', 'copilot-skills', '.github', 'skills', s.name, 'SKILL.md'), false);
+    if (!target) { continue; }
+    try {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, _composeSkillFile(s), 'utf8');
+    } catch { /* the prose fold still carries the body */ }
+  }
+}
+
+/**
+ * Sanitize, full-replace, and publish one remote skill frame for `provider`.
+ * User-authored skills that were never pushed are not modified. A skill that
+ * fails validation or cannot be written is returned in `failures` and is not
+ * listed in `loaded`.
+ */
+export function applyRemoteSkillFrame(root: string, provider: string | undefined, skills: unknown): SkillApplyOutcome {
+  // A missing or non-array payload is not a full-replace. The socket already
+  // ignores those frames; refusing here keeps a bad caller from deleting the
+  // skills that are already on disk.
+  if (!Array.isArray(skills)) {
+    return {
+      written: [], removed: [], skipped: [], adopted: [], failed: [], rejected: [],
+      loaded: [], failures: [],
+      via: describeProviderSkillLoad(provider, root).via,
+    };
+  }
+  const { safe, rejected } = sanitizeRemoteSkills(root, skills);
+  const saved = saveProjectSkills(root, safe);
+  const installedNames = new Set(saved.written);
+  const installed = safe.filter((s) => installedNames.has(s.name));
+  if (providerConsumesSkills(provider, root)) {
+    foldSkillsIntoProfile(root, []);
+  } else {
+    foldSkillsIntoProfile(root, installed);
+  }
+  _syncCopilotSkillMirror(root, installed);
+  writeAttachedOpencodeSkillPaths(root);
+  const skipped: SkillFailure[] = saved.skipped.map((name) => ({
+    name,
+    reason: 'user skill exists',
+  }));
+  const failures = [...rejected, ...skipped, ...saved.failed];
+  return {
+    written: saved.written,
+    removed: saved.removed,
+    skipped: saved.skipped,
+    adopted: saved.adopted,
+    failed: saved.failed,
+    rejected,
+    loaded: saved.written,
+    failures,
+    via: describeProviderSkillLoad(provider, root).via,
+  };
 }

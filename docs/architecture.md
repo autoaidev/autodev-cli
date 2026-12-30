@@ -181,7 +181,7 @@ per character and starts a loop for each; the leader step runs before the first 
   disabled side store and the fan-out to every provider ([mcp.md](mcp.md)).
 - `src/core/mcpCatalog.ts`, `src/core/mcpCatalogMigrate.ts`, `src/core/binDetect.ts`,
   `src/core/gimpPluginInstall.ts`: the MCP catalog and creative-app detection.
-- `src/core/projectSkills.ts`: office-pushed Claude Code skills.
+- `src/core/projectSkills.ts`: remote skill sync (sanitize, manifest, per-runner load, report). See [providers](providers.md#skills).
 - `src/core/projectGitignore.ts`: the `.gitignore` entries.
 
 ## Supporting subsystems

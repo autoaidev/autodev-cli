@@ -17,6 +17,7 @@ import { loadSettingsForRoot, mergeSettingsForRoot } from '../core/settingsLoade
 import { redactSecrets, redactUrl } from '../core/redactSecrets';
 import { modelKeyForProvider, resolveRunnerProvider, runnerDefaultsFromConfig } from '../core/runnerDefaults';
 import { installShutdownSignals, onShutdown, shutdownTimeoutMs } from '../core/shutdown';
+import { ownScriptEnv } from '../core/childEnv';
 
 // ---------------------------------------------------------------------------
 // `autodev office <slug>` — run a WHOLE office with one command.
@@ -428,12 +429,14 @@ export function officeCommand(program: Command): void {
           // AUTODEV_EXIT_WITH_PARENT=1 ⇒ the child reaps itself if we die.
           const startArgs = [cliJs, 'start', dir, '-p', provider];
           if (opts.model && opts.model.trim()) { startArgs.push('--model', opts.model.trim()); }
-          const childEnv: NodeJS.ProcessEnv = { ...process.env };
-          delete childEnv[ATTACHED_ENV];
+          const childBase: NodeJS.ProcessEnv = { ...process.env };
+          delete childBase[ATTACHED_ENV];
           const child = spawn(process.execPath, startArgs, {
             // AUTODEV_ATTACHED=1: the child (and its provider processes / bridges)
             // treat the folder as attached even if settings.json goes missing.
-            env: { ...childEnv, AUTODEV_EXIT_WITH_PARENT: '1', ...(attached ? { [ATTACHED_ENV]: '1' } : {}) },
+            // ownScriptEnv puts ELECTRON_RUN_AS_NODE back only for this CLI
+            // re-exec, so an Electron host still runs `start` as Node.
+            env: ownScriptEnv(childBase, { AUTODEV_EXIT_WITH_PARENT: '1', ...(attached ? { [ATTACHED_ENV]: '1' } : {}) }),
             stdio: ['ignore', 'pipe', 'pipe'],
           });
           children.set(a.id, { child, name: a.name, dir, attachedPath: attached ? attached.path : null });

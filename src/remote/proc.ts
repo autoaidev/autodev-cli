@@ -1,5 +1,6 @@
 import { spawn } from 'child_process';
 import * as fs from 'fs';
+import { childProcessEnv } from '../core/childEnv';
 
 // Minimal process runner for the remote flow: argv array (never a shell on this
 // side), optional stdin (string / Buffer / a file streamed in), captured output.
@@ -22,7 +23,7 @@ export function runProc(bin: string, args: string[], opts: ProcOptions = {}): Pr
     let child;
     try {
       child = spawn(bin, args, {
-        cwd: opts.cwd, env: opts.env ?? process.env, windowsHide: true,
+        cwd: opts.cwd, env: childProcessEnv(opts.env ?? process.env), windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (e) {

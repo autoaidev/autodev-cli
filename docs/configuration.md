@@ -439,8 +439,13 @@ without the marker is refused.
 ### Set by the CLI for child processes
 
 - `AUTODEV_EXIT_WITH_PARENT=1` for each `office` loop
-- `ELECTRON_RUN_AS_NODE=1` on the grok keepalive (so it stays a Node process when the
-  CLI runs inside Electron). Hook commands do **not** use it — see [Hook runtimes](#hook-runtimes)
+- `ELECTRON_RUN_AS_NODE=1` on the grok keepalive and on an office re-exec of this
+  CLI (so they stay Node processes when the CLI runs inside Electron). It is
+  stripped from every other child — providers, MCP servers, tool shells, and
+  verify commands — so a `code` or `electron` command those children run still
+  opens the editor. The grok tmux pane unsets it on launch as well, because
+  that pane inherits the tmux server's environment.
+  Hook commands do **not** use it — see [Hook runtimes](#hook-runtimes)
 - `MCP_TIMEOUT` / `GROK_MCP_STARTUP_TIMEOUT_SECS` from `mcpStartupTimeoutSec`
 - `OPENCODE_CONFIG=<workspace>/.autodev/opencode-acp.json` for opencode ACP
 - `COPILOT_GITHUB_TOKEN` (and `GH_TOKEN` if unset) from `copilotGithubToken`
@@ -519,9 +524,16 @@ Cursor, Windsurf, VSCodium, the AutoDev desktop app, or `electron`.
 
 `ELECTRON_RUN_AS_NODE=1` is not used for hooks. Windows shells have no
 `VAR=val cmd` prefix, so a fallback used to launch the editor on every event,
-and a packaged app can ignore that variable anyway. When no Node.js runtime is
-on `PATH` (and the current process is not itself node), hooks are not installed
-and a one-line warning is returned to the caller.
+and a packaged app can ignore that variable anyway. When the current process is
+not itself Node, AutoDev looks for `node` on `PATH` and then in the usual
+install locations: `/opt/homebrew/bin/node`, `/usr/local/bin/node`, the newest
+`~/.nvm/versions/node/*/bin/node`, `~/.volta/bin/node`, `~/.fnm`,
+`~/.asdf/shims/node`, `/usr/bin/node`, and on Windows
+`%ProgramFiles%\nodejs\node.exe`, `%LOCALAPPDATA%\Programs\nodejs`, and
+nvm-windows (`%NVM_SYMLINK%`). A candidate is used only after `node --version`
+succeeds (short timeout, result cached) and it is not an Electron binary.
+If none of those is a real Node, hooks are not installed and a one-line
+warning is returned to the caller.
 
 On `autodev connect`, `autodev start`, the task loop, an attached folder, an
 office spawn, and `autodev status`, AutoDev rewrites only its own commands
@@ -532,8 +544,9 @@ office spawn, and `autodev status`, AutoDev rewrites only its own commands
 - `.autodev/claude-settings.json` (the loop's settings in an attached folder)
 
 in place, to a real node path. Other hooks and other keys are left alone. The
-original file is copied once to `<file>.autodev-hooks.bak` before the first
-rewrite. A file that is not valid JSON is never written. If no node runtime
+original file is copied to `<file>.autodev-hooks.bak` before a rewrite. If the
+file changed since that backup, the backup is refreshed first so it still
+matches what was on disk. A file that is not valid JSON is never written. If no node runtime
 exists, those AutoDev commands are removed instead of being pointed at an app.
 
 `autodev hooks doctor [path...]` lists workspaces that still have a bad runtime.

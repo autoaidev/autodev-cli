@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { spawn, ChildProcess } from 'child_process';
+import { childProcessEnv } from './childEnv';
 import { killProcessTreeAndWait } from './killProcessTree';
 
 // ---------------------------------------------------------------------------
@@ -96,7 +97,12 @@ export class NodeProcessLauncher implements IProcessLauncher {
       ? ['powershell', '-Command']
       : ['/bin/sh', '-c'];
     const toStderr = _launchOutput === 'stderr';
-    const proc = spawn(shell, [flag, cmd], { cwd, stdio: toStderr ? ['ignore', 'pipe', 'pipe'] : 'inherit', detached: false });
+    const proc = spawn(shell, [flag, cmd], {
+      cwd,
+      env: childProcessEnv(),
+      stdio: toStderr ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+      detached: false,
+    });
     if (toStderr) {
       // Both streams → our stderr (never our stdout). end:false — stderr stays open.
       proc.stdout?.pipe(process.stderr, { end: false });

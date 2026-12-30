@@ -1,4 +1,6 @@
+import { spawnSync } from 'child_process';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 
 /**
@@ -202,18 +204,32 @@ export function rewriteHookRuntime(command: string, nodeBin: string): string {
  * A node runtime safe to bake into a hook command, or null.
  * Never returns an editor / Electron / app binary.
  */
+export interface NodeSearchOpts {
+  /** Home directory for nvm, volta, fnm, and asdf. Default: HOME / USERPROFILE. */
+  home?: string;
+  platform?: NodeJS.Platform;
+  /**
+   * Prefix in front of `/usr`, `/usr/local`, and `/opt`.
+   * Default is the real filesystem root. Tests point this at a temp directory.
+   */
+  systemRoot?: string;
+}
+
 export function resolveSafeNodeBinary(
   env: NodeJS.ProcessEnv = process.env,
   execPath: string = process.execPath,
   electron: string | undefined = process.versions?.electron,
+  search?: NodeSearchOpts,
 ): string | null {
   // The desktop app sets AUTODEV_SKIP_HOOKS=1 when it found no real node, and
   // AUTODEV_HOOK_NODE when it did. Honour both before guessing from PATH.
   if (env[SKIP_HOOKS_ENV] === '1') { return null; }
   const pinned = String(env[HOOK_NODE_ENV] ?? '').trim();
-  if (pinned && path.isAbsolute(pinned) && isNodeBasename(pinned) && fs.existsSync(pinned) && !isUnsafeHookRuntime(pinned)) { return pinned; }
+  if (pinned && path.isAbsolute(pinned) && isNodeBasename(pinned) && fs.existsSync(pinned) && !isUnsafeHookRuntime(pinned)) {
+    if (verifyNodeBinary(pinned)) { return pinned; }
+  }
   if (!electron && isNodeBasename(execPath) && !isUnsafeHookRuntime(execPath)) { return execPath; }
-  const fromPath = resolveNodeOnPath(env);
+  const fromPath = resolveNodeOnPath(env, search);
   if (fromPath && !isUnsafeHookRuntime(fromPath)) { return fromPath; }
   return null;
 }
@@ -225,8 +241,10 @@ export function hookConfigPaths(workspaceRoot: string): string[] {
 /**
  * Scan (and, when `fix` is not false, rewrite) AutoDev hook commands whose
  * runtime is not node. Other keys and non-AutoDev hooks are left alone.
- * An unparseable file is never written. The original is copied once to
- * `<file>.autodev-hooks.bak` before the first rewrite.
+ * An unparseable file is never written. Before a rewrite, the current file
+ * is copied to `<file>.autodev-hooks.bak`. The backup is refreshed when the
+ * file has changed since that copy, so a later repair does not keep a stale
+ * original that is missing the user's edits.
  */
 export function repairWorkspaceHookRuntimes(workspaceRoot: string, opts: RepairHooksOpts = {}): HookRepairReport {
   const fix = opts.fix !== false;
@@ -454,22 +472,179 @@ function stringifyLike(value: unknown, raw: string): string {
 function backupOnce(file: string): string | null {
   const bak = `${file}.autodev-hooks.bak`;
   try {
-    if (!fs.existsSync(bak)) { fs.copyFileSync(file, bak); }
+    if (fs.existsSync(bak)) {
+      const cur = fs.readFileSync(file);
+      const prev = fs.readFileSync(bak);
+      // Unchanged since the last backup — leave that copy alone.
+      if (cur.equals(prev)) { return bak; }
+    }
+    // Missing, or the settings file was edited after the last backup.
+    fs.copyFileSync(file, bak);
     return bak;
   } catch {
     return null;
   }
 }
 
-function resolveNodeOnPath(env: NodeJS.ProcessEnv): string | null {
-  const isWin = process.platform === 'win32';
+/** How long a `--version` probe may run before the candidate is rejected. */
+const NODE_PROBE_TIMEOUT_MS = 2000;
+
+const nodeProbeCache = new Map<string, boolean>();
+
+/** Drop cached `--version` results. Tests use this between fixtures. */
+export function clearNodeProbeCache(): void {
+  nodeProbeCache.clear();
+}
+
+/**
+ * Absolute paths that may be a Node binary: PATH, then the usual install
+ * locations (Homebrew, nvm, Volta, fnm, asdf, the system package, and on
+ * Windows the installer and nvm-windows). Missing paths are included; the
+ * caller skips what is not there. Order is the search order.
+ */
+export function nodeCandidatePaths(env: NodeJS.ProcessEnv, opts: NodeSearchOpts = {}): string[] {
+  const platform = opts.platform ?? process.platform;
+  const isWin = platform === 'win32';
+  const home = opts.home || env['HOME'] || env['USERPROFILE'] || os.homedir();
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (p: string | null | undefined): void => {
+    if (!p) { return; }
+    const key = p.replace(/\\/g, '/').toLowerCase();
+    if (seen.has(key)) { return; }
+    seen.add(key);
+    out.push(p);
+  };
+
+  const pathKey = isWin ? (env.Path ?? env.PATH ?? '') : (env.PATH ?? env.Path ?? '');
   const names = isWin ? ['node.exe', 'node.cmd', 'node'] : ['node'];
-  const dirs = (env.PATH ?? env.Path ?? '').split(isWin ? ';' : ':').filter(Boolean);
-  for (const name of names) {
-    for (const dir of dirs) {
-      const full = path.join(dir, name);
-      try { if (fs.existsSync(full)) { return full; } } catch { /* ignore */ }
+  for (const dir of String(pathKey).split(isWin ? ';' : ':').filter(Boolean)) {
+    for (const name of names) { add(path.join(dir, name)); }
+  }
+
+  if (!isWin) {
+    add(unixBin(opts.systemRoot, 'opt/homebrew/bin/node'));
+    add(unixBin(opts.systemRoot, 'usr/local/bin/node'));
+  }
+
+  const nvmRoots = [env['NVM_DIR'], path.join(home, '.nvm')].filter((p): p is string => !!p && p.trim() !== '');
+  for (const root of nvmRoots) {
+    for (const bin of versionedNodeBins(path.join(root, 'versions', 'node'), path.join('bin', 'node'))) { add(bin); }
+  }
+
+  add(path.join(env['VOLTA_HOME'] || path.join(home, '.volta'), 'bin', 'node'));
+
+  const fnmRoots = [env['FNM_DIR'], path.join(home, '.fnm')].filter((p): p is string => !!p && p.trim() !== '');
+  for (const root of fnmRoots) {
+    add(path.join(root, 'aliases', 'default', 'bin', 'node'));
+    for (const bin of versionedNodeBins(path.join(root, 'node-versions'), path.join('installation', 'bin', 'node'))) { add(bin); }
+  }
+
+  const asdf = env['ASDF_DATA_DIR'] || env['ASDF_DIR'] || path.join(home, '.asdf');
+  add(path.join(asdf, 'shims', 'node'));
+
+  if (!isWin) { add(unixBin(opts.systemRoot, 'usr/bin/node')); }
+
+  if (isWin) {
+    const win = path.win32;
+    const pf = env['ProgramFiles'] || env['PROGRAMFILES'];
+    if (pf) { add(win.join(pf, 'nodejs', 'node.exe')); }
+    const local = env['LOCALAPPDATA'];
+    if (local) { add(win.join(local, 'Programs', 'nodejs', 'node.exe')); }
+    const link = env['NVM_SYMLINK'];
+    if (link) {
+      add(/node\.exe$/i.test(link) ? link : win.join(link, 'node.exe'));
     }
+  }
+  return out;
+}
+
+function unixBin(systemRoot: string | undefined, rel: string): string {
+  const clean = rel.replace(/^\/+/, '');
+  if (!systemRoot) { return '/' + clean; }
+  return path.posix.join(systemRoot, clean);
+}
+
+function versionParts(name: string): [number, number, number] | null {
+  const m = /v?(\d+)\.(\d+)\.(\d+)/.exec(name);
+  if (!m) { return null; }
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+/** Existing `binRel` files under version directories, newest version first. */
+function versionedNodeBins(root: string, binRel: string): string[] {
+  let names: string[];
+  try { names = fs.readdirSync(root); } catch { return []; }
+  return names
+    .filter((n) => versionParts(n) !== null)
+    .sort((a, b) => {
+      const A = versionParts(a)!;
+      const B = versionParts(b)!;
+      for (let i = 0; i < 3; i++) { if (A[i] !== B[i]) { return B[i] - A[i]; } }
+      return 0;
+    })
+    .map((n) => path.join(root, n, binRel));
+}
+
+/**
+ * True when `bin` is a real Node binary: `--version` prints vX.Y.Z within a
+ * short timeout, and it is not Electron (`process.versions.electron`).
+ * The probe env never carries ELECTRON_RUN_AS_NODE, so an Electron binary
+ * cannot disguise itself as Node. Results are cached for this process.
+ */
+export function verifyNodeBinary(bin: string): boolean {
+  let key = bin;
+  try {
+    const st = fs.statSync(bin);
+    if (!st.isFile()) { return false; }
+    key = `${bin}\0${st.mtimeMs}\0${st.size}`;
+  } catch {
+    return false;
+  }
+  const hit = nodeProbeCache.get(key);
+  if (hit !== undefined) { return hit; }
+  const ok = probeNodeBinary(bin);
+  nodeProbeCache.set(key, ok);
+  return ok;
+}
+
+function probeNodeBinary(bin: string): boolean {
+  if (isEditorOrAppBinary(bin) || isUnsafeHookRuntime(bin)) { return false; }
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env['ELECTRON_RUN_AS_NODE'];
+  const shell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin);
+  const version = spawnSync(bin, ['--version'], {
+    encoding: 'utf8',
+    timeout: NODE_PROBE_TIMEOUT_MS,
+    env,
+    windowsHide: true,
+    shell,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (version.error || version.status !== 0) { return false; }
+  const out = String(version.stdout || '').trim();
+  if (!/^v\d+\.\d+\.\d+/.test(out)) { return false; }
+  const id = spawnSync(bin, ['-p', 'process.versions.electron||""'], {
+    encoding: 'utf8',
+    timeout: NODE_PROBE_TIMEOUT_MS,
+    env,
+    windowsHide: true,
+    shell,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (id.error || id.status !== 0) { return false; }
+  const ev = String(id.stdout || '').trim().replace(/^['"]|['"]$/g, '');
+  if (ev && ev !== 'undefined' && ev !== 'null') { return false; }
+  return true;
+}
+
+function resolveNodeOnPath(env: NodeJS.ProcessEnv, search?: NodeSearchOpts): string | null {
+  for (const full of nodeCandidatePaths(env, search)) {
+    try {
+      if (!fs.existsSync(full)) { continue; }
+    } catch { continue; }
+    if (!isNodeBasename(full) || isUnsafeHookRuntime(full)) { continue; }
+    if (verifyNodeBinary(full)) { return full; }
   }
   return null;
 }

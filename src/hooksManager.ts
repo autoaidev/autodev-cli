@@ -312,10 +312,11 @@ function ensureHookScripts(workspaceRoot: string): boolean {
 /**
  * Upgrade `.autodev/scripts/hook-*.mjs` when they are missing or carry an
  * OLDER revision than this CLI's HOOK_SCRIPTS_VERSION (never downgrades a newer
- * one written by another CLI copy). Called by the `are*HooksInstalled` checks
- * when the settings entries are current — the settings commands embed only the
- * script PATH, so without this an existing install would keep running the old
- * script body forever. Returns true when something was rewritten. Never throws.
+ * one written by another CLI copy). Called from `repairWorkspaceHooks`
+ * (start, status, the task loop, connect, init), not from the yes/no install
+ * checks, which must not write. The settings commands embed only the script
+ * PATH, so without this an existing install would keep running the old script
+ * body forever. Returns true when something was rewritten. Never throws.
  */
 export function refreshHookScriptsIfStale(workspaceRoot: string): boolean {
   try {
@@ -373,6 +374,11 @@ function refuseNoNode(): HookInstallResult {
  */
 export function repairWorkspaceHooks(workspaceRoot: string): HookRepairReport {
   const rep = repairWorkspaceHookRuntimes(workspaceRoot);
+  // Maintenance that used to hide inside the yes/no install checks: drop
+  // obsolete events, and refresh script bodies when they are stale. The
+  // checks themselves must not write.
+  try { purgeObsoleteClaudeHooksFile(workspaceRoot); } catch { /* unparseable / unwritable */ }
+  try { refreshHookScriptsIfStale(workspaceRoot); } catch { /* ignore */ }
   const changed = rep.files.reduce((n, f) => n + f.rewritten + f.removed, 0);
   if (rep.warning) { log.warn(rep.warning); }
   else if (changed > 0) {
@@ -480,23 +486,28 @@ function isCurrentClaudeEntry(group: any, workspaceRoot: string): boolean {
     && cmd.includes(expectedNode);
 }
 
-export function areClaudeHooksInstalled(workspaceRoot: string): boolean {
-  repairWorkspaceHooks(workspaceRoot);
+/** Drop obsolete AutoDev hook events. Not used by the yes/no install checks. */
+function purgeObsoleteClaudeHooksFile(workspaceRoot: string): void {
   const filePath = claudeSettingsPath(workspaceRoot);
+  if (!fs.existsSync(filePath)) { return; }
   const raw = readJson(filePath);
   const hooks = raw?.hooks ?? {};
-
-  // Silently clean up obsolete entries whenever we check
   const hadObsolete = OBSOLETE_HOOK_EVENTS.some(ev => (hooks[ev] ?? []).some((g: any) => g[AUTODEV_MARKER]));
-  if (hadObsolete && raw?.hooks) {
-    try {
-      updateJsonConfig(filePath, (cfg: any) => {
-        if (!cfg.hooks) { return false; }
-        purgeObsoleteHooks(cfg.hooks);
-        if (Object.keys(cfg.hooks).length === 0) { delete cfg.hooks; }
-      }, { trailingNewline: false });
-    } catch { /* unparseable / unwritable — leave it */ }
-  }
+  if (!hadObsolete || !raw?.hooks) { return; }
+  updateJsonConfig(filePath, (cfg: any) => {
+    if (!cfg.hooks) { return false; }
+    purgeObsoleteHooks(cfg.hooks);
+    if (Object.keys(cfg.hooks).length === 0) { delete cfg.hooks; }
+  }, { trailingNewline: false });
+}
+
+/**
+ * Yes/no: are this workspace's Claude hook entries the current per-workspace
+ * form? Does not write settings, backups, or hook scripts.
+ */
+export function areClaudeHooksInstalled(workspaceRoot: string): boolean {
+  const raw = readJson(claudeSettingsPath(workspaceRoot));
+  const hooks = raw?.hooks ?? {};
 
   // Collect every autodev-marked group across all events
   const allAutodev = CLAUDE_HOOK_EVENTS.flatMap(ev =>
@@ -506,10 +517,7 @@ export function areClaudeHooksInstalled(workspaceRoot: string): boolean {
   // Treat as "not installed" if ANY autodev entry is stale (legacy
   // homedir-pointing form, or any other shape) so the migration step
   // re-runs and overwrites the lot with the current per-workspace form.
-  const current = allAutodev.every(g => isCurrentClaudeEntry(g, workspaceRoot));
-  // Entries are current → make sure the scripts they run are too.
-  if (current) { refreshHookScriptsIfStale(workspaceRoot); }
-  return current;
+  return allAutodev.every(g => isCurrentClaudeEntry(g, workspaceRoot));
 }
 
 /** Put AutoDev's hook groups (one per Claude event) into a settings object's `hooks`. */
@@ -616,19 +624,19 @@ function isCurrentCopilotEntry(entry: any, workspaceRoot: string): boolean {
     && typeof entry?.powershell === 'string';
 }
 
+/**
+ * Yes/no: are this workspace's Copilot hook entries the current form?
+ * Does not write settings, backups, or hook scripts.
+ */
 export function areCopilotHooksInstalled(workspaceRoot: string): boolean {
-  repairWorkspaceHooks(workspaceRoot);
-  const filePath = copilotSettingsPath(workspaceRoot);
-  const raw = readJson(filePath);
+  const raw = readJson(copilotSettingsPath(workspaceRoot));
   const hooks = raw?.hooks ?? {};
   const allAutodev = COPILOT_HOOK_EVENTS.flatMap(ev =>
     ((hooks[ev] ?? []) as any[]).filter(isAutodevCopilotEntry)
   );
   if (allAutodev.length === 0) return false;
   // Same migration trigger as Claude: any stale entry → reinstall.
-  const current = allAutodev.every(e => isCurrentCopilotEntry(e, workspaceRoot));
-  if (current) { refreshHookScriptsIfStale(workspaceRoot); }
-  return current;
+  return allAutodev.every(e => isCurrentCopilotEntry(e, workspaceRoot));
 }
 
 /** Put AutoDev's Copilot hook entries into a settings object's `hooks`. */
@@ -727,7 +735,6 @@ export function installAttachedHooks(workspaceRoot: string, opts: { copilot?: bo
 }
 
 export function areAttachedHooksInstalled(workspaceRoot: string, opts: { copilot?: boolean } = {}): boolean {
-  repairWorkspaceHooks(workspaceRoot);
   const raw = readJson(attachedPaths(workspaceRoot).claudeSettings);
   const groups = CLAUDE_HOOK_EVENTS.flatMap(ev => ((raw?.hooks?.[ev] ?? []) as any[]).filter(g => g[AUTODEV_MARKER] === true));
   if (groups.length === 0 || !groups.every(g => isCurrentClaudeEntry(g, workspaceRoot))) { return false; }
@@ -738,7 +745,6 @@ export function areAttachedHooksInstalled(workspaceRoot: string, opts: { copilot
   }
   // Tracked files must carry no AutoDev hooks in an attached folder.
   if (JSON.stringify(readJson(claudeSettingsPath(workspaceRoot))?.hooks ?? {}).includes(AUTODEV_MARKER)) { return false; }
-  refreshHookScriptsIfStale(workspaceRoot);
   return true;
 }
 

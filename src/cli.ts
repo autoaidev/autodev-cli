@@ -29,7 +29,13 @@ import { cleanupCommand } from './commands/cleanup';
 import { applyWsUrl, applySetupUrl } from './connect';
 import { ConfigManager } from './configManager';
 import { ATTACHED_ENV } from './core/attachedFolder';
+import { captureHostElectronRunAsNode } from './core/childEnv';
 import { log } from './logger';
+
+// The desktop app's node runner sets ELECTRON_RUN_AS_NODE so this process
+// stays Node. Drop it before any child is started. Own-script spawns put it
+// back themselves (see ownScriptEnv).
+captureHostElectronRunAsNode();
 
 // bin/autodev.js checks first, before this file is loaded. This covers
 // `node out/cli.js`, which never goes through the bin. The mail parser is

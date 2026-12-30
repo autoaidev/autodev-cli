@@ -64,6 +64,7 @@ import type { AcpHostHooks } from './GrokAcpSession';
 import type { ProviderId } from '../../providers';
 import { leaderModeEnabled, ensureLeader, stopLeader, stopLeaderGraceful, killLeaderClients, readLeaderInfo, isPidAlive, leaderSocketPath, leaderRetryDelayMs } from './leader';
 import type { LeaderFailureKind } from './leader';
+import { childProcessEnv } from '../../core/childEnv';
 import { grokSpawnEnv, applyGrokTracePolicyToProcess, GROK_TRACE_ENV } from './tracePolicy';
 import { currentRecycleLimits, decideRecycle, decideHardCap, processTreeMem, listProcsLinux, selectStrayLeaderClients, mcpServerChildMatcher } from './recycle';
 import { resolveGrokBin } from '../../core/binDetect';
@@ -181,7 +182,7 @@ let _grokAgentStdioSupported: boolean | null = null;
 export function grokAgentStdioSupported(): boolean {
   if (_grokAgentStdioSupported !== null) { return _grokAgentStdioSupported; }
   try {
-    const out = child_process.execFileSync(GROK_BIN, ['agent', '--help'], { encoding: 'utf8', timeout: 8_000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const out = child_process.execFileSync(GROK_BIN, ['agent', '--help'], { encoding: 'utf8', timeout: 8_000, stdio: ['ignore', 'pipe', 'ignore'], env: childProcessEnv() });
     _grokAgentStdioSupported = /\bstdio\b/.test(out);
   } catch { _grokAgentStdioSupported = false; }
   return _grokAgentStdioSupported;
@@ -314,7 +315,7 @@ let _tmuxAvailable: boolean | null = null;
 export function tmuxAvailable(): boolean {
   if (_tmuxAvailable !== null) { return _tmuxAvailable; }
   try {
-    child_process.execFileSync(TMUX_BIN, ['-V'], { stdio: 'ignore', timeout: 5_000 });
+    child_process.execFileSync(TMUX_BIN, ['-V'], { stdio: 'ignore', timeout: 5_000, env: childProcessEnv() });
     _tmuxAvailable = true;
   } catch { _tmuxAvailable = false; }
   return _tmuxAvailable;
@@ -325,6 +326,7 @@ function tmux(args: string[], input?: string): string | null {
   try {
     const out = child_process.execFileSync(TMUX_BIN, args, {
       encoding: 'utf8', timeout: 15_000, input, stdio: ['pipe', 'pipe', 'ignore'],
+      env: childProcessEnv(),
     });
     return out ?? '';
   } catch { return null; }
@@ -339,7 +341,7 @@ function sessionName(root: string): string {
 /** True if the tmux session exists (a dead grok collapses the session). */
 function hasSession(name: string): boolean {
   try {
-    child_process.execFileSync(TMUX_BIN, ['has-session', '-t', name], { stdio: 'ignore', timeout: 5_000 });
+    child_process.execFileSync(TMUX_BIN, ['has-session', '-t', name], { stdio: 'ignore', timeout: 5_000, env: childProcessEnv() });
     return true;
   } catch { return false; }
 }
@@ -569,7 +571,7 @@ function ensureGrokSessionDbWal(log: (m: string) => void): void {
     return;
   } catch { /* node:sqlite unavailable → try the CLI */ }
   try {
-    child_process.execSync(`sqlite3 ${shq(db)} ${shq(PRAGMAS)}`, { stdio: 'ignore', timeout: 5000 });
+    child_process.execSync(`sqlite3 ${shq(db)} ${shq(PRAGMAS)}`, { stdio: 'ignore', timeout: 5000, env: childProcessEnv() });
     _grokWalEnsured = true;
     log('Grok TUI: enabled WAL on session_search.sqlite (sqlite3)');
   } catch { /* best effort — spacing still serializes */ }
@@ -598,22 +600,24 @@ function launchSession(root: string, sessionId: string, resume: boolean, model: 
   // Build the interactive grok command. `exec` replaces the shell so a dead grok
   // collapses the pane/session → cheap liveness signal via has-session. (Pure
   // string work — no shared state — so it stays outside the launch lock.)
-  // Launch grok via `env -u TMUX -u TMUX_PANE TERM=xterm-256color`: although grok
-  // physically runs inside our tmux pane (so we can capture it), inheriting the
-  // pane's TMUX/TMUX_PANE + TERM=screen makes grok take a NESTED-tmux terminal
-  // path — under load its /dev/tty window-size handshake times out after ~11s and
-  // grok exits CLEANLY (exit_group(0)), which we misread as "session died during
-  // startup". Hiding the nesting (proper TERM, no TMUX) makes grok use the normal
-  // terminal path and it stays alive. (strace-confirmed 2026-08-02.)
-  // The pane inherits the tmux SERVER's env, not our process — so explicitly
-  // stamp the MCP startup timeout onto the launch `env` here. Honor a value the
+  // Launch grok via `env -u TMUX -u TMUX_PANE -u ELECTRON_RUN_AS_NODE TERM=…`:
+  // although grok physically runs inside our tmux pane (so we can capture it),
+  // inheriting the pane's TMUX/TMUX_PANE + TERM=screen makes grok take a
+  // NESTED-tmux terminal path — under load its /dev/tty window-size handshake
+  // times out after ~11s and grok exits CLEANLY (exit_group(0)), which we
+  // misread as "session died during startup". Hiding the nesting (proper TERM,
+  // no TMUX) makes grok use the normal terminal path and it stays alive.
+  // (strace-confirmed 2026-08-02.) The pane inherits the tmux SERVER's env, not
+  // our process, so also drop ELECTRON_RUN_AS_NODE here — a server started from
+  // the desktop app would otherwise make `code` inside grok act as Node.
+  // Stamp the MCP startup timeout onto the launch `env` here. Honor a value the
   // caller already set on process.env (GrokProvider.dispatch → applyMcpStartupEnv,
   // or a user override); otherwise fall back to the default. Grok ignores
   // config.toml's startup_timeout_sec, so this env var is the real knob.
   const grokMcpStartupSecs =
     process.env['GROK_MCP_STARTUP_TIMEOUT_SECS'] || String(MCP_STARTUP_TIMEOUT_DEFAULT_SEC);
   const parts = [
-    'exec', 'env', '-u', 'TMUX', '-u', 'TMUX_PANE', 'TERM=xterm-256color',
+    'exec', 'env', '-u', 'TMUX', '-u', 'TMUX_PANE', '-u', 'ELECTRON_RUN_AS_NODE', 'TERM=xterm-256color',
     `GROK_MCP_STARTUP_TIMEOUT_SECS=${grokMcpStartupSecs}`,
     // Trace-upload policy: the pane gets the tmux SERVER's env, so stamp it here.
     ...grokTraceEnvParts(),

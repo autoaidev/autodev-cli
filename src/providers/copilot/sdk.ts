@@ -15,6 +15,7 @@
 import * as fs   from 'fs';
 import * as os   from 'os';
 import * as path from 'path';
+import { captureHostElectronRunAsNode } from '../../core/childEnv';
 import { normalizeEvent } from '../../hookEventNormalizer';
 import { recordHookEvent } from '../../core/hookSink';
 import { LiveNarrationStreamer, appendHookEventLine } from '../../core/liveNarration';
@@ -422,6 +423,9 @@ async function _sendAsync(
 
   let state = _sessions.get(root);
   if (!state) {
+    // The SDK may spawn a helper with this process's env. Drop the desktop
+    // app's ELECTRON_RUN_AS_NODE first. Idempotent if cli.ts already captured it.
+    captureHostElectronRunAsNode();
     log('Copilot SDK: creating LocalSession for ' + path.basename(root));
     // SDK v1.0.48+ constructor is (coreServices, options) — two args.
     // Passing everything as one arg puts authInfo in the coreServices slot

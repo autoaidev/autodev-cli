@@ -12,6 +12,7 @@
 // ---------------------------------------------------------------------------
 
 import { spawn, type ChildProcess } from 'child_process';
+import { childProcessEnv } from '../../core/childEnv';
 import { killProcessTree } from '../../core/killProcessTree';
 
 export interface TextPart { type: 'text'; text: string; }
@@ -53,13 +54,12 @@ async function startServer(port: number, timeoutMs: number, life: AbortControlle
     shell,
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: {
-      ...process.env,
+    env: childProcessEnv(process.env, {
       // `{}` only when the loop did not already set the overlay. An attached
       // folder puts the skill directory on skills.paths here, because a project
       // skills.paths replaces that key from OPENCODE_CONFIG.
       OPENCODE_CONFIG_CONTENT: process.env['OPENCODE_CONFIG_CONTENT'] || '{}',
-    },
+    }),
   });
   const url = await new Promise<string>((resolve, reject) => {
     let output = '';

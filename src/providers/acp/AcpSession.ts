@@ -66,6 +66,7 @@ import { setLatestUsage } from '../base/usageRegistry';
 import { formatSteerBatch } from '../../pendingSteers';
 import { redactSecrets, redactThenTruncate } from '../../core/redactSecrets';
 import { isProviderOutageText, stderrOutageLine } from '../../core/providerOutage';
+import { childProcessEnv } from '../../core/childEnv';
 
 /** Callbacks the host injects so hook emission + redaction stay in one place. */
 export interface AcpHostHooks {
@@ -749,7 +750,7 @@ export class AcpSession {
     const child = child_process.spawn(this.bin, args, {
       cwd: this.root,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, TERM: process.env['TERM'] || 'xterm-256color', ...this.extraEnv },
+      env: childProcessEnv(process.env, { TERM: process.env['TERM'] || 'xterm-256color', ...this.extraEnv }),
     });
     this.child = child;
     this.buf = '';

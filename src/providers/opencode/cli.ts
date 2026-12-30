@@ -1,6 +1,7 @@
 import { exec, spawn } from 'child_process';
 import { realpathSync as fsRealpath } from 'fs';
 import { isAttachedRoot } from '../../core/attachedFolder';
+import { childProcessEnv } from '../../core/childEnv';
 
 // ---------------------------------------------------------------------------
 // OpenCode CLI command builder
@@ -42,6 +43,7 @@ export function listOpenCodeSessions(cwd: string): Promise<Array<{ id: string; m
     const child = spawn('opencode', ['session', 'list', '-n', '20', '--format', 'json'], {
       cwd,
       detached: true,
+      env: childProcessEnv(),
       stdio: ['ignore', 'pipe', 'ignore'],
     });
     child.unref();
@@ -101,6 +103,7 @@ export function getLatestOpenCodeSessionId(
     const child = spawn('opencode', ['session', 'list', '-n', '10', '--format', 'json'], {
       cwd,
       detached: true,
+      env: childProcessEnv(),
       stdio: ['ignore', 'pipe', 'ignore'],
     });
     child.unref(); // don't prevent extension host from exiting
@@ -175,7 +178,7 @@ export function runOpenCodeCompact(
   return new Promise((resolve, reject) => {
     const cmd = `opencode run -s ${sessionId} /compact`;
     log(`OpenCode compact: ${cmd}`);
-    exec(cmd, { cwd, encoding: 'utf8', timeout: 120_000 }, (err) => {
+    exec(cmd, { cwd, encoding: 'utf8', timeout: 120_000, env: childProcessEnv() }, (err) => {
       if (err) { reject(err); } else { resolve(); }
     });
   });

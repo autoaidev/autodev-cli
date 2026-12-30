@@ -176,7 +176,16 @@ function writeLedger(file: string, sessions: GrokSessionLedgerEntry[]): void {
   const dir = path.dirname(file);
   if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); }
   const body: LedgerFile = { sessions };
-  writeFileSecure(file, JSON.stringify(body, null, 2) + '\n');
+  // Write a sibling and rename it over the ledger. Every grok loop on this HOME
+  // reads this file; a torn write would read as "unreadable" and stop retention.
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeFileSecure(tmp, JSON.stringify(body, null, 2) + '\n');
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 /** Record an id this CLI just minted. Idempotent. Never throws. A ledger that
@@ -434,7 +443,8 @@ export function applyGrokSessionRetention(opts: ApplyGrokRetentionOpts = {}): Gr
   }
   // Drop ledger rows whose directory is gone (deleted here, or already absent).
   // Rows for other workspaces stay. A failed delete stays in the ledger.
-  if (gone.size) {
+  // A dry run (`autodev cleanup` without --yes) changes nothing on disk.
+  if (yes && gone.size) {
     const next = ledger.sessions.filter((s) => !gone.has(s));
     if (next.length !== ledger.sessions.length) {
       try { writeLedger(file, next); } catch (err) { result.errors.push(`ledger: ${(err as Error).message}`); }
@@ -498,6 +508,19 @@ export function planOldGrokBinaries(grokHome: string): GrokBinaryPlan {
     plan.current = fs.realpathSync(link);
     currentStat = fs.statSync(link);
   } catch { return plan; }
+  // Every other launcher in bin/ (grok also links `agent`, `gork`) and an
+  // explicit GROK_BIN may point at a different download; keep those too.
+  const pinned = new Set<string>(plan.current ? [plan.current] : []);
+  const pinnedInodes = new Set<string>(currentStat ? [`${currentStat.dev}:${currentStat.ino}`] : []);
+  const pin = (p: string): void => {
+    try {
+      pinned.add(fs.realpathSync(p));
+      const st = fs.statSync(p);
+      pinnedInodes.add(`${st.dev}:${st.ino}`);
+    } catch { /* dangling */ }
+  };
+  try { for (const n of fs.readdirSync(path.join(grokHome, 'bin'))) { pin(path.join(grokHome, 'bin', n)); } } catch { /* no bin dir */ }
+  if (process.env['GROK_BIN']) { pin(process.env['GROK_BIN']); }
   const downloads = path.join(grokHome, 'downloads');
   let names: string[];
   try { names = fs.readdirSync(downloads); } catch { return plan; }
@@ -510,8 +533,7 @@ export function planOldGrokBinaries(grokHome: string): GrokBinaryPlan {
     if (!st.isFile()) { continue; }
     let real = full;
     try { real = fs.realpathSync(full); } catch { plan.skipped++; continue; }
-    const sameFile = real === plan.current
-      || (!!currentStat && st.dev === currentStat.dev && st.ino === currentStat.ino);
+    const sameFile = pinned.has(real) || pinnedInodes.has(`${st.dev}:${st.ino}`);
     if (sameFile) { continue; }
     // Stay inside downloads after realpath (a hard link is the same inode and
     // already kept; a bind-mounted file whose realpath escapes is skipped).

@@ -324,6 +324,38 @@ ok('old grok binaries are listed and, with --yes, removed; the current binary an
   });
 });
 
+ok('a download another bin/ link or GROK_BIN points at is not an old binary', () => {
+  withHome(({ grokHome }) => {
+    installBins(grokHome);
+    const downloads = path.join(grokHome, 'downloads');
+    fs.writeFileSync(path.join(downloads, 'grok-mid'), 'agent-binary');
+    fs.symlinkSync('../downloads/grok-mid', path.join(grokHome, 'bin', 'agent'));
+    fs.writeFileSync(path.join(downloads, 'grok-pinned'), 'pinned-binary');
+    const prev = process.env.GROK_BIN;
+    process.env.GROK_BIN = path.join(downloads, 'grok-pinned');
+    try {
+      const names = planOldGrokBinaries(grokHome).remove.map((b) => b.name);
+      assert.ok(names.includes('grok-old'));
+      assert.ok(!names.includes('grok-mid'), 'bin/agent target kept');
+      assert.ok(!names.includes('grok-pinned'), 'GROK_BIN target kept');
+    } finally {
+      if (prev === undefined) { delete process.env.GROK_BIN; } else { process.env.GROK_BIN = prev; }
+    }
+  });
+});
+
+ok('a dry run does not rewrite the ledger, even for a row whose directory is gone', () => {
+  withHome(({ home, ledger }) => {
+    rememberGrokSession({ id: 'gone-session', root: path.join(home, 'ws') }, { ledgerFile: ledger, now: NOW });
+    const before = fs.readFileSync(ledger, 'utf8');
+    applyGrokSessionRetention({ ledgerFile: ledger, now: NOW, keep: 5, maxAgeDays: 14, yes: false });
+    assert.equal(fs.readFileSync(ledger, 'utf8'), before, 'dry run left the ledger alone');
+    applyGrokSessionRetention({ ledgerFile: ledger, now: NOW, keep: 5, maxAgeDays: 14, yes: true });
+    assert.ok(!fs.readFileSync(ledger, 'utf8').includes('gone-session'), '--yes drops the stale row');
+    assert.deepEqual(fs.readdirSync(path.dirname(ledger)).filter((n) => n.endsWith('.tmp')), [], 'no temp file left');
+  });
+});
+
 ok('autodev cleanup dry run deletes nothing; --yes prunes tracked history and the stale binary', () => {
   const home = makeTmp('grok-ret-cli-');
   const grokHome = path.join(home, '.grok');

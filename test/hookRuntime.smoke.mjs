@@ -3,7 +3,6 @@
 import assert from 'node:assert';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { makeTmp } from './_tmp.mjs';
 
@@ -15,6 +14,7 @@ const {
   isUnsafeHookRuntime,
   hookCommandRuntime,
   repairWorkspaceHookRuntimes,
+  resolveSafeNodeBinary,
   NO_SAFE_NODE_WARNING,
 } = await import('../out/core/hookRuntime.js');
 const { installHooks } = await import('../out/hooksManager.js');
@@ -80,7 +80,7 @@ ok('detection uses basename, path shape, and realpath — not process.execPath',
   assert.notEqual(process.execPath, '/usr/share/code/code');
   assert.equal(isUnsafeHookRuntime('/usr/share/code/code', { realpath: () => null }), true);
   assert.equal(isUnsafeHookRuntime(process.execPath, { realpath: () => null }), false);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-hook-link-'));
+  const dir = makeTmp('autodev-hook-link-');
   const editor = path.join(dir, 'code');
   fs.writeFileSync(editor, '');
   const link = path.join(dir, 'node');
@@ -163,6 +163,40 @@ ok('mixed Claude and Copilot settings: only AutoDev commands are rewritten, form
   assert.equal(fs.readFileSync(claude + '.autodev-hooks.bak', 'utf8'), bak, 'backup is not overwritten');
   assert.ok(again.files.every((f) => f.rewritten === 0 && f.removed === 0));
   assert.ok(rep.files.some((f) => f.rewritten > 0));
+});
+
+ok('a user hook that reuses the script name is not ours, with or without node', () => {
+  for (const nodeBin of ['/usr/bin/node', null]) {
+    const root = fs.realpathSync(makeTmp('autodev-hook-userscript-'));
+    const claude = path.join(root, '.claude', 'settings.json');
+    const before = writeJson(claude, {
+      hooks: {
+        PreToolUse: [
+          { matcher: '*', hooks: [{ type: 'command', command: 'bun ./tools/hook-event.mjs' }] },
+          { matcher: '*', hooks: [{ type: 'command', command: 'deno run -A ./hooks/hook-append.mjs' }] },
+        ],
+      },
+    }, 2);
+    const rep = repairWorkspaceHookRuntimes(root, { fix: true, nodeBin });
+    assert.equal(fs.readFileSync(claude, 'utf8'), before, `user hooks unchanged (nodeBin=${nodeBin})`);
+    assert.ok(rep.files.every((f) => f.bad === 0));
+    assert.ok(!fs.existsSync(claude + '.autodev-hooks.bak'), 'no backup when nothing changed');
+  }
+});
+
+ok('a Windows node path with backslashes is node, not a bad runtime', () => {
+  const cmd = '"C:\\Program Files\\nodejs\\node.exe" "h:/ws/.autodev/scripts/hook-append.mjs" "h:/ws/.autodev/hooks-events.jsonl"';
+  assert.equal(hookCommandRuntime(cmd), 'C:\\Program Files\\nodejs\\node.exe');
+  assert.equal(isUnsafeHookRuntime(hookCommandRuntime(cmd), { realpath: () => null }), false);
+});
+
+ok('the desktop app env contract: AUTODEV_SKIP_HOOKS wins, AUTODEV_HOOK_NODE is used under Electron', () => {
+  const nodeDir = path.dirname(process.execPath);
+  assert.equal(resolveSafeNodeBinary({ PATH: nodeDir, AUTODEV_SKIP_HOOKS: '1' }, process.execPath, undefined), null);
+  if (/^node(\.exe)?$/i.test(path.basename(process.execPath))) {
+    assert.equal(resolveSafeNodeBinary({ PATH: '', AUTODEV_HOOK_NODE: process.execPath }, '/usr/share/code/code', '30.0.0'), process.execPath);
+  }
+  assert.equal(resolveSafeNodeBinary({ PATH: '', AUTODEV_HOOK_NODE: '/usr/share/code/code' }, '/usr/share/code/code', '30.0.0'), null);
 });
 
 ok('unparseable settings are not rewritten', () => {

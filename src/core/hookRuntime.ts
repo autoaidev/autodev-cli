@@ -15,6 +15,11 @@ import * as path from 'path';
  * can be resolved, callers install nothing and repair deletes the bad entries.
  */
 
+/** Set by the desktop app: no real node exists, do not install hooks. */
+export const SKIP_HOOKS_ENV = 'AUTODEV_SKIP_HOOKS';
+/** Set by the desktop app: the absolute node binary hook commands should name. */
+export const HOOK_NODE_ENV = 'AUTODEV_HOOK_NODE';
+
 export const NO_SAFE_NODE_WARNING =
   'AutoDev hooks not installed: no Node.js runtime found (refusing to run an editor or app binary).';
 
@@ -153,8 +158,20 @@ export function isUnsafeHookRuntime(exe: string, opts?: RuntimeCheckOpts): boole
   return !isNodeBasename(cleaned);
 }
 
+/**
+ * True when a hook command runs one of AutoDev's generated scripts, i.e. the
+ * script path sits under a workspace's `.autodev/scripts/`. A user's own hook
+ * that happens to be named `hook-event.mjs` (run with bun, deno, a shell …) is
+ * not ours and must never be rewritten or removed.
+ */
 export function isAutodevHookCommand(command: string): boolean {
-  return HOOK_SCRIPT_MARKERS.some((m) => command.includes(m));
+  const norm = normalizeSlashes(command);
+  return HOOK_SCRIPT_MARKERS.some((m) => norm.includes(`.autodev/scripts/${m}`));
+}
+
+/** Loose text check for an unparseable file: does it mention a hook script at all? */
+function mentionsHookScript(text: string): boolean {
+  return HOOK_SCRIPT_MARKERS.some((m) => text.includes(m));
 }
 
 /** First program token of a hook command, after leading `KEY=VAL` assignments. */
@@ -190,6 +207,11 @@ export function resolveSafeNodeBinary(
   execPath: string = process.execPath,
   electron: string | undefined = process.versions?.electron,
 ): string | null {
+  // The desktop app sets AUTODEV_SKIP_HOOKS=1 when it found no real node, and
+  // AUTODEV_HOOK_NODE when it did. Honour both before guessing from PATH.
+  if (env[SKIP_HOOKS_ENV] === '1') { return null; }
+  const pinned = String(env[HOOK_NODE_ENV] ?? '').trim();
+  if (pinned && path.isAbsolute(pinned) && isNodeBasename(pinned) && fs.existsSync(pinned) && !isUnsafeHookRuntime(pinned)) { return pinned; }
   if (!electron && isNodeBasename(execPath) && !isUnsafeHookRuntime(execPath)) { return execPath; }
   const fromPath = resolveNodeOnPath(env);
   if (fromPath && !isUnsafeHookRuntime(fromPath)) { return fromPath; }
@@ -267,7 +289,7 @@ interface TextRepair {
 
 /** Pure: repair one JSON document. `text` is null when nothing should be written. */
 export function repairHookConfigText(raw: string, nodeBin: string | null, opts?: RuntimeCheckOpts): TextRepair {
-  const mentionsHooks = isAutodevHookCommand(raw);
+  const mentionsHooks = mentionsHookScript(raw);
   let parsed: unknown;
   try { parsed = JSON.parse(raw); }
   catch {
@@ -491,7 +513,8 @@ function firstToken(s: string): string | null {
     let i = 1;
     let out = '';
     while (i < s.length && s[i] !== q) {
-      if (s[i] === '\\' && i + 1 < s.length) { out += s[i + 1]; i += 2; continue; }
+      // Windows paths keep their backslashes ("C:\\Program Files\\nodejs\\node.exe").
+      if (s[i] === '\\' && (s[i + 1] === q || s[i + 1] === '\\')) { out += s[i + 1]; i += 2; continue; }
       out += s[i];
       i++;
     }
@@ -507,7 +530,7 @@ function tokenLength(s: string): number {
     const q = s[0];
     let i = 1;
     while (i < s.length && s[i] !== q) {
-      if (s[i] === '\\') { i += 2; } else { i++; }
+      if (s[i] === '\\' && (s[i + 1] === q || s[i + 1] === '\\')) { i += 2; } else { i++; }
     }
     return s[i] === q ? i + 1 : s.length;
   }

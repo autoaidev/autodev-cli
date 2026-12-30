@@ -67,6 +67,45 @@ export function isProviderOutageText(text: string | null | undefined): boolean {
   return OUTAGE_MARKERS.some((re) => re.test(s));
 }
 
+/**
+ * Narrower markers for a provider's STDERR. Stderr also carries MCP servers',
+ * tools' and the agent's own logs, so a connection error or a rate-limit line
+ * there says nothing about the MODEL API. Only lines that name the model API
+ * being down count. grok, for one, logs an xAI outage only here, as e.g.
+ * `ERROR responses API error status=503 Service Unavailable … The model did
+ * not respond to this request.`, while it retries silently inside the turn.
+ */
+const STDERR_OUTAGE_MARKERS: ReadonlyArray<RegExp> = [
+  /service (?:is )?(?:temporarily )?unavailable/i,
+  /the model did not respond/i,
+  /\boverloaded(?:_error)?\b/i,
+  /bad gateway|gateway time-?out|no healthy upstream/i,
+  /\b(?:status|http)\b[\s=:(]{0,3}5(?:0[0-9]|29)\b/i,
+];
+/** A stderr line must name the model API to count (`AI_APICallError` and `api_error` too). */
+const STDERR_MODEL_API = /\b(?:api|responses|completions?|chat|messages|model|inference|llm|provider)\b|apicallerror|\bapi_?error\b/i;
+/** Lines about an MCP server, a tool or a sub-process the agent ran never count. */
+const STDERR_NOT_MODEL = /\bmcp\b|\btool(?:s|_call)?\b|\bweb[_ -]?(?:fetch|search)\b|\bcurl\b|\bnpm\b|\bdocker\b/i;
+
+/**
+ * The newest stderr line that says the provider's model API is unavailable
+ * (≤300 chars, whitespace folded), or '' when there is none. The line must name
+ * the model API; lines about MCP, a tool or a sub-process (a fetched site that
+ * answers 503, curl, npm, docker) are skipped, and so is the whole text when it
+ * shows a sign-in failure. Only ever consulted for a turn that already FAILED.
+ */
+export function stderrOutageLine(text: string | null | undefined): string {
+  const s = String(text ?? '');
+  if (!s.trim() || AuthDetector.matches(s)) { return ''; }
+  const lines = s.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const l = lines[i];
+    if (STDERR_NOT_MODEL.test(l) || !STDERR_MODEL_API.test(l)) { continue; }
+    if (STDERR_OUTAGE_MARKERS.some((re) => re.test(l))) { return l.replace(/\s+/g, ' ').trim().slice(0, 300); }
+  }
+  return '';
+}
+
 /** Short one-line excerpt of the outage text for the office (≤200 chars). */
 export function outageExcerpt(text: string | null | undefined): string {
   const s = String(text ?? '');

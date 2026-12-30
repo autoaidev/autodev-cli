@@ -65,6 +65,7 @@ import type { ProviderUsage } from '../base/ProviderUsage';
 import { setLatestUsage } from '../base/usageRegistry';
 import { formatSteerBatch } from '../../pendingSteers';
 import { redactSecrets, redactThenTruncate } from '../../core/redactSecrets';
+import { isProviderOutageText, stderrOutageLine } from '../../core/providerOutage';
 
 /** Callbacks the host injects so hook emission + redaction stay in one place. */
 export interface AcpHostHooks {
@@ -145,15 +146,34 @@ export function appendStderrTail(tail: string, chunk: string, max: number = ACP_
  * The StopFailure payload for a failed turn: the stop reason, the error (at
  * most 500 chars) and the stderr tail (at most 800 chars, newest end). Both are
  * redacted BEFORE they are cut, so a cut can never split a secret past the
- * redaction patterns. A sign-in failure keeps `error: 'reauth_required'`. PURE.
+ * redaction patterns. A sign-in failure keeps `error: 'reauth_required'`.
+ * When `turnStderr` is given (the stderr written during THIS turn), it is kept
+ * as `turn_stderr` (same limits; '' when the turn wrote none), so the loop can
+ * classify the failure without an older turn's stderr. PURE.
  */
-export function acpStopFailurePayload(res: AcpTurnResult, stderrTail: string, signedOut: boolean): Record<string, unknown> {
+export function acpStopFailurePayload(res: AcpTurnResult, stderrTail: string, signedOut: boolean, turnStderr?: string): Record<string, unknown> {
   const out: Record<string, unknown> = { exit_code: 1, stop_reason: res.stopReason };
   if (signedOut) { out['error'] = 'reauth_required'; }
   else if (res.error) { out['error'] = redactThenTruncate(res.error, 500); }
   const tail = redactThenTruncate((stderrTail || '').trim(), 800, 'tail');
   if (tail) { out['stderr_tail'] = tail; }
+  if (turnStderr !== undefined) { out['turn_stderr'] = redactThenTruncate(turnStderr.trim(), 800, 'tail'); }
   return out;
+}
+
+/**
+ * The error of a FAILED turn, with the provider-outage line from this turn's
+ * stderr appended when the error itself does not show one. grok retries an xAI
+ * 503 silently inside the turn and only logs it on stderr, so the turn ends as
+ * `turn watchdog: idle/stalled` and nothing else would tell the loop it was an
+ * outage. Unchanged when stderr has no such line. PURE.
+ */
+export function acpErrorWithStderrOutage(res: AcpTurnResult): string | undefined {
+  const line = stderrOutageLine(res.turnStderr);
+  if (!line) { return res.error; }
+  if (res.error && isProviderOutageText(res.error)) { return res.error; }
+  // No error text: the provider's stdout line already says "turn ended <reason>".
+  return res.error ? `${res.error} — provider error on stderr: ${line}` : `provider error on stderr: ${line}`;
 }
 
 /** A decoded session/update notification (pure; unit-tested). */
@@ -1124,7 +1144,11 @@ export class AcpSession {
       const fresh = this._stderrTotal - stderrMark;
       if (fresh > 0) { res.turnStderr = this._stderrTail.slice(-Math.min(fresh, this._stderrTail.length)); }
       const signedOut = !!res.error && !!this.spec.isAuthFailure?.(res.error);
-      this.hooks.emitHook('StopFailure', acpStopFailurePayload(res, this._stderrTail, signedOut));
+      // A stall or error caused by a provider outage that only shows on stderr:
+      // put the outage line into the error, so the loop's outage wait sees it in
+      // the stdout line and the hook (failed turns only, never a clean one).
+      if (!signedOut) { res.error = acpErrorWithStderrOutage(res); }
+      this.hooks.emitHook('StopFailure', acpStopFailurePayload(res, this._stderrTail, signedOut, res.turnStderr ?? ''));
       this.hooks.emitHook('SessionEnd', { reason: 'error' });
     }
     return res;

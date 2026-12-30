@@ -16,9 +16,13 @@ import * as path from 'path';
 import { isAttachedRoot } from '../../core/attachedFolder';
 import { getSessionClearedAt } from '../../sessionState';
 
+/** Grok's data directory. `GROK_HOME` when set, otherwise `~/.grok`. */
+export function grokHomeDir(): string {
+  return process.env['GROK_HOME'] || path.join(os.homedir(), '.grok');
+}
+
 function grokSessionsDbPath(): string {
-  const base = process.env['GROK_HOME'] || path.join(os.homedir(), '.grok');
-  return path.join(base, 'sessions', 'session_search.sqlite');
+  return path.join(grokHomeDir(), 'sessions', 'session_search.sqlite');
 }
 
 /** Normalise a path for comparison (absolute, no trailing slash). */
@@ -74,9 +78,8 @@ export function listAllGrokSessions(): Array<{ id: string; title: string; update
 }
 
 /** grok's sessions base dir (honors GROK_HOME), e.g. ~/.grok/sessions. */
-function grokSessionsBase(): string {
-  const base = process.env['GROK_HOME'] || path.join(os.homedir(), '.grok');
-  return path.join(base, 'sessions');
+export function grokSessionsBase(): string {
+  return path.join(grokHomeDir(), 'sessions');
 }
 
 /** The per-session dir for `cwd`+`sessionId`: <base>/<encodeURIComponent(cwd)>/<id>. */
@@ -148,8 +151,7 @@ export interface TranscriptMsg { role: 'user' | 'assistant' | 'system' | 'tool';
 
 /** Path to grok's clean structured transcript for a session under a given cwd. */
 function grokChatHistoryPath(cwd: string, sessionId: string): string {
-  const base = process.env['GROK_HOME'] || path.join(os.homedir(), '.grok');
-  return path.join(base, 'sessions', encodeURIComponent(cwd), sessionId, 'chat_history.jsonl');
+  return path.join(grokSessionsBase(), encodeURIComponent(cwd), sessionId, 'chat_history.jsonl');
 }
 
 /** Resolve a session's chat_history.jsonl. If `cwd` is unknown, look the cwd up
@@ -166,8 +168,7 @@ function resolveGrokChatHistory(sessionId: string, cwd?: string): string | undef
   }
   // Last resort: scan the per-workspace session folders for a matching id.
   try {
-    const base = process.env['GROK_HOME'] || path.join(os.homedir(), '.grok');
-    const sessRoot = path.join(base, 'sessions');
+    const sessRoot = grokSessionsBase();
     for (const enc of fs.readdirSync(sessRoot)) {
       const p = path.join(sessRoot, enc, sessionId, 'chat_history.jsonl');
       if (fs.existsSync(p)) { return p; }

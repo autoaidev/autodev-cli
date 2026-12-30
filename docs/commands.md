@@ -138,7 +138,7 @@ AutoAIDev — autonomous AI task loop with optional IDE launcher and pixel-offic
 | `pr` | PR mode: prepare a task branch, publish (commit + push + open/update PR), PR status — JSON output |
 | `remote` | Run a task on a fresh cloud VM (via Pixel Office) and get a pull request opened as you |
 | `logout` | Forget the Pixel Office login (~/.autodev/remote.json and the token in ~/.autodev/config.json) |
-| `cleanup [options]` | List or delete stale AutoDev temp directories (dry run unless --yes) |
+| `cleanup [options]` | List or delete stale AutoDev temp directories, grok session history, and old grok binaries (dry run unless --yes) |
 
 ## autodev start
 
@@ -312,7 +312,7 @@ Set a config value (--user: a key in ~/.autodev/config.json, e.g. hookEvents.max
 
 | Flag | Description |
 |---|---|
-| `--user` | Write the user config instead. Keys: hookEvents.maxSizeMb, hookEvents.autoPrune, grokRecycle.enabled, grokRecycle.maxRssMb, grokRecycle.maxAgeHours, grokRecycle.maxTurns, grokRecycle.hardMaxMb, grokTraceUpload, claudeTelemetry, opencodeTelemetry, claudeTranscriptDays, prPublicOnly |
+| `--user` | Write the user config instead. Keys: hookEvents.maxSizeMb, hookEvents.autoPrune, grokRecycle.enabled, grokRecycle.maxRssMb, grokRecycle.maxAgeHours, grokRecycle.maxTurns, grokRecycle.hardMaxMb, grokTraceUpload, claudeTelemetry, opencodeTelemetry, claudeTranscriptDays, grokSessions.keep, grokSessions.maxAgeDays, prPublicOnly |
 | `-h, --help` | display help for command |
 
 ## autodev config get
@@ -1283,14 +1283,14 @@ Forget the Pixel Office login (~/.autodev/remote.json and the token in ~/.autode
 autodev cleanup [options]
 ```
 
-List or delete stale AutoDev temp directories (dry run unless --yes)
+List or delete stale AutoDev temp directories, grok session history, and old grok binaries (dry run unless --yes)
 
 ### Options
 
 | Flag | Description |
 |---|---|
-| `--older-than <duration>` | Only directories at least this old (24h, 30m, 2d, 0s) (default: "24h") |
-| `--yes` | Delete the matching directories |
+| `--older-than <duration>` | Only AutoDev temp directories at least this old (24h, 30m, 2d, 0s) (default: "24h") |
+| `--yes` | Delete the matching temp directories, grok session history, and old grok binaries |
 | `-h, --help` | display help for command |
 
 ## autodev grok-keepalive

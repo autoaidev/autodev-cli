@@ -147,7 +147,9 @@ stops a queued or running task and leaves the loop running. The contract is
 [HARNESS-API.md](HARNESS-API.md).
 
 `src/cleanup.ts` (`autodev cleanup`) lists AutoDev temp directories and deletes them only
-with `--yes`. `src/remote/` (`autodev remote run`, and `autodev start --remote`) runs one
+with `--yes`. The same command lists grok session directories this CLI created (with
+sizes) and old binaries in `~/.grok/downloads`, and deletes those with `--yes` too.
+`src/remote/` (`autodev remote run`, and `autodev start --remote`) runs one
 task on a cloud VM and opens a pull request. `src/commands/pr.ts` is the local PR flow
 (prepare, publish, status). `autodev office <slug>` is the launch that binds a workspace
 per character and starts a loop for each; the leader step runs before the first spawn.

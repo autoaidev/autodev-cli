@@ -173,6 +173,8 @@ no allowed senders, nothing is accepted.
 | `claudeTelemetry` | `config set --user`, by hand | `true` lets Claude Code send error reports, feedback and surveys. Default `false` (see [Provider telemetry](#provider-telemetry)) |
 | `opencodeTelemetry` | `config set --user`, by hand | `true` lets opencode share sessions. Default `false` (see [Provider telemetry](#provider-telemetry)) |
 | `claudeTranscriptDays` | `config set --user`, by hand | Days an agent's own Claude transcripts are kept. Default `30`; `0` = AutoDev removes and trims nothing (see [Provider files on disk](#provider-files-on-disk)) |
+| `grokSessions.keep` | `config set --user`, by hand | Newest grok session directories to keep per workspace, besides the one in use. Default `5`; `0` = only the session in use. Only directories this CLI created (see [Provider files on disk](#provider-files-on-disk)) |
+| `grokSessions.maxAgeDays` | `config set --user`, by hand | Drop those directories once nothing has written to them for this many days. Default `14`; `0` = no age limit |
 | `prPublicOnly` | `config set --user` | `true` makes PR mode treat every repository as public, in every workspace. The workspace key of the same name covers one workspace. `AUTODEV_PR_PUBLIC=1` wins over both. See [pr-mode.md](pr-mode.md#public-repositories) |
 | `mcpCredResolveHosts` | `connect --setup-url`, by hand | Origins allowed to resolve `{"$cred"}` placeholders, for every workspace. A signed setup payload's `credentials.resolve_origin` is appended when it is `https`, or `http` on loopback, with no path. At most 32 entries. `autodev config get --user mcpCredResolveHosts` prints the list. See [mcp.md](mcp.md#servers-the-office-pushes) |
 
@@ -312,6 +314,25 @@ yourself. To keep one Claude Code report on, export its variable empty
 
 `autodev config set claudeTranscriptDays 0 --user` turns off both Claude rules.
 
+- **Grok session history.** grok writes one directory per conversation under
+  `$GROK_HOME/sessions/<encoded cwd>/<session id>/` (default `~/.grok`), including
+  `chat_history.jsonl`, `events.jsonl` and `updates.jsonl`. An agent with its own
+  `HOME` has its own tree. AutoDev records the ids it mints in
+  `~/.autodev/grok-sessions.json` and, on grok start and after a recycle, deletes
+  only those: the session in use is always kept, plus the newest `grokSessions.keep`
+  (default 5) per workspace that are younger than `grokSessions.maxAgeDays`
+  (default 14). A directory grok created on its own is never touched.
+  `autodev cleanup` lists the same set with sizes, and deletes it with `--yes`.
+  The same command removes files in `~/.grok/downloads` other than the binary
+  `~/.grok/bin/grok` points at. If that link cannot be resolved, no binary is removed.
+
+```bash
+autodev config set grokSessions.keep 5 --user
+autodev config set grokSessions.maxAgeDays 14 --user   # 0 = no age limit
+autodev cleanup                                         # dry run
+autodev cleanup --yes
+```
+
 ### Hook event log size
 
 `hooks-events.jsonl` (and `hooks-events-<id>.jsonl`) in `.autodev/` and in `~/.autodev/`
@@ -399,7 +420,9 @@ without the marker is refused.
 | `AUTODEV_GROK_RECYCLE_RSS_MB`, `AUTODEV_GROK_RECYCLE_AGE_H`, `AUTODEV_GROK_RECYCLE_TURNS` | 1500, 6, 150 | Recycle limits; override `grokRecycle.*`. `0` disables one limit |
 | `GROK_TMUX_LAUNCH_SPACING_MS` | 10 s | Minimum gap between tmux grok launches |
 | `AUTODEV_GROK_MAX_RUN_MS` | 20 min | Max headless turn length |
-| `AUTODEV_GROK_RESUME_MAX_FAILS` | `3` | Failed resumes before one stateless turn |
+| `AUTODEV_GROK_RESUME_MAX_FAILS` | `3` | Failed resumes before one breather turn (a tracked one-turn session id, not the stored one) |
+| `AUTODEV_GROK_SESSION_KEEP` | `5` | Newest grok session directories to keep per workspace, besides the one in use. Overrides `grokSessions.keep`. `0` = in-use only |
+| `AUTODEV_GROK_SESSION_MAX_AGE_DAYS` | `14` | Drop CLI-created grok sessions older than this. Overrides `grokSessions.maxAgeDays`. `0` = no age limit |
 | `AUTODEV_GROK_RESUME_PROBE_MS` | 90 s | First-token deadline for a resumed headless turn |
 | `AUTODEV_GROK_TUI_*_MS`, `AUTODEV_GROK_TUI_STABLE_POLLS` | see `src/providers/grok/tui.ts` | tmux turn-end detection tuning |
 

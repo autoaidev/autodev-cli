@@ -25,6 +25,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Task, parseTodo } from './todo';
 import { RateLimitDetector, RateLimitError } from './rateLimit';
+import { stderrOutageLine } from './core/providerOutage';
 
 export type CliExitDecision =
   | { kind: 'done' }
@@ -271,7 +272,15 @@ function recentHookRecords(workspaceRoot: string, sinceMs: number): any[] {
 /**
  * The error text a failed turn left in its hook records since `sinceMs`
  * (StopFailure / SessionEnd / ProviderError `error`, `message`,
- * `last_assistant_message`, `reason`). Used to classify a provider OUTAGE.
+ * `last_assistant_message`, `reason`, `detail`). Used to classify a provider
+ * OUTAGE. Only failure records are read, so a successful turn adds nothing.
+ *
+ * The provider's stderr counts too, but only its lines that say the model API
+ * is unavailable ({@link stderrOutageLine}): grok logs a 503 only on stderr
+ * while it retries inside the turn, until the idle watchdog ends it. An ACP
+ * StopFailure carries `turn_stderr` (this turn's stderr only), which is used
+ * instead of `stderr_tail` (the whole session's tail, which can hold an older
+ * turn's 503 that grok got past).
  */
 export function recentFailureText(workspaceRoot: string, sinceMs: number): string {
   const parts: string[] = [];
@@ -282,6 +291,9 @@ export function recentFailureText(workspaceRoot: string, sinceMs: number): strin
       const v = ev?.[k];
       if (typeof v === 'string' && v.trim()) { parts.push(v); }
     }
+    const stderr = typeof ev?.turn_stderr === 'string' ? ev.turn_stderr : ev?.stderr_tail;
+    const line = typeof stderr === 'string' ? stderrOutageLine(stderr) : '';
+    if (line) { parts.push(line); }
   }
   return parts.join('\n');
 }

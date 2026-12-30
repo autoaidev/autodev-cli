@@ -11,6 +11,10 @@ import {
   listDirNoFollow, parseOlderThan, prefixFor, runCleanup,
 } from '../out/cleanup.js';
 
+// The grok section of `autodev cleanup` follows GROK_HOME. A developer shell
+// that points it at a real tree must not have this test delete binaries there.
+delete process.env.GROK_HOME;
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..');
 const CLI = path.join(REPO, 'out', 'cli.js');

@@ -184,14 +184,20 @@ which the loop forwards to the office:
   the headless path.
 - **Headless fallback** (`grok-cli`): `grok --always-approve --cwd <root> --continue
   --prompt-file <f> --output-format streaming-json`. After 3 failed resumes in a row one
-  turn runs without resume.
+  turn uses its own `--session-id` and does not replace the stored resume id. That id is
+  recorded so retention can drop the directory. A launch with no session flag is not used:
+  grok would mint an untracked directory.
 - **tmux fallback** (`grok-tui`): grok runs in a tmux pane launched with
   `env -u TMUX -u TMUX_PANE TERM=xterm-256color`. Launches are serialized and spaced
   10 seconds apart (`GROK_TMUX_LAUNCH_SPACING_MS`).
 - **Sessions:** always resumed: the stored id first, else the newest session on disk under
   `$GROK_HOME/sessions/<encoded cwd>/` (default `~/.grok`). If a resumed session shows no
-  activity, the turn retries once on a fresh session.
-  In an attached folder only the stored one: the newest there is the user's own.
+  activity, the turn retries once on a fresh session. Poison recovery, a resume stall and
+  the instant-failure heal do not pick that newest directory back up: it is the one just
+  cleared. In an attached folder only the stored one: the newest there is the user's own.
+  Directories this CLI created are capped (`grokSessions.keep` / `maxAgeDays`, default
+  the current session plus the newest 5 younger than 14 days). Sessions grok created on
+  its own are left in place. See [configuration](configuration.md#provider-files-on-disk).
 - **Leader mode** (opt-in, `AUTODEV_GROK_LEADER=1`): a per-workspace grok leader daemon
   plus a keepalive client hold the session warm across loop restarts. Pids are in
   `.autodev/leader.json`; reap with `autodev leader-stop <root>`. If the leader can't start

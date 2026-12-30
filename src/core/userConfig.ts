@@ -55,6 +55,13 @@ export interface UserConfig {
    */
   grokRecycle?: { enabled?: boolean; maxRssMb?: number; maxAgeHours?: number; maxTurns?: number };
   /**
+   * Grok session directories this CLI created (providers/grok/sessionRetention).
+   * `keep` (default 5) is the newest sessions kept per workspace besides the one
+   * in use; `maxAgeDays` (default 14) drops older ones. `0` keep = in-use only;
+   * `0` days = no age limit. Read there, not here.
+   */
+  grokSessions?: { keep?: number; maxAgeDays?: number };
+  /**
    * When true, PR mode uses the public-repository rules for every workspace.
    * `autodev config set --user prPublicOnly true`. `AUTODEV_PR_PUBLIC` still wins.
    */
@@ -119,6 +126,7 @@ export function loadUserConfig(): UserConfig {
           ? obj.hookEvents : undefined,
         grokRecycle: obj.grokRecycle && typeof obj.grokRecycle === 'object' && !Array.isArray(obj.grokRecycle)
           ? obj.grokRecycle : undefined,
+        grokSessions: cleanGrokSessions(obj.grokSessions),
         prPublicOnly: typeof obj.prPublicOnly === 'boolean' ? obj.prPublicOnly : undefined,
         mcpCredResolveHosts: (() => {
           const hosts = mcpCredResolveHostsFrom(obj.mcpCredResolveHosts);
@@ -128,6 +136,18 @@ export function loadUserConfig(): UserConfig {
     }
   } catch { /* missing / unreadable / bad JSON → treat as unconfigured */ }
   return {};
+}
+
+/** Integer >= 0 fields of `grokSessions`. Undefined when neither is set. */
+function cleanGrokSessions(v: unknown): { keep?: number; maxAgeDays?: number } | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) { return undefined; }
+  const g = v as Record<string, unknown>;
+  const out: { keep?: number; maxAgeDays?: number } = {};
+  for (const k of ['keep', 'maxAgeDays'] as const) {
+    const n = g[k];
+    if (typeof n === 'number' && Number.isInteger(n) && n >= 0) { out[k] = n; }
+  }
+  return out.keep !== undefined || out.maxAgeDays !== undefined ? out : undefined;
 }
 
 /** Keep only non-empty string entries of a `{ family: modelId }` map; undefined when empty. */

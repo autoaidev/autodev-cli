@@ -12,6 +12,7 @@ import { loadUserConfig, readUserMcpCredResolveHosts, updateUserConfig, userConf
 import { HOOK_EVENTS_DEFAULT_MAX_MB } from '../core/hookEventsPrune';
 import { CLAUDE_TRANSCRIPT_DAYS } from '../core/providerDiskPrune';
 import { RECYCLE_DEFAULTS } from '../providers/grok/recycle';
+import { GROK_SESSION_KEEP_DEFAULT, GROK_SESSION_MAX_AGE_DAYS_DEFAULT } from '../providers/grok/sessionRetention';
 
 function configPath(cwd: string): string {
   // Read path: prefer the canonical .autodev/settings.json, fall back to the
@@ -63,6 +64,10 @@ const USER_SET_KEYS: Record<string, unknown> = {
   opencodeTelemetry: false,
   // Days an agent's own claude transcripts are kept (core/providerDiskPrune.ts); 0 = never removed.
   claudeTranscriptDays: CLAUDE_TRANSCRIPT_DAYS,
+  // Grok session directories this CLI created (providers/grok/sessionRetention.ts).
+  // keep 0 = only the session in use. maxAgeDays 0 = no age limit.
+  'grokSessions.keep': GROK_SESSION_KEEP_DEFAULT,
+  'grokSessions.maxAgeDays': GROK_SESSION_MAX_AGE_DAYS_DEFAULT,
   // PR mode: treat every repository as public (no task trailer, no agent footer).
   prPublicOnly: false,
 };
@@ -78,6 +83,9 @@ function setUserKey(key: string, value: string): void {
   if (key === 'hookEvents.maxSizeMb' && (res.value as number) < 0) { log.error('hookEvents.maxSizeMb must be >= 0 (0 disables pruning)'); process.exit(1); return; }
   if ((key.startsWith('grokRecycle.max') || key === 'grokRecycle.hardMaxMb') && (res.value as number) < 0) { log.error(`${key} must be >= 0 (0 disables that limit)`); process.exit(1); return; }
   if (key === 'claudeTranscriptDays' && (res.value as number) < 0) { log.error('claudeTranscriptDays must be >= 0 (0 keeps them all)'); process.exit(1); return; }
+  if ((key === 'grokSessions.keep' || key === 'grokSessions.maxAgeDays') && (!Number.isInteger(res.value) || (res.value as number) < 0)) {
+    log.error(`${key} must be an integer >= 0`); process.exit(1); return;
+  }
   const [top, sub] = key.split('.');
   if (sub === undefined) {
     if (!updateUserConfig({ [top]: res.value })) { log.error(`Could not update ${userConfigPath()} (unparseable?) — edit it by hand.`); process.exit(1); return; }

@@ -43,6 +43,7 @@ import { killProcessTree, terminateProcessTree, grokKillGraceMs } from '../../co
 import { listProcsLinux, selectStrayLeaderClients, mcpServerChildMatcher } from './recycle';
 import { grokSpawnEnv, currentGrokTracePolicy, processHasTraceUploadOff, purgeGrokUploadQueue, applyGrokTracePolicyToProcess } from './tracePolicy';
 import { getSessionId, saveSessionId, autodevDir } from '../../sessionState';
+import { rememberGrokSession } from './sessionRetention';
 import type { ProviderId } from '../../providers';
 
 // Re-export the keepalive runner + its options so existing importers keep working.
@@ -316,6 +317,9 @@ export async function ensureLeader(opts: EnsureLeaderOpts): Promise<LeaderInfo |
   const info: LeaderInfo = { pid: leaderPid, socket, startedAt: new Date().toISOString(), keepalivePid, sessionId, root };
   writeLeaderInfo(root, info);
   try { saveSessionId(root, providerId, sessionId); } catch { /* ignore */ }
+  // session/new (no seed, or the seed failed to load) is an id this CLI created.
+  // A successful session/load of the seed is not — that id may be the user's.
+  if (sessionId !== seed) { rememberGrokSession({ id: sessionId, root }); }
   log(`grok leader: backend up (leader=${leaderPid} keepalive=${keepalivePid} sid=${sessionId.slice(0, 8)}…)`);
   return info;
 }

@@ -55,6 +55,7 @@ import { CANCELLED_EXIT_CODE, cancelBudget, cancelGraceMs, waitUntil } from '../
 import { classifyGrokTurn, GROK_AUTH_MARKERS, GROK_REAUTH_MESSAGE, isGrokAuthFailure } from './authClassify';
 import { scanGrokTurnEnd, scanGrokFirstToken, scanGrokTurnStart, grokLoopForwardHooks } from '../../core/grokEvents';
 import { newestGrokSessionDir, grokSessionDirFor, getGrokLatestSessionId } from './sessions';
+import { acpResumeSeed, pruneGrokSessionsForRoot, rememberGrokSession } from './sessionRetention';
 import { redactSecrets, redactDeep, redactThenTruncate } from '../../core/redactSecrets';
 import { isProviderOutageText } from '../../core/providerOutage';
 import { GrokAcpSession } from './GrokAcpSession';
@@ -144,6 +145,13 @@ const _tmuxSessions = new Map<string, TmuxSession>();
  * resume happens only at (re)start via session/load. See GrokAcpSession.
  */
 const _acpSessions = new Map<string, GrokAcpSession>();
+/**
+ * The id this process asked that ACP session to load. `''` means there was no
+ * id (session/new). Remember a session id only when it differs from this seed,
+ * so a session/load of a conversation the user already had is not treated as
+ * one this CLI created. Absent until this process creates the session.
+ */
+const _acpCreatedSeed = new Map<string, string>();
 
 // The three grok variants that drive the persistent ACP / headless-fallback path.
 // grok-cli / grok-tui use it only when grokAcpEnabled(); grok-acp (1.4.196) is the
@@ -701,6 +709,7 @@ function ensureSession(root: string, resolvedSessionId: string | undefined, mode
   } else {
     sid = randomUUID();
     try { saveSessionId(root, 'grok-tui', sid); } catch { /* best effort */ }
+    rememberGrokSession({ id: sid, root });
   }
   const sess = launchSession(root, sid, resume, model, log);
   return { sess, justLaunched: true };
@@ -730,7 +739,8 @@ function readFrom(file: string, offset: number): { text: string; offset: number 
  * used only for turn-end/reauth detection.
  */
 function chatHistoryPath(root: string, sessionId: string): string {
-  return path.join(os.homedir(), '.grok', 'sessions', encodeURIComponent(root), sessionId, 'chat_history.jsonl');
+  // Same directory grok writes (GROK_HOME, absolute cwd), not a hard-coded ~/.grok.
+  return path.join(grokSessionDirFor(path.resolve(root), sessionId), 'chat_history.jsonl');
 }
 
 /**
@@ -1499,6 +1509,13 @@ interface GrokRunOptions {
    * failure counter so a prior transient hiccup does not keep biasing later turns.
    */
   onResumeOk?: () => void;
+  /**
+   * One-turn `--session-id` that is NOT saved as the resume id. The headless
+   * breather (persist:false) must not launch with zero session flags: grok then
+   * mints an untracked directory every time. The caller records this id in the
+   * CLI ledger; the stored resume id stays put.
+   */
+  throwawaySessionId?: string;
 }
 
 /**
@@ -1509,7 +1526,7 @@ interface GrokRunOptions {
  *   - sessionId       → `['--resume', <id>]` (legacy explicit-id resume; not used by the
  *     headless path anymore, kept for callers that pass a concrete id).
  *   - newSessionId    → `['--session-id', <uuid>]` (bootstrap a brand-new named session).
- *   - none            → `[]` (stateless: grok mints its own throwaway id).
+ *   - none            → `[]` (grok mints an untracked id — do not use this for a breather).
  * continueSession takes precedence, so `--continue` can never be emitted alongside an id.
  */
 export function grokSessionArgsFor(
@@ -1541,7 +1558,8 @@ export function sendGrokPrompt(
   // The concrete grok session id this launch will read/append to, when known:
   //   • resume        → opts.sessionId (`--resume <id>`)
   //   • new-persistent → the freshly-minted `--session-id <sid>`
-  //   • stateless      → undefined (grok mints an unknown id; newest-by-mtime only)
+  //   • one-turn       → opts.throwawaySessionId (`--session-id`, not saved as the resume id)
+  //   • no flags       → undefined (grok mints an untracked id; avoided on the breather)
   // Used to seed + TAIL the FIXED session dir (grokSessionDirFor) instead of
   // "newest-by-mtime", so a newer UNRELATED session dir on disk can never divert
   // the tailer or reset its byte offset to 0 (→ a prior turn's stale `turn_ended`
@@ -1584,8 +1602,13 @@ export function sendGrokPrompt(
       sessionArgs.push(...grokSessionArgsFor({ newSessionId: sid }));
       _launchSid = sid;
       try { saveSessionId(root, providerId, sid); } catch { /* best effort */ }
+      rememberGrokSession({ id: sid, root });
       log(`Grok: new persistent session ${sid.slice(0, 8)}… (model=${modelLabel})`);
     }
+  } else if (opts.throwawaySessionId) {
+    sessionArgs.push(...grokSessionArgsFor({ newSessionId: opts.throwawaySessionId }));
+    _launchSid = opts.throwawaySessionId;
+    log(`Grok: one-turn session ${opts.throwawaySessionId.slice(0, 8)}… (model=${modelLabel})`);
   } else {
     log(`Grok: spawning (model=${modelLabel})`);
   }
@@ -2126,6 +2149,7 @@ export function sendGrokCliPrompt(
   model?: string,
   showOutput?: () => void,
 ): void {
+  retainGrokSessions(root, log);
   if (grokAcpEnabled()) {
     sendGrokAcpPrompt(root, promptFilePath, resolvedSessionId, stdoutFile, exitFile, log, 'grok-cli', model, showOutput);
     return;
@@ -2164,7 +2188,7 @@ function makeAcpHooks(root: string, log: (msg: string) => void): AcpHostHooks {
 /** Get (or lazily create) the NON-LEADER persistent ACP session for a root. */
 function getOrCreateAcpSession(
   root: string, providerId: GrokPersistentProviderId, model: string | undefined, log: (msg: string) => void,
-  resolvedSessionId: string | undefined,
+  resolvedSessionId: string | undefined, fresh = false,
 ): GrokAcpSession {
   let sess = _acpSessions.get(root);
   if (sess) { return sess; }
@@ -2174,7 +2198,15 @@ function getOrCreateAcpSession(
   // Layer A.2: PREFER the persisted id (session-state.json) over the disk-latest
   // fallback — disk-latest can resume the WRONG session (a stray/newer dir). Use
   // disk-latest ONLY when there is no persisted id.
-  const seedId = getSessionId(root, providerId) || resolvedSessionId || getGrokLatestSessionId(root) || undefined;
+  // `fresh` (poison, resume stall, instant-fail heal) skips disk-latest: the
+  // newest directory is the session just cleared, and loading it mints another
+  // one the next time that resume fails.
+  const seedId = acpResumeSeed({
+    persisted: getSessionId(root, providerId) || undefined,
+    resolved: resolvedSessionId,
+    latest: getGrokLatestSessionId(root),
+    fresh,
+  });
   // Attached folder with no office entry grok can find itself (a TRACKED
   // .mcp.json the app didn't write to): hand the loop's office bridge to THIS
   // session via ACP `mcpServers` — per process, nothing written for the user.
@@ -2182,6 +2214,7 @@ function getOrCreateAcpSession(
   if (mcpServers.length) { log('Grok ACP: attached folder — passing the office MCP server to this session (ACP mcpServers)'); }
   sess = new GrokAcpSession({ root, model, bin: GROK_BIN, hooks: makeAcpHooks(root, log), initialSessionId: seedId, mcpServers });
   _acpSessions.set(root, sess);
+  _acpCreatedSeed.set(root, seedId ?? '');
   return sess;
 }
 
@@ -2202,11 +2235,11 @@ const _ensureInflight = new Map<string, Promise<GrokAcpSession>>();
 
 function ensureAcpSession(
   root: string, providerId: GrokPersistentProviderId, model: string | undefined, log: (msg: string) => void,
-  resolvedSessionId: string | undefined,
+  resolvedSessionId: string | undefined, fresh = false,
 ): Promise<GrokAcpSession> {
   const inflight = _ensureInflight.get(root);
   if (inflight) { return inflight; }
-  const p = ensureAcpSessionOnce(root, providerId, model, log, resolvedSessionId)
+  const p = ensureAcpSessionOnce(root, providerId, model, log, resolvedSessionId, fresh)
     .finally(() => { if (_ensureInflight.get(root) === p) { _ensureInflight.delete(root); } });
   _ensureInflight.set(root, p);
   return p;
@@ -2219,6 +2252,7 @@ function dropAcpSession(root: string): void {
   if (s.pid) { try { killProcessTree(s.pid); } catch { /* ignore */ } }
   try { s.close(); } catch { /* ignore */ }
   _acpSessions.delete(root);
+  _acpCreatedSeed.delete(root);
 }
 
 /**
@@ -2243,7 +2277,7 @@ function sweepStrayLeaderClients(root: string, keepalivePid: number | undefined,
 
 async function ensureAcpSessionOnce(
   root: string, providerId: GrokPersistentProviderId, model: string | undefined, log: (msg: string) => void,
-  resolvedSessionId: string | undefined,
+  resolvedSessionId: string | undefined, fresh = false,
 ): Promise<GrokAcpSession> {
   // Before the leader or the agent process starts. Project skills are not
   // loaded from an untrusted folder, and --always-approve does not grant trust.
@@ -2271,6 +2305,7 @@ async function ensureAcpSessionOnce(
         initialSessionId: info.sessionId, leaderSocket: info.socket, attachWithoutLoad: true,
       });
       _acpSessions.set(root, sess);
+      _acpCreatedSeed.set(root, info.sessionId ?? '');
       return sess;
     }
     // Leader couldn't be established (see the detailed ensureLeader failure log
@@ -2288,7 +2323,38 @@ async function ensureAcpSessionOnce(
   // not be reused as if it were a non-leader session.
   const held = _acpSessions.get(root);
   if (held && held.attachMode) { dropAcpSession(root); }
-  return getOrCreateAcpSession(root, providerId, model, log, resolvedSessionId);
+  return getOrCreateAcpSession(root, providerId, model, log, resolvedSessionId, fresh);
+}
+
+/** Save the ACP session id, and record it in the CLI ledger when this process's
+ *  session/new produced it (the id differs from the seed it tried to load). */
+function noteAcpSessionId(root: string, providerId: GrokPersistentProviderId, sessionId: string | undefined): void {
+  if (!sessionId) { return; }
+  try { saveSessionId(root, providerId, sessionId); } catch { /* ignore */ }
+  if (!_acpCreatedSeed.has(root)) { return; }
+  const seed = _acpCreatedSeed.get(root) ?? '';
+  if (seed && seed === sessionId) { return; }
+  rememberGrokSession({ id: sessionId, root });
+}
+
+/** Drop old grok session directories this CLI created. Once an hour per workspace
+ *  unless `force` (after a recycle). Never throws and never blocks the turn. */
+function retainGrokSessions(root: string, log: (msg: string) => void, force = false): void {
+  try {
+    const inUse: string[] = [];
+    for (const provider of ['grok-cli', 'grok-tui', 'grok-acp'] as const) {
+      const id = getSessionId(root, provider);
+      if (id) { inUse.push(id); }
+    }
+    const acpId = _acpSessions.get(root)?.sessionId;
+    const tmuxId = _tmuxSessions.get(root)?.sessionId;
+    if (acpId) { inUse.push(acpId); }
+    if (tmuxId) { inUse.push(tmuxId); }
+    const r = pruneGrokSessionsForRoot(root, { force, inUse });
+    if (r.removed > 0) {
+      log(`Grok: removed ${r.removed} old session director${r.removed === 1 ? 'y' : 'ies'}`);
+    }
+  } catch { /* retention never blocks a turn */ }
 }
 
 /**
@@ -2414,6 +2480,7 @@ function backendMemoryUsage(root: string, force: boolean, log?: (msg: string) =>
 async function stopBackend(root: string, id: BackendIdentity, log: (msg: string) => void): Promise<void> {
   const s = _acpSessions.get(root);
   _acpSessions.delete(root);
+  _acpCreatedSeed.delete(root);
   _backendStats.delete(root);
   _lastRss.delete(root);
   const graceMs = grokKillGraceMs();
@@ -2463,6 +2530,7 @@ async function maybeRecycleBackend(root: string, log: (msg: string) => void, opt
     const msg = `♻️ Recycled the grok ${what} (${verdict.reason}; ${turns} turns${mem}) — the session is restored on the next turn`;
     log(msg);
     _emitGrokHook(root, 'Notification', { message: msg, title: 'grok recycled' });
+    retainGrokSessions(root, log, true);
     return true;
   } catch (err) {
     log(`grok recycle: check failed (${(err as Error)?.message ?? err})`);
@@ -2671,6 +2739,7 @@ export function sendGrokAcpPrompt(
   model?: string,
   showOutput?: () => void,
 ): void {
+  retainGrokSessions(root, log);
   try { fs.writeFileSync(stdoutFile, '', 'utf8'); } catch { /* ignore */ }
   try { fs.writeFileSync(exitFile, '', 'utf8'); } catch { /* ignore */ }
   let promptText = '';
@@ -2712,6 +2781,7 @@ export function sendGrokAcpPrompt(
       log(`Grok ACP: startup failed (${(err as Error)?.message ?? err}); stderr="${stderr.slice(0, 200)}" — falling back to headless one-shot`);
       if (cur) { try { cur.close(); } catch { /* ignore */ } }
       _acpSessions.delete(root);
+      _acpCreatedSeed.delete(root);
       if (_cancelRequested.has(root)) { endCancelled('during ACP startup (no headless fallback)'); return; }
       _busyRoots.delete(root);
       // AUTH failure at ACP startup (grok not signed in): the headless fallback
@@ -2728,7 +2798,7 @@ export function sendGrokAcpPrompt(
       return;
     }
     // Persist the session id so a restart can session/load it (resume-on-restart).
-    if (sess.sessionId) { try { saveSessionId(root, providerId, sess.sessionId); } catch { /* ignore */ } }
+    noteAcpSessionId(root, providerId, sess.sessionId);
     if (_cancelRequested.has(root)) { endCancelled('before the prompt was sent'); return; }
     const runTurnSafe = async (s: GrokAcpSession, text: string = promptText): Promise<{ clean: boolean; stopReason: string; error?: string; durationMs?: number; hadActivity?: boolean; turnStderr?: string }> => {
       try { return await s.runTurn(text, sink); }
@@ -2744,9 +2814,9 @@ export function sendGrokAcpPrompt(
       log('Grok leader: attach rejected (poison) — reaping leader, starting a fresh session, retrying once');
       recoverLeaderPoison(root, providerId, log);
       try {
-        sess = await ensureAcpSession(root, providerId, model, log, undefined);
+        sess = await ensureAcpSession(root, providerId, model, log, undefined, true);
         await sess.ensureReady();
-        if (sess.sessionId) { try { saveSessionId(root, providerId, sess.sessionId); } catch { /* ignore */ } }
+        noteAcpSessionId(root, providerId, sess.sessionId);
         res = await runTurnSafe(sess);
       } catch (err) { res = { clean: false, stopReason: 'poison-recover-failed', error: (err as Error)?.message ?? String(err) }; }
     }
@@ -2760,10 +2830,11 @@ export function sendGrokAcpPrompt(
       try { clearSessionId(root, providerId); } catch { /* ignore */ }
       try { _acpSessions.get(root)?.close(); } catch { /* ignore */ }
       _acpSessions.delete(root);
+      _acpCreatedSeed.delete(root);
       try {
-        sess = await ensureAcpSession(root, providerId, model, log, undefined);
+        sess = await ensureAcpSession(root, providerId, model, log, undefined, true);
         await sess.ensureReady();
-        if (sess.sessionId) { try { saveSessionId(root, providerId, sess.sessionId); } catch { /* ignore */ } }
+        noteAcpSessionId(root, providerId, sess.sessionId);
         res = await runTurnSafe(sess);
       } catch (err) { res = { clean: false, stopReason: 'resume-recover-failed', error: (err as Error)?.message ?? String(err) }; }
     }
@@ -2797,7 +2868,7 @@ export function sendGrokAcpPrompt(
       try {
         sess = await ensureAcpSession(root, providerId, model, log, undefined);
         await sess.ensureReady();
-        if (sess.sessionId) { try { saveSessionId(root, providerId, sess.sessionId); } catch { /* ignore */ } }
+        noteAcpSessionId(root, providerId, sess.sessionId);
         if (_cancelRequested.has(root)) { break; }
         log(`Grok ACP: session restored after the interrupt — continuing the task (${resumes}/${MAX_INTERRUPT_RESUMES})`);
         res = await runTurnSafe(sess, grokContinuePrompt(it.kind, it.reason));
@@ -2812,9 +2883,9 @@ export function sendGrokAcpPrompt(
       if (n >= INSTANT_FAIL_HEAL_AT && instantFailHealEnabled()) {
         await healInstantFailure(root, n, res, log);
         try {
-          sess = await ensureAcpSession(root, providerId, model, log, undefined);
+          sess = await ensureAcpSession(root, providerId, model, log, undefined, true);
           await sess.ensureReady();
-          if (sess.sessionId) { try { saveSessionId(root, providerId, sess.sessionId); } catch { /* ignore */ } }
+          noteAcpSessionId(root, providerId, sess.sessionId);
           if (!_cancelRequested.has(root)) {
             log('Grok ACP: retrying the prompt once on the fresh session');
             res = await runTurnSafe(sess);
@@ -2964,7 +3035,7 @@ export async function ensureGrokAcpSteer(
   const sess = await ensureAcpSession(root, providerId, model, log, undefined);
   try { await sess.ensureReady(); }
   catch (err) { log(`Grok ACP: durable-steer ensureReady failed (${(err as Error)?.message ?? err})`); return null; }
-  if (sess.sessionId) { try { saveSessionId(root, providerId, sess.sessionId); } catch { /* ignore */ } }
+  noteAcpSessionId(root, providerId, sess.sessionId);
   const p = sess.steerTracked(text, key, items);
   if (!p) { return null; }
   log(`Grok ACP: durable steer (re)delivered on restart-drain (${text.length} chars) — awaiting completion`);
@@ -3088,6 +3159,7 @@ export function sendGrokTuiPrompt(
   model?: string,
   showOutput?: () => void,
 ): void {
+  retainGrokSessions(root, log);
   // Preferred persistent model: ONE long-lived `grok agent stdio` (ACP). Cleaner
   // than the tmux PTY (no pane-scraping, real steering, unified with grok-cli).
   if (grokAcpEnabled()) {
@@ -3144,13 +3216,17 @@ function sendGrokPersistentHeadless(
   const persistedSid = resolvedSessionId || getSessionId(root, providerId);
   const ownSid = isAttachedRoot(root) ? (persistedSid && fs.existsSync(grokSessionDirFor(path.resolve(root), persistedSid)) ? persistedSid : '') : undefined;
   const hasFolderSession = ownSid !== undefined ? !!ownSid : !!newestGrokSessionDir(path.resolve(root));
-  // Stateless relaunch: grok mints a throwaway id for THIS turn. persist:false means
-  // it never overwrites the STORED session id in session-state.json → the next turn
-  // still resumes the real conversation. This is the per-turn safety net, NOT the
-  // steady state (the steady state is 'resume').
+  // Stateless relaunch: one tracked `--session-id` for THIS turn, not zero flags.
+  // A launch with no session flag makes grok mint an untracked directory; those
+  // piled up and nothing deleted them. persist:false still does not overwrite the
+  // STORED resume id, so the next turn continues the real conversation. The
+  // breather id is in the CLI ledger and retention drops it. This is the per-turn
+  // safety net, NOT the steady state (the steady state is 'continue').
   const runStateless = (): void => {
+    const sid = randomUUID();
+    rememberGrokSession({ id: sid, root });
     sendGrokPrompt(root, promptFilePath, stdoutFile, exitFile, log, {
-      model, showOutput, persist: false, providerId,
+      model, showOutput, persist: false, providerId, throwawaySessionId: sid,
     });
   };
   // The fallback the probe / error-before-first-token path invokes: count ONE
@@ -3286,6 +3362,7 @@ export function closeGrokTuiSession(root: string, _log: (msg: string) => void): 
     if (acp.pid) { try { killProcessTree(acp.pid); } catch { /* ignore */ } }
     try { acp.close(); } catch { /* ignore */ }
     _acpSessions.delete(root);
+    _acpCreatedSeed.delete(root);
   }
   const child = _activeChildren.get(root);
   if (child) {

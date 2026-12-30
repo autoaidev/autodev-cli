@@ -1,6 +1,7 @@
 import { Command } from 'commander';
 import { log } from '../logger';
-import { formatCleanupReport, parseOlderThan, runCleanup } from '../cleanup';
+import { collectInUsePaths, formatCleanupReport, parseOlderThan, runCleanup } from '../cleanup';
+import { formatGrokCleanupReport, runGrokCleanup } from '../providers/grok/sessionRetention';
 
 /**
  * `autodev cleanup` — list (default) or delete stale AutoDev temp directories.
@@ -12,9 +13,9 @@ import { formatCleanupReport, parseOlderThan, runCleanup } from '../cleanup';
 export function cleanupCommand(program: Command): void {
   program
     .command('cleanup')
-    .description('List or delete stale AutoDev temp directories (dry run unless --yes)')
-    .option('--older-than <duration>', 'Only directories at least this old (24h, 30m, 2d, 0s)', '24h')
-    .option('--yes', 'Delete the matching directories')
+    .description('List or delete stale AutoDev temp directories, grok session history, and old grok binaries (dry run unless --yes)')
+    .option('--older-than <duration>', 'Only AutoDev temp directories at least this old (24h, 30m, 2d, 0s)', '24h')
+    .option('--yes', 'Delete the matching temp directories, grok session history, and old grok binaries')
     .action((opts: { olderThan: string; yes?: boolean }) => {
       const olderThanMs = parseOlderThan(opts.olderThan);
       if (olderThanMs === null) {
@@ -23,6 +24,11 @@ export function cleanupCommand(program: Command): void {
       }
       const result = runCleanup({ olderThanMs, yes: opts.yes === true });
       process.stdout.write(formatCleanupReport(result));
-      if (result.errors.length > 0) { process.exitCode = 1; }
+      const grok = runGrokCleanup({
+        yes: opts.yes === true,
+        inUsePaths: process.platform === 'linux' ? collectInUsePaths('/proc') : [],
+      });
+      process.stdout.write(formatGrokCleanupReport(grok));
+      if (result.errors.length > 0 || grok.errors.length > 0) { process.exitCode = 1; }
     });
 }

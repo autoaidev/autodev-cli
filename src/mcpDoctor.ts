@@ -62,6 +62,7 @@ import {
 } from './core/claudeMcpLogs';
 import { isSecretKey, maskSettingValueRaw, redactSecrets, redactUrl } from './core/redactSecrets';
 import { killProcessTree } from './core/killProcessTree';
+import { repairWorkspaceHookRuntimes } from './core/hookRuntime';
 
 /** Bumped only on a breaking change to this module's exports or the report shape. */
 export const MCP_DOCTOR_API = 1;
@@ -1048,6 +1049,23 @@ async function check(ctx: Ctx, opts: DoctorOptions): Promise<DoctorReport> {
   if (ctx.deadlineHit) {
     findings.push({ status: 'warn', reason: 'The check hit its time limit, so some probes were skipped.', fix: 'Run it again, or with a longer --deadline.' });
   }
+  // Hook commands that launch an editor are reported here. The check does not
+  // rewrite settings — `autodev hooks doctor --fix` does that.
+  try {
+    const hooks = repairWorkspaceHookRuntimes(root, { fix: false });
+    const badFiles = hooks.files.filter((f) => f.bad > 0 || (f.unparseable && f.mentionsHooks));
+    if (badFiles.length) {
+      const n = badFiles.reduce((s, f) => s + f.bad, 0);
+      const sample = [...new Set(badFiles.flatMap((f) => f.runtimes))].slice(0, 3).join(', ');
+      findings.push({
+        status: 'warn',
+        reason: n > 0
+          ? `${n} AutoDev hook command(s) run an editor or other non-node program${sample ? ` (${sample})` : ''}. Each tool event can open that app instead of recording the event.`
+          : 'AutoDev hook settings could not be read, so a command that launches an editor may still be in there.',
+        fix: 'Run `autodev hooks doctor --fix` in this workspace.',
+      });
+    }
+  } catch { /* the MCP report still stands */ }
 
   const status = worst([...entries.map((x) => x.status), ...findings.map((f) => f.status)]);
   return scrubDeep({

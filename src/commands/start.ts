@@ -6,7 +6,7 @@ import { AutoDev, LoopStartOptions } from '../sdk';
 import { CLI_VERSION } from '../version';
 import { acquireRootLockWaiting, checkRootLock } from '../core/rootLock';
 import { TODO_TEMPLATE } from './init';
-import { installHooks, areHooksInstalled } from '../hooksManager';
+import { installHooks, areHooksInstalled, repairWorkspaceHooks } from '../hooksManager';
 import { clearUserStopped } from '../core/stopMarker';
 import { attachedPaths, ensureAttachedIgnoreConfirmed, isAttachedRoot, liveSessionBridge, LOOP_ROOT_ENV, resolveTodoPath } from '../core/attachedFolder';
 import { attachedOpencodeConfigContent } from '../core/projectSkills';
@@ -192,6 +192,11 @@ export async function runLoopProcess(cwd: string, opts: LoopProcessOptions, hook
   // value is already honoured by the loop itself.
   // In an attached folder (the user's own project) the default queue is
   // `.autodev/TODO.md`, so a pre-existing user TODO.md is never consumed.
+  // Stale hook commands that run an editor binary are rewritten here, not only
+  // when hooks are (re)installed. A workspace that already has TODO.md never
+  // used to reach installHooks.
+  try { repairWorkspaceHooks(cwd); } catch (e) { log.warn(`Hooks repair skipped: ${(e as Error).message}`); }
+
   const settingsTodo = String(loadSettingsForRoot(cwd).todoPath ?? '');
   const attached = isAttachedRoot(cwd);
   const todoFile = opts.todo ? path.resolve(cwd, opts.todo) : resolveTodoPath(cwd, settingsTodo);
@@ -315,7 +320,10 @@ export async function runLoopProcess(cwd: string, opts: LoopProcessOptions, hook
       fs.mkdirSync(path.dirname(todoFile), { recursive: true });
       fs.writeFileSync(todoFile, TODO_TEMPLATE, 'utf8');
       try {
-        if (!areHooksInstalled('project', cwd)) { installHooks('project', cwd); }
+        if (!areHooksInstalled('project', cwd)) {
+          // installHooks already logs the one-line warning when no node runtime exists.
+          installHooks('project', cwd);
+        }
       } catch (e) {
         // e.g. a .claude/settings.json that does not parse / has comments — it is
         // never overwritten; the loop still runs (without AutoDev's hooks).

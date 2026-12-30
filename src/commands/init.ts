@@ -138,8 +138,10 @@ export function runInit(workspacePath: string | undefined, opts: InitOpts): void
   if (opts.hooks !== false) {
     try {
       if (!areHooksInstalled('project', cwd)) {
-        installHooks('project', cwd);
-        log.success('Installed agent hooks (Claude + Copilot) under .claude/.github/copilot');
+        const installed = installHooks('project', cwd);
+        if (installed.installed) {
+          log.success('Installed agent hooks (Claude + Copilot) under .claude/.github/copilot');
+        }
       } else {
         log.gray('Agent hooks already installed.');
       }

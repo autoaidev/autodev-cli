@@ -42,6 +42,7 @@ export const TESTS = [
   "test/provisionNoGlobalMcp.smoke.mjs",
   "test/deprovisionCleans.smoke.mjs",
   "test/hooksElectronSafe.smoke.mjs",
+  "test/hookRuntime.smoke.mjs",
   "test/claudePermissions.smoke.mjs",
   "test/claudeMcpAllowList.smoke.mjs",
   "test/presenceGuard.smoke.mjs",

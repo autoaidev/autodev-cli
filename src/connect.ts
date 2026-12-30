@@ -511,8 +511,10 @@ export function applyWsUrl(cwd: string, wsUrl: string, opts: BindOpts = {}): voi
 
 function ensureHooksInstalled(cwd: string): void {
   try {
+    // Repair editor/app runtimes even when the hooks already count as installed.
     if (!areHooksInstalled('project', cwd)) {
-      installHooks('project', cwd);
+      const installed = installHooks('project', cwd);
+      if (!installed.installed) { return; }
       log.gray(isAttachedRoot(cwd)
         ? '  hooks installed for the AutoDev loop only (.autodev/claude-settings.json)'
         : '  hooks installed (Claude + Copilot)');

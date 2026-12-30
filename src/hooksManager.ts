@@ -4,6 +4,15 @@ import { updateJsonConfig, readJsonConfig } from './core/jsoncFile';
 import { attachedPaths, isAttachedRoot, LOOP_ROOT_ENV } from './core/attachedFolder';
 import { ensureGitExclude } from './core/projectGitignore';
 import { hookPruneSnippet } from './core/hookEventsPrune';
+import { log } from './logger';
+import {
+  hookCommandRuntime,
+  isUnsafeHookRuntime,
+  NO_SAFE_NODE_WARNING,
+  repairWorkspaceHookRuntimes,
+  resolveSafeNodeBinary,
+  type HookRepairReport,
+} from './core/hookRuntime';
 
 // ---------------------------------------------------------------------------
 // Hooks manager — installs/removes autodev command hooks for both:
@@ -323,88 +332,80 @@ function shellQuotePath(p_: string): string {
   return `"${p_.replace(/\\/g, '/')}"`;
 }
 
-/** Look for a real `node` executable on PATH (absolute path). Returns null if
- *  none is found. Used only when process.execPath is NOT a plain node binary
- *  (i.e. we're running inside an Electron host — see hookNodeBinary). */
-function resolveNodeOnPath(): string | null {
-  const isWin = process.platform === 'win32';
-  const names = isWin ? ['node.exe', 'node.cmd', 'node'] : ['node'];
-  const dirs = (process.env.PATH ?? '').split(isWin ? ';' : ':').filter(Boolean);
-  for (const name of names) {
-    for (const dir of dirs) {
-      const full = path.join(dir, name);
-      try { if (fs.existsSync(full)) { return full; } } catch { /* ignore */ }
-    }
-  }
-  return null;
+/**
+ * What {@link installHooks} tells its caller. `installed: false` with `warning`
+ * means no safe node runtime was found, so nothing was written — an editor or
+ * Electron binary is never baked into a hook command, on any platform.
+ */
+export interface HookInstallResult {
+  installed: boolean;
+  warning?: string;
 }
 
-/** Basename looks like a genuine Node runtime (node / nodejs, optional .exe). */
-function isNodeBasename(exe: string): boolean {
-  return /^node(js)?(\.exe)?$/i.test(path.basename(exe));
+export type { HookRepairReport };
+
+/** Absolute node path to bake into hook commands, or null when none is safe. */
+function hookNodeBinary(): string | null {
+  return resolveSafeNodeBinary();
 }
 
 /**
- * Absolute path to a real Node runtime to bake into a hook command.
- *
- * `process.execPath` is normally the node binary — but when the CLI's
- * hooksManager runs inside an Electron host (the VS Code extension, whose
- * extension host IS Electron), execPath is the `code`/electron binary. Baking
- * THAT into a hook command is the "constantly opens VS Code" bug: Claude/Copilot
- * run the hook command on every tool event, and an Electron binary invoked with a
- * script argument OPENS A VS CODE WINDOW instead of executing the script — it only
- * behaves as node when ELECTRON_RUN_AS_NODE=1 is set. So:
- *   - real node execPath        → use it (an absolute path, always resolvable).
- *   - Electron execPath         → resolve a genuine `node` on PATH (also absolute,
- *                                 so the hook's own minimal PATH is irrelevant).
- * Only if no real node is found do we fall back to execPath, which nodeExec()
- * then forces into node mode via ELECTRON_RUN_AS_NODE=1.
+ * Quoted node invocation for a hook command, or null.
+ * Never an editor / Electron binary, and never `ELECTRON_RUN_AS_NODE` — that
+ * prefix is not a safe fallback (Windows has no `VAR=val cmd` syntax, and a
+ * packaged app can ignore the variable and open a window anyway).
  */
-function hookNodeBinary(): string {
-  const exe = process.execPath;
-  if (isNodeBasename(exe) && !process.versions.electron) { return exe; }
-  return resolveNodeOnPath() ?? exe;
+function nodeExec(): string | null {
+  const bin = hookNodeBinary();
+  if (!bin) { return null; }
+  return shellQuotePath(bin);
 }
 
-/** Use a real Node runtime for hook subprocesses.
- * Copilot hook subprocesses can have a minimal PATH (especially on headless
- * hosts), so we bake an ABSOLUTE node path rather than relying on bare `node`.
- * When only an Electron binary is available (no node on PATH), force it to act
- * as node so the hook never spawns an editor window. */
-function nodeExec(): string {
-  const bin = hookNodeBinary();
-  const quoted = shellQuotePath(bin);
-  // If the only runtime we could bake is the Electron binary itself, it must run
-  // with ELECTRON_RUN_AS_NODE=1 or every hook event opens VS Code.
-  const isElectronFallback = bin === process.execPath && (!!process.versions.electron || !isNodeBasename(bin));
-  if (!isElectronFallback) { return quoted; }
-  // POSIX shells accept a `VAR=val cmd` prefix. On the (rare) Windows case where
-  // node is unresolvable under Electron, emit the bare path — node.exe is almost
-  // always on PATH there, so this branch effectively never runs.
-  return process.platform === 'win32' ? quoted : `ELECTRON_RUN_AS_NODE=1 ${quoted}`;
+function refuseNoNode(): HookInstallResult {
+  log.warn(NO_SAFE_NODE_WARNING);
+  return { installed: false, warning: NO_SAFE_NODE_WARNING };
+}
+
+/**
+ * Rewrite AutoDev hook commands that do not run node, in this workspace's
+ * Claude and Copilot settings. Logs one line when it changes something or
+ * when no node runtime is available. Safe to call on every start.
+ */
+export function repairWorkspaceHooks(workspaceRoot: string): HookRepairReport {
+  const rep = repairWorkspaceHookRuntimes(workspaceRoot);
+  const changed = rep.files.reduce((n, f) => n + f.rewritten + f.removed, 0);
+  if (rep.warning) { log.warn(rep.warning); }
+  else if (changed > 0) {
+    log.warn(`AutoDev hooks: rewrote ${changed} command(s) that did not run node.`);
+  }
+  return rep;
 }
 
 /** Shell command for Claude Code — Claude already includes hook_event_name in
  *  the stdin payload, so we don't need to inject anything. */
-function claudeHookCommand(workspaceRoot: string): string {
+function claudeHookCommand(workspaceRoot: string): string | null {
+  const node = nodeExec();
+  if (!node) { return null; }
   const script  = path.join(hookScriptsDir(workspaceRoot), 'hook-append.mjs');
   const jsonl   = hooksJsonlPath(workspaceRoot);
-  return `${nodeExec()} ${shellQuotePath(script)} ${shellQuotePath(jsonl)}`;
+  return `${node} ${shellQuotePath(script)} ${shellQuotePath(jsonl)}`;
 }
 
 /** Shell command for one Copilot CLI event — Copilot doesn't include the
  *  event name in stdin, so we pass it as an argument. */
-function copilotHookCommand(eventName: string, workspaceRoot: string): string {
+function copilotHookCommand(eventName: string, workspaceRoot: string): string | null {
+  const node = nodeExec();
+  if (!node) { return null; }
   const script  = path.join(hookScriptsDir(workspaceRoot), 'hook-append.mjs');
   const jsonl   = hooksJsonlPath(workspaceRoot);
-  return `${nodeExec()} ${shellQuotePath(script)} ${shellQuotePath(jsonl)} ${JSON.stringify(eventName)} "copilot-cli"`;
+  return `${node} ${shellQuotePath(script)} ${shellQuotePath(jsonl)} ${JSON.stringify(eventName)} "copilot-cli"`;
 }
 
 /** Same command as copilotHookCommand but uses Windows-native path separators
  *  so that PowerShell can execute it without WSL path translation issues.
  *  On Windows, copilot runs "bash" hooks via WSL which cannot resolve h:/...
  *  paths; the "powershell" field runs natively and handles them correctly. */
-function copilotPowershellHookCommand(eventName: string, workspaceRoot: string): string {
+function copilotPowershellHookCommand(eventName: string, workspaceRoot: string): string | null {
   // PowerShell handles forward-slash quoted paths fine — same command string.
   return copilotHookCommand(eventName, workspaceRoot);
 }
@@ -413,7 +414,10 @@ function copilotPowershellHookCommand(eventName: string, workspaceRoot: string):
  *  Writes the payload to a small temp JSON file in .autodev/scripts/ so that
  *  no shell quoting of JSON is required (avoids PowerShell stripping quotes).
  *  `workspaceRoot` controls which workspace's JSONL sink the hook writes to. */
-export function getManualHookCmd(provider: string, hookEvent: string, workspaceRoot: string, sessionName?: string): string {
+export function getManualHookCmd(provider: string, hookEvent: string, workspaceRoot: string, sessionName?: string): string | null {
+  const node = nodeExec();
+  // No safe node: do not emit a command, and do not create a payload file.
+  if (!node) { return null; }
   ensureHookScripts(workspaceRoot);
   const payload = { hook: hookEvent, provider, _session_name: sessionName ?? '' };
   // Write payload to a temp file — avoids any shell quoting of JSON
@@ -423,7 +427,7 @@ export function getManualHookCmd(provider: string, hookEvent: string, workspaceR
   fs.writeFileSync(payloadFile, JSON.stringify(payload), 'utf8');
   const script = path.join(scriptsDir, 'hook-event.mjs');
   const jsonl  = hooksJsonlPath(workspaceRoot);
-  return `${nodeExec()} ${shellQuotePath(script)} ${shellQuotePath(jsonl)} ${shellQuotePath(payloadFile)}`;
+  return `${node} ${shellQuotePath(script)} ${shellQuotePath(jsonl)} ${shellQuotePath(payloadFile)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -462,17 +466,22 @@ function isCurrentClaudeEntry(group: any, workspaceRoot: string): boolean {
   if (!group || group[AUTODEV_MARKER] !== true) return false;
   const cmd = group.hooks?.[0]?.command;
   if (typeof cmd !== 'string') return false;
+  const runtime = hookCommandRuntime(cmd);
+  // Any editor, Electron, app, or other non-node program is stale — not only
+  // a string match against this process's execPath.
+  if (!runtime || isUnsafeHookRuntime(runtime)) return false;
   const expectedSink = hooksJsonlPath(workspaceRoot).replace(/\\/g, '/');
-  const expectedNode = hookNodeBinary().replace(/\\/g, '/');
+  const nodeBin = hookNodeBinary();
+  if (!nodeBin) return false;
+  const expectedNode = nodeBin.replace(/\\/g, '/');
   // Also require the .mjs extension so legacy .js installs are re-migrated.
-  // Match on the resolved node binary (not raw execPath): an entry baked with the
-  // Electron binary is thus seen as stale and re-installed with a real node path.
   return cmd.includes(JSON.stringify(expectedSink))
     && cmd.includes('hook-append.mjs')
     && cmd.includes(expectedNode);
 }
 
 export function areClaudeHooksInstalled(workspaceRoot: string): boolean {
+  repairWorkspaceHooks(workspaceRoot);
   const filePath = claudeSettingsPath(workspaceRoot);
   const raw = readJson(filePath);
   const hooks = raw?.hooks ?? {};
@@ -504,10 +513,11 @@ export function areClaudeHooksInstalled(workspaceRoot: string): boolean {
 }
 
 /** Put AutoDev's hook groups (one per Claude event) into a settings object's `hooks`. */
-function addClaudeHookGroups(cfg: any, workspaceRoot: string): void {
+function addClaudeHookGroups(cfg: any, workspaceRoot: string): boolean {
+  const claudeCmd = claudeHookCommand(workspaceRoot);
+  if (!claudeCmd) { return false; }
   const hooks = cfg.hooks ?? {};
   purgeObsoleteHooks(hooks);
-  const claudeCmd = claudeHookCommand(workspaceRoot);
   for (const ev of CLAUDE_HOOK_EVENTS) {
     const groups = ((hooks[ev] ?? []) as any[]).filter(g => !g[AUTODEV_MARKER]);
     groups.push({
@@ -518,6 +528,7 @@ function addClaudeHookGroups(cfg: any, workspaceRoot: string): void {
     hooks[ev] = groups;
   }
   cfg.hooks = hooks;
+  return true;
 }
 
 /** Remove AutoDev's hook groups from a settings object. Returns false when there were none. */
@@ -534,13 +545,17 @@ function removeClaudeHookGroups(cfg: any): boolean {
   return had;
 }
 
-export function installClaudeHooks(workspaceRoot: string): void {
+export function installClaudeHooks(workspaceRoot: string): HookInstallResult {
   // Attached folder: never the tracked .claude/settings.json (whoever calls).
-  if (isAttachedRoot(workspaceRoot)) { installAttachedHooks(workspaceRoot); return; }
+  if (isAttachedRoot(workspaceRoot)) { return installAttachedHooks(workspaceRoot); }
+  if (!claudeHookCommand(workspaceRoot)) { return refuseNoNode(); }
   ensureHookScripts(workspaceRoot);
   // JSONC-aware; refuses (throws ConfigParseError) an unparseable settings.json
   // instead of replacing it with just our hooks.
-  updateJsonConfig(claudeSettingsPath(workspaceRoot), (cfg) => { addClaudeHookGroups(cfg, workspaceRoot); }, { trailingNewline: false, warnRoot: workspaceRoot });
+  updateJsonConfig(claudeSettingsPath(workspaceRoot), (cfg) => {
+    if (!addClaudeHookGroups(cfg, workspaceRoot)) { return false; }
+  }, { trailingNewline: false, warnRoot: workspaceRoot });
+  return { installed: true };
 }
 
 export function uninstallClaudeHooks(workspaceRoot: string): void {
@@ -585,8 +600,12 @@ function isAutodevCopilotEntry(entry: any): boolean {
 function isCurrentCopilotEntry(entry: any, workspaceRoot: string): boolean {
   if (!isAutodevCopilotEntry(entry)) return false;
   const expectedSink = hooksJsonlPath(workspaceRoot).replace(/\\/g, '/');
-  const expectedNode = hookNodeBinary().replace(/\\/g, '/');
+  const nodeBin = hookNodeBinary();
+  if (!nodeBin) return false;
+  const expectedNode = nodeBin.replace(/\\/g, '/');
   const cmd = entry?.bash ?? entry?.powershell ?? '';
+  const runtime = typeof cmd === 'string' ? hookCommandRuntime(cmd) : null;
+  if (!runtime || isUnsafeHookRuntime(runtime)) return false;
   // Also require the .mjs extension so legacy .js installs are re-migrated.
   // Also require the powershell field (added in v1.0.218) so Windows installs
   // without it are treated as stale and re-installed with both fields.
@@ -598,6 +617,7 @@ function isCurrentCopilotEntry(entry: any, workspaceRoot: string): boolean {
 }
 
 export function areCopilotHooksInstalled(workspaceRoot: string): boolean {
+  repairWorkspaceHooks(workspaceRoot);
   const filePath = copilotSettingsPath(workspaceRoot);
   const raw = readJson(filePath);
   const hooks = raw?.hooks ?? {};
@@ -612,22 +632,26 @@ export function areCopilotHooksInstalled(workspaceRoot: string): boolean {
 }
 
 /** Put AutoDev's Copilot hook entries into a settings object's `hooks`. */
-function addCopilotHookEntries(cfg: any, workspaceRoot: string): void {
+function addCopilotHookEntries(cfg: any, workspaceRoot: string): boolean {
   const hooks = cfg.hooks ?? {};
   for (const ev of COPILOT_HOOK_EVENTS) {
+    const bash = copilotHookCommand(ev, workspaceRoot);
+    const powershell = copilotPowershellHookCommand(ev, workspaceRoot);
+    if (!bash || !powershell) { return false; }
     const existing = ((hooks[ev] ?? []) as any[]).filter(e => !isAutodevCopilotEntry(e));
     existing.push({
       type: 'command',
       // bash: used by copilot on Linux/macOS (and by Git Bash on Windows)
-      bash: copilotHookCommand(ev, workspaceRoot),
+      bash,
       // powershell: used by copilot on Windows — WSL bash cannot resolve
       // Windows drive-letter paths (h:/...) so we supply a native PS command.
-      powershell: copilotPowershellHookCommand(ev, workspaceRoot),
+      powershell,
       timeoutSec: 30,
     });
     hooks[ev] = existing;
   }
   cfg.hooks = hooks;
+  return true;
 }
 
 function removeCopilotHookEntries(cfg: any): boolean {
@@ -644,11 +668,15 @@ function removeCopilotHookEntries(cfg: any): boolean {
   return had;
 }
 
-export function installCopilotHooks(workspaceRoot: string): void {
+export function installCopilotHooks(workspaceRoot: string): HookInstallResult {
   // Attached folder: never the tracked .github/copilot/settings.json.
-  if (isAttachedRoot(workspaceRoot)) { installAttachedHooks(workspaceRoot, { copilot: true }); return; }
+  if (isAttachedRoot(workspaceRoot)) { return installAttachedHooks(workspaceRoot, { copilot: true }); }
+  if (!copilotHookCommand('sessionStart', workspaceRoot)) { return refuseNoNode(); }
   ensureHookScripts(workspaceRoot);
-  updateJsonConfig(copilotSettingsPath(workspaceRoot), (cfg) => { addCopilotHookEntries(cfg, workspaceRoot); }, { trailingNewline: false, warnRoot: workspaceRoot });
+  updateJsonConfig(copilotSettingsPath(workspaceRoot), (cfg) => {
+    if (!addCopilotHookEntries(cfg, workspaceRoot)) { return false; }
+  }, { trailingNewline: false, warnRoot: workspaceRoot });
+  return { installed: true };
 }
 
 export function uninstallCopilotHooks(workspaceRoot: string): void {
@@ -675,12 +703,17 @@ export function uninstallCopilotHooks(workspaceRoot: string): void {
 
 const COPILOT_LOCAL_SETTINGS_REL = '.github/copilot/settings.local.json';
 
-export function installAttachedHooks(workspaceRoot: string, opts: { copilot?: boolean } = {}): void {
+export function installAttachedHooks(workspaceRoot: string, opts: { copilot?: boolean } = {}): HookInstallResult {
+  if (!claudeHookCommand(workspaceRoot)) { return refuseNoNode(); }
   ensureHookScripts(workspaceRoot);
-  updateJsonConfig(attachedPaths(workspaceRoot).claudeSettings, (cfg) => { addClaudeHookGroups(cfg, workspaceRoot); }, { secure: true });
+  updateJsonConfig(attachedPaths(workspaceRoot).claudeSettings, (cfg) => {
+    if (!addClaudeHookGroups(cfg, workspaceRoot)) { return false; }
+  }, { secure: true });
   if (opts.copilot) {
     ensureGitExclude(workspaceRoot, [COPILOT_LOCAL_SETTINGS_REL]);
-    updateJsonConfig(path.join(workspaceRoot, COPILOT_LOCAL_SETTINGS_REL), (cfg) => { addCopilotHookEntries(cfg, workspaceRoot); }, { trailingNewline: false });
+    updateJsonConfig(path.join(workspaceRoot, COPILOT_LOCAL_SETTINGS_REL), (cfg) => {
+      if (!addCopilotHookEntries(cfg, workspaceRoot)) { return false; }
+    }, { trailingNewline: false });
   }
   // Clean up a previous (pre-low-footprint) install in the tracked files.
   for (const [file, remove] of [
@@ -690,9 +723,11 @@ export function installAttachedHooks(workspaceRoot: string, opts: { copilot?: bo
     if (!fs.existsSync(file)) { continue; }
     try { updateJsonConfig(file, (cfg) => (remove(cfg) ? undefined : false), { trailingNewline: false }); } catch { /* leave it */ }
   }
+  return { installed: true };
 }
 
 export function areAttachedHooksInstalled(workspaceRoot: string, opts: { copilot?: boolean } = {}): boolean {
+  repairWorkspaceHooks(workspaceRoot);
   const raw = readJson(attachedPaths(workspaceRoot).claudeSettings);
   const groups = CLAUDE_HOOK_EVENTS.flatMap(ev => ((raw?.hooks?.[ev] ?? []) as any[]).filter(g => g[AUTODEV_MARKER] === true));
   if (groups.length === 0 || !groups.every(g => isCurrentClaudeEntry(g, workspaceRoot))) { return false; }
@@ -712,12 +747,13 @@ export function areAttachedHooksInstalled(workspaceRoot: string, opts: { copilot
 // the user doesn't have to think about which provider they're running.
 // ---------------------------------------------------------------------------
 
-export function installHooks(scope: 'project' | 'global', workspaceRoot: string): void {
+export function installHooks(scope: 'project' | 'global', workspaceRoot: string): HookInstallResult {
   // Scope arg kept for backwards compatibility — always project now.
   void scope;
-  if (isAttachedRoot(workspaceRoot)) { installAttachedHooks(workspaceRoot); return; }
-  installClaudeHooks(workspaceRoot);
-  installCopilotHooks(workspaceRoot);
+  if (isAttachedRoot(workspaceRoot)) { return installAttachedHooks(workspaceRoot); }
+  const claude = installClaudeHooks(workspaceRoot);
+  if (!claude.installed) { return claude; }
+  return installCopilotHooks(workspaceRoot);
 }
 
 export function uninstallHooks(scope: 'project' | 'global', workspaceRoot: string): void {

@@ -416,8 +416,8 @@ without the marker is refused.
 ### Set by the CLI for child processes
 
 - `AUTODEV_EXIT_WITH_PARENT=1` for each `office` loop
-- `ELECTRON_RUN_AS_NODE=1` on hook commands and the grok keepalive (so they work when the
-  CLI runs inside Electron)
+- `ELECTRON_RUN_AS_NODE=1` on the grok keepalive (so it stays a Node process when the
+  CLI runs inside Electron). Hook commands do **not** use it — see [Hook runtimes](#hook-runtimes)
 - `MCP_TIMEOUT` / `GROK_MCP_STARTUP_TIMEOUT_SECS` from `mcpStartupTimeoutSec`
 - `OPENCODE_CONFIG=<workspace>/.autodev/opencode-acp.json` for opencode ACP
 - `COPILOT_GITHUB_TOKEN` (and `GH_TOKEN` if unset) from `copilotGithubToken`
@@ -481,9 +481,41 @@ The workspace also gets provider files that AutoDev manages: `.mcp.json`,
    `--session-name` flags. `resumeSession` is left out (unless the legacy file had it),
    so the loop's default applies.
 4. Claude hooks in `.claude/settings.json` and Copilot hooks in
-   `.github/copilot/settings.json` (unless `--no-hooks`).
+   `.github/copilot/settings.json` (unless `--no-hooks`). The command runs
+   Node.js. If no Node.js runtime can be found, the hooks are not written.
 5. Missing `.gitignore` entries (below).
 6. With `--ide`: the VS Code extension and the IDE launch.
+
+## Hook runtimes
+
+Claude and Copilot run each hook command on every tool event. The command has
+to be a real `node` / `nodejs` binary (absolute path). AutoDev never writes an
+editor or Electron binary there — VS Code (`code`, `code-insiders`, `Code.exe`,
+`Code - Insiders`, `/usr/share/code/code`, `….app/Contents/MacOS/Electron`),
+Cursor, Windsurf, VSCodium, the AutoDev desktop app, or `electron`.
+
+`ELECTRON_RUN_AS_NODE=1` is not used for hooks. Windows shells have no
+`VAR=val cmd` prefix, so a fallback used to launch the editor on every event,
+and a packaged app can ignore that variable anyway. When no Node.js runtime is
+on `PATH` (and the current process is not itself node), hooks are not installed
+and a one-line warning is returned to the caller.
+
+On `autodev connect`, `autodev start`, the task loop, an attached folder, an
+office spawn, and `autodev status`, AutoDev rewrites only its own commands
+(the ones that run `hook-append.mjs` or `hook-event.mjs`) in:
+
+- `.claude/settings.json` and `.claude/settings.local.json`
+- `.github/copilot/settings.json` and `.github/copilot/settings.local.json`
+- `.autodev/claude-settings.json` (the loop's settings in an attached folder)
+
+in place, to a real node path. Other hooks and other keys are left alone. The
+original file is copied once to `<file>.autodev-hooks.bak` before the first
+rewrite. A file that is not valid JSON is never written. If no node runtime
+exists, those AutoDev commands are removed instead of being pointed at an app.
+
+`autodev hooks doctor [path...]` lists workspaces that still have a bad runtime.
+`autodev hooks doctor --fix` performs the same rewrite. `autodev mcp doctor`
+reports the same problem and points at that command.
 
 ## `.gitignore` entries
 

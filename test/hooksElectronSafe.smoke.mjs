@@ -56,12 +56,12 @@ ok('simulated Electron host: hook is forced into node mode / uses a real node', 
     installHooks('project', root);
     const cmd = claudeHookCmd(root);
 
-    // The fake electron binary must NOT be invoked as a plain editor: either the
-    // command resolved a real `node` (so it doesn't contain the code path), or it
-    // forced ELECTRON_RUN_AS_NODE=1 before the code path.
-    const usesFakeCode = cmd.includes('/usr/share/code/code');
-    assert.ok(!usesFakeCode || cmd.includes('ELECTRON_RUN_AS_NODE=1'),
-      `electron binary must run as node, got: ${cmd}`);
+    // The fake electron binary must not appear at all. ELECTRON_RUN_AS_NODE is
+    // not a safe fallback (Windows has no VAR=val prefix; packaged apps can
+    // ignore the variable), so the command uses a real node from PATH.
+    assert.ok(!cmd.includes('/usr/share/code/code'), `must not bake the editor binary, got: ${cmd}`);
+    assert.ok(!cmd.includes('ELECTRON_RUN_AS_NODE'), `must not use the electron fallback, got: ${cmd}`);
+    assert.ok(/node/.test(cmd), `must name a node runtime, got: ${cmd}`);
   } finally {
     Object.defineProperty(process, 'execPath', { value: savedExec, configurable: true, writable: true });
     if (savedElectron === undefined) { delete process.versions.electron; }

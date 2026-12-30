@@ -23,6 +23,7 @@ Node.js 22.12 or newer is required. What each runner does, every settings key, M
 - [`autodev config get`](#autodev-config-get)
 - [`autodev hooks`](#autodev-hooks)
 - [`autodev hooks prune`](#autodev-hooks-prune)
+- [`autodev hooks doctor`](#autodev-hooks-doctor)
 - [`autodev status`](#autodev-status)
 - [`autodev sessions`](#autodev-sessions)
 - [`autodev session-show`](#autodev-session-show)
@@ -118,7 +119,7 @@ AutoAIDev — autonomous AI task loop with optional IDE launcher and pixel-offic
 | `connect [options] [path]` | Bind this workspace to a pixel-office WebSocket endpoint |
 | `tail-output [options] [path]` | Print the agent CLI's most recent stdout (final message) |
 | `config [options] [path]` | Read or write workspace configuration (.autodev/settings.json) |
-| `hooks` | Hook event log maintenance (.autodev/hooks-events*.jsonl) |
+| `hooks` | Hook event log and hook-command runtime (.autodev/hooks-events*.jsonl, Claude and Copilot settings) |
 | `status [options] [path]` | Show TODO.md task summary for a workspace |
 | `sessions [options] [path]` | List existing AI sessions for a workspace (id, name, last updated) |
 | `session-show [options] <id>` | Print a session transcript as a normalized message array (--json) |
@@ -336,7 +337,7 @@ Get a config value (secrets masked unless --reveal)
 autodev hooks [options] [command]
 ```
 
-Hook event log maintenance (.autodev/hooks-events*.jsonl)
+Hook event log and hook-command runtime (.autodev/hooks-events*.jsonl, Claude and Copilot settings)
 
 ### Options
 
@@ -349,6 +350,7 @@ Hook event log maintenance (.autodev/hooks-events*.jsonl)
 | Command | Description |
 |---|---|
 | `prune [options] [path]` | Prune hooks-events*.jsonl in the workspace and ~/.autodev to the configured cap now |
+| `doctor [options] [paths...]` | List AutoDev hook commands that do not run node (an editor, Electron, or other app binary). --fix rewrites only those commands to node, or removes them when no node runtime exists. Other hooks, other keys, and unparseable files are left as they are |
 | `help [command]` | display help for command |
 
 ## autodev hooks prune
@@ -365,6 +367,21 @@ Prune hooks-events*.jsonl in the workspace and ~/.autodev to the configured cap 
 |---|---|
 | `--max-mb <n>` | Use this cap (MB) instead of the configured one |
 | `--no-global` | Skip ~/.autodev/hooks-events*.jsonl |
+| `-h, --help` | display help for command |
+
+## autodev hooks doctor
+
+```
+autodev hooks doctor [options] [paths...]
+```
+
+List AutoDev hook commands that do not run node (an editor, Electron, or other app binary). --fix rewrites only those commands to node, or removes them when no node runtime exists. Other hooks, other keys, and unparseable files are left as they are
+
+### Options
+
+| Flag | Description |
+|---|---|
+| `--fix` | Rewrite or remove the bad AutoDev hook commands |
 | `-h, --help` | display help for command |
 
 ## autodev status

@@ -6,6 +6,7 @@ import { parseTodo, countRemaining, Task } from '../todo';
 import { loadSettingsForRoot } from '../core/settingsLoader';
 import { resolveTodoPath } from '../core/attachedFolder';
 import { readWarnings } from '../core/warnings';
+import { repairWorkspaceHooks } from '../hooksManager';
 
 export function statusCommand(program: Command): void {
   program
@@ -14,6 +15,8 @@ export function statusCommand(program: Command): void {
     .option('--all', 'Also list completed tasks')
     .action((workspacePath: string | undefined, opts: { all: boolean }) => {
       const cwd      = workspacePath ? path.resolve(workspacePath) : process.cwd();
+      // Status is a workspace touch: repair hook commands that would launch an editor.
+      try { repairWorkspaceHooks(cwd); } catch (e) { log.warn(`Hooks repair skipped: ${(e as Error).message}`); }
       const settings = loadSettingsForRoot(cwd);
       const todoFile = resolveTodoPath(cwd, settings.todoPath);
 

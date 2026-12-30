@@ -59,7 +59,7 @@ import { applySkillsToSoul } from './connect';
 import { isAttachedRoot, resolveTodoPath, autodevNotesDir } from './core/attachedFolder';
 import { updateJsonConfig } from './core/jsoncFile';
 import { attachedFolderReminder } from './messageBuilder';
-import { areAttachedHooksInstalled, installAttachedHooks } from './hooksManager';
+import { areAttachedHooksInstalled, installAttachedHooks, repairWorkspaceHooks } from './hooksManager';
 import { decideProfileInclusion, loadProfileTurns, saveProfileTurns, resetProfileTurns, DEFAULT_PROFILE_EVERY_N } from './core/profileCadence';
 import { ConfigManager } from './configManager';
 import { createAgentBackup, uploadAgentBackup, downloadAgentBackup, restoreAgentBackup, isTrustedDownloadUrl } from './agentBackup';
@@ -1112,12 +1112,25 @@ export class TaskLoopRunner implements LoopControl {
     // Attached folder (the user's own project): always (re)write the loop's
     // per-process provider config under .autodev/ — the provider args point at
     // it — and install hooks for the loop only (copilot ones only when this loop
-    // runs copilot). Nothing outside .autodev/ is written for this.
+    // runs copilot). That install does not add AutoDev hooks to tracked settings.
     const attached = isAttachedRoot(root);
+    // Every loop start repairs AutoDev hook commands that do not run node,
+    // including tracked Claude and Copilot settings. An older build may have
+    // pointed those at an editor binary, and a workspace that already has
+    // hooks never reinstalls them.
+    try {
+      const repaired = repairWorkspaceHooks(root);
+      if (repaired.warning) { callbacks.log(`⚠️ ${repaired.warning}`); }
+    } catch (err) {
+      callbacks.log(`⚠️ hook repair failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
     if (attached) {
       try {
         const copilot = String(settings.provider).startsWith('copilot');
-        if (settings.hooksEnabled && !areAttachedHooksInstalled(root, { copilot })) { installAttachedHooks(root, { copilot }); }
+        if (settings.hooksEnabled && !areAttachedHooksInstalled(root, { copilot })) {
+          const installed = installAttachedHooks(root, { copilot });
+          if (!installed.installed && installed.warning) { callbacks.log(`⚠️ ${installed.warning}`); }
+        }
       } catch (err) {
         callbacks.log(`⚠️ attached-folder hooks not installed: ${err instanceof Error ? err.message : String(err)}`);
       }

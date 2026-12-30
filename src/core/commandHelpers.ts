@@ -36,6 +36,8 @@ export function withExitFile(cmd: string, exitFile: string): string {
 export function wrapWithSyntheticHooks(cmd: string, provider: string, workspaceRoot: string, sessionName: string): string {
   const pre  = getManualHookCmd(provider, 'SessionStart', workspaceRoot, sessionName);
   const post = getManualHookCmd(provider, 'SessionEnd',   workspaceRoot, sessionName);
+  // No safe node runtime: skip the synthetic hooks rather than launch an editor.
+  if (!pre || !post) { return cmd; }
   if (os.platform() === 'win32') {
     return `${pre}; ${cmd}; ${post}`;
   }

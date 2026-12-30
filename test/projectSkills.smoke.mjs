@@ -394,6 +394,18 @@ await ok('report sends loaded slugs, failure reasons, and via — never a body',
   await ConfigManager.reportProjectSkills(d2, { skills: ['alpha'], failed: [], via: 'claude-skills' }, () => {});
   await new Promise((r) => srv2.close(r));
   assert.equal(body, '', 'no key means no report');
+
+  const srv3 = http.createServer((req, res) => { req.resume(); req.on('end', () => { res.statusCode = 500; res.end('{}'); }); });
+  await new Promise((r) => srv3.listen(0, '127.0.0.1', r));
+  const d3 = dir('rep500');
+  write(path.join(d3, '.autodev', 'settings.json'), JSON.stringify({
+    wsUrl: `ws://127.0.0.1:${srv3.address().port}/ws?token=agt_skill_report&endpoint=a`,
+  }));
+  const logs3 = [];
+  await ConfigManager.reportProjectSkills(d3, { skills: ['alpha'], failed: [], via: 'claude-skills' }, (m) => logs3.push(m));
+  await new Promise((r) => srv3.close(r));
+  assert.ok(logs3.some((m) => m.includes('not accepted (HTTP 500)')), logs3.join('|'));
+  assert.equal(logs3.some((m) => m.includes('reported 1 loaded')), false);
 });
 
 await ok('first-turn wait resolves on the frame and otherwise times out', async () => {

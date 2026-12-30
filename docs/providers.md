@@ -106,8 +106,11 @@ On reconnect the files already on disk stay; the next frame replaces the whole
 pushed set. A manifest at `.autodev/synced-skills.json` lists the slugs that
 push owns, so a skill you created yourself is never overwritten or deleted.
 Slugs must match `^[a-z0-9][a-z0-9-]*$`. A skill that is not loaded is reported
-with a reason: `invalid slug`, `too big` (description, body, count, or total),
-`write error`, or `user skill exists`.
+with a reason: `invalid slug`, `slug too long`, `duplicate slug`, `not an object`,
+`description not a string`, `body not a string`, `path escapes workspace`,
+`too big: description` / `body` / `count` / `total`, `write error` (with a short
+cause such as `permission denied`), or `user skill exists`. A previously pushed
+skill whose file could not be removed is also listed, with its `write error`.
 
 What "loaded" means:
 

@@ -933,13 +933,21 @@ export class ConfigManager {
 
       const f = (globalThis as unknown as { fetch?: typeof fetch }).fetch;
       if (! f) { return; }
-      await f(`${origin}/api/agent-skill-report`, {
+      const res = await f(`${origin}/api/agent-skill-report`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
         body: JSON.stringify({ skills, failed, ...(via ? { via } : {}) }),
       });
+      // The office shows "not loaded yet" until a report lands, so say when it
+      // did not. The next skill_update (every reconnect) reports again.
+      if (! res.ok) {
+        log?.(`Skills: report not accepted (HTTP ${res.status}); the office will show these skills as not loaded yet`);
+        return;
+      }
       log?.(`Skills: reported ${skills.length} loaded, ${failed.length} failed`);
-    } catch { /* best-effort */ }
+    } catch {
+      log?.('Skills: report could not be sent; the office will show these skills as not loaded yet');
+    }
   }
 
   /**

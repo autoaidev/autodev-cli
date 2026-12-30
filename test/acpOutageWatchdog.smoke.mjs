@@ -70,6 +70,20 @@ function watchdogFail(root, t, hook = {}) {
 await ok('the real xAI 503 line is an outage, on its own and as a stderr line', async () => {
   assert.ok(O.isProviderOutageText(XAI_503));
   assert.strictEqual(O.stderrOutageLine(`DEBUG sending request\n${XAI_503}\nDEBUG retrying in 2s`), XAI_503);
+  // Only lines that name the model API: a tool or sub-process hitting a 5xx site is not an outage.
+  for (const l of ['ERROR responses API error status=500 Internal Server Error', 'ERROR AI_APICallError: Service Unavailable', 'ERROR service=llm providerID=anthropic error=Overloaded']) {
+    assert.strictEqual(O.stderrOutageLine(l), l, l);
+  }
+  for (const l of [
+    'ERROR tool web_fetch failed: GET https://example.com/health -> 503 Service Unavailable',
+    'WARN bash: curl: (22) The requested URL returned error: 502 Bad Gateway',
+    'npm ERR! 503 Service Unavailable - GET https://registry.npmjs.org/x',
+    'docker: Error response from daemon: Service Unavailable',
+    'INFO nginx: no healthy upstream',
+    'ERROR responses API error status=429 Too Many Requests',
+  ]) {
+    assert.strictEqual(O.stderrOutageLine(l), '', `not a model-API outage: ${l}`);
+  }
   for (const s of ['', NOISE, 'Not signed in. To authenticate without a browser, run: grok login --device-code', `${XAI_503}\n401 Unauthorized: invalid api key`]) {
     assert.strictEqual(O.stderrOutageLine(s), '', `no outage line: ${JSON.stringify(s)}`);
   }
@@ -81,6 +95,7 @@ await ok('a failed turn gets the outage line from its own stderr; otherwise its 
   assert.ok(O.isProviderOutageText(err));
   assert.strictEqual(A.acpErrorWithStderrOutage({ clean: false, stopReason: 'timeout', error: WATCHDOG, turnStderr: NOISE }), WATCHDOG);
   assert.strictEqual(A.acpErrorWithStderrOutage({ clean: false, stopReason: 'timeout', error: WATCHDOG }), WATCHDOG);
+  assert.strictEqual(A.acpErrorWithStderrOutage({ clean: false, stopReason: 'unknown', turnStderr: XAI_503 }), `provider error on stderr: ${XAI_503}`, 'no "turn ended" twice in the stdout line');
   const already = 'API error (status 503 Service Unavailable)';
   assert.strictEqual(A.acpErrorWithStderrOutage({ clean: false, stopReason: 'error', error: already, turnStderr: XAI_503 }), already, 'not said twice');
   const p = A.acpStopFailurePayload({ clean: false, stopReason: 'timeout', error: WATCHDOG }, `old\n${XAI_503}`, false, '');

@@ -80,14 +80,19 @@ const STDERR_OUTAGE_MARKERS: ReadonlyArray<RegExp> = [
   /the model did not respond/i,
   /\boverloaded(?:_error)?\b/i,
   /bad gateway|gateway time-?out|no healthy upstream/i,
-  /\b(?:api|responses|completions?|messages|model|inference)\b[^\n]{0,40}\b(?:status|http)\b[\s=:(]{0,3}5(?:0[0-9]|29)\b/i,
+  /\b(?:status|http)\b[\s=:(]{0,3}5(?:0[0-9]|29)\b/i,
 ];
+/** A stderr line must name the model API to count (`AI_APICallError` and `api_error` too). */
+const STDERR_MODEL_API = /\b(?:api|responses|completions?|chat|messages|model|inference|llm|provider)\b|apicallerror|\bapi_?error\b/i;
+/** Lines about an MCP server, a tool or a sub-process the agent ran never count. */
+const STDERR_NOT_MODEL = /\bmcp\b|\btool(?:s|_call)?\b|\bweb[_ -]?(?:fetch|search)\b|\bcurl\b|\bnpm\b|\bdocker\b/i;
 
 /**
  * The newest stderr line that says the provider's model API is unavailable
- * (≤300 chars, whitespace folded), or '' when there is none. Lines that mention
- * MCP are skipped, and so is the whole text when it shows a sign-in failure.
- * Only ever consulted for a turn that already FAILED.
+ * (≤300 chars, whitespace folded), or '' when there is none. The line must name
+ * the model API; lines about MCP, a tool or a sub-process (a fetched site that
+ * answers 503, curl, npm, docker) are skipped, and so is the whole text when it
+ * shows a sign-in failure. Only ever consulted for a turn that already FAILED.
  */
 export function stderrOutageLine(text: string | null | undefined): string {
   const s = String(text ?? '');
@@ -95,7 +100,7 @@ export function stderrOutageLine(text: string | null | undefined): string {
   const lines = s.split(/\r?\n/);
   for (let i = lines.length - 1; i >= 0; i--) {
     const l = lines[i];
-    if (/\bmcp\b/i.test(l)) { continue; }
+    if (STDERR_NOT_MODEL.test(l) || !STDERR_MODEL_API.test(l)) { continue; }
     if (STDERR_OUTAGE_MARKERS.some((re) => re.test(l))) { return l.replace(/\s+/g, ' ').trim().slice(0, 300); }
   }
   return '';

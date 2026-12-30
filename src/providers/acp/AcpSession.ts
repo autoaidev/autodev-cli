@@ -171,9 +171,9 @@ export function acpStopFailurePayload(res: AcpTurnResult, stderrTail: string, si
 export function acpErrorWithStderrOutage(res: AcpTurnResult): string | undefined {
   const line = stderrOutageLine(res.turnStderr);
   if (!line) { return res.error; }
-  const base = res.error || `turn ended ${res.stopReason}`;
-  if (isProviderOutageText(base)) { return res.error; }
-  return `${base} — provider error on stderr: ${line}`;
+  if (res.error && isProviderOutageText(res.error)) { return res.error; }
+  // No error text: the provider's stdout line already says "turn ended <reason>".
+  return res.error ? `${res.error} — provider error on stderr: ${line}` : `provider error on stderr: ${line}`;
 }
 
 /** A decoded session/update notification (pure; unit-tested). */

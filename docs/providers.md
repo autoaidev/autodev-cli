@@ -97,6 +97,47 @@ to `## Failed` with reason `provider_unavailable`. Outage waits do not spend
 outages. A task failed this way can be put back on the queue within 24 hours once the
 provider is back.
 
+## Skills
+
+A remote `skill_update` frame is the full set of skills assigned to this agent
+(`{ name, description, body }` each). The loop writes that set before it starts
+the provider for the first turn, and applies a later frame without restarting.
+On reconnect the files already on disk stay; the next frame replaces the whole
+pushed set. A manifest at `.autodev/synced-skills.json` lists the slugs that
+push owns, so a skill you created yourself is never overwritten or deleted.
+Slugs must match `^[a-z0-9][a-z0-9-]*$`. A skill that is not loaded is reported
+with a reason: `invalid slug`, `slug too long`, `duplicate slug`, `not an object`,
+`description not a string`, `body not a string`, `path escapes workspace`,
+`too big: description` / `body` / `count` / `total`, `write error` (with a short
+cause such as `permission denied`), or `user skill exists`. A previously pushed
+skill whose file could not be removed is also listed, with its `write error`.
+
+What "loaded" means:
+
+| Runner | Normal workspace | Attached folder (your own project) |
+|---|---|---|
+| Claude Code (`claude-cli`, `claude-tui`) | `.claude/skills/<slug>/SKILL.md`. Claude reads this at session start and again each run. | `.autodev/claude/.claude/skills/<slug>/SKILL.md`, passed with `--add-dir .autodev/claude`. The repo's `.claude/skills` is not written. |
+| Grok (`grok-acp`, `grok-cli`, `grok-tui`) | Same `.claude/skills` tree. Grok skips project skills until the folder is trusted. The loop records that trust in the file Grok reads (`$GROK_HOME/trusted_folders.toml` when `GROK_HOME` is set, otherwise `~/.grok/trusted_folders.toml`) before the persistent agent, the headless command, and the terminal session start. Grok matches the description and reads the body when the task fits. | Not written into `.claude/skills` or `.grok/skills`, and the loop does not change your Grok trust settings. Bodies go to `.autodev/SKILLS.md`. The per-turn reminder names them and tells the model to read that file. |
+| OpenCode (`opencode-cli`, `opencode-sdk`) | `.claude/skills/<slug>/SKILL.md`. OpenCode also scans `.agents/skills` and shows each description to the model, which loads the body with the skill tool. | The repo skill directories are not written. The loop adds `.autodev/claude/.claude/skills` to `skills.paths` in the private OpenCode config and in `OPENCODE_CONFIG_CONTENT` (merged last, so a project `skills.paths` cannot drop it). The list keeps the paths OpenCode would already load: the global config, then project config from the git root down to this directory (`opencode.json`, `opencode.jsonc`, and `.opencode/opencode.json` / `.jsonc`). It also writes `.autodev/SKILLS.md`. |
+| Copilot (`copilot-cli`, `copilot-sdk`) | `.claude/skills/<slug>/SKILL.md`. Copilot also discovers `.github/skills` and `.agents/skills`. | The repo skill directories are not written. Bodies go to `.autodev/SKILLS.md` (named by the per-turn reminder). A per-turn `copilot` command also gets `--add-dir .autodev/copilot-skills`, whose `.github/skills` mirror is the same set. The in-process Copilot session has no `--add-dir` and uses the reminder. |
+| Anything else | Does not scan `SKILL.md`. Bodies are folded into a managed `## Skills` block in `AGENTS.md`. | Same block, in `.autodev/SKILLS.md` instead of `AGENTS.md`. |
+
+The first turn waits for the connect-time frame when skill updates are enabled
+(up to 10 seconds), and for a short burst (2 seconds) when they are not, so a
+frame that enables them still lands before the provider starts. After that the
+turn proceeds with whatever is already on disk. A frame that arrives while
+skill updates are off is kept and applied if they are turned on.
+
+The loop reports the result to `POST /api/agent-skill-report`:
+
+```json
+{ "skills": ["loaded-slug"], "failed": [{ "name": "bad slug", "reason": "invalid slug" }], "via": "grok-skills" }
+```
+
+`skills` is exactly what loaded. `failed` is everything that did not, with a
+reason. `via` is the row above (`claude-skills`, `grok-skills`, `opencode-skills`,
+`copilot-skills`, `claude-add-dir`, `opencode-skill-paths`, or `skills-prose`).
+
 ## Hook events
 
 Every provider ends up writing tool activity to `<workspace>/.autodev/hooks-events.jsonl`,

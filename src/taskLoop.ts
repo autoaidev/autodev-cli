@@ -54,7 +54,7 @@ import { applyRuntimeModel } from './core/runnerDefaults';
 import { loadProjectUserMcp } from './core/projectMcp';
 import { applyPushedMcp } from './core/pushedMcp';
 import { mcpCredRefsMeta, type CredOffer } from './core/mcpCredRefs';
-import { sanitizeRemoteSkills, saveProjectSkills, foldSkillsIntoProfile, providerConsumesSkills } from './core/projectSkills';
+import { applyRemoteSkillFrame, waitForInitialSkillFrame } from './core/projectSkills';
 import { applySkillsToSoul } from './connect';
 import { isAttachedRoot, resolveTodoPath, autodevNotesDir } from './core/attachedFolder';
 import { updateJsonConfig } from './core/jsoncFile';
@@ -563,6 +563,16 @@ export class TaskLoopRunner implements LoopControl {
   /** Set when an agent_removed frame arrived for this character (reset per start()). */
   private _removedFromOffice = false;
   private _emailPoller: EmailTaskPoller | null = null;
+  /**
+   * Resolves once the connect-time skill set has been written. The first
+   * provider turn waits on it (bounded) so the runner discovers skills that
+   * arrive with the connection. A reconnect does not arm it again: files
+   * already on disk stay, and a later frame still full-replaces them.
+   */
+  private _skillsReady: Promise<void> | null = null;
+  private _markSkillsReady: (() => void) | null = null;
+  /** Latest skill frame not yet applied because the opt-in was off. */
+  private _bufferedSkills: unknown[] | null = null;
   /** True after we last told the server "all_tasks_done" — cleared on task_start.
    *  Used to re-assert idle state on WS reconnect, otherwise agent_online flips
    *  the server-side status back to 'active' even though we have no work. */
@@ -1321,8 +1331,12 @@ export class TaskLoopRunner implements LoopControl {
     // Connect to Discord Gateway so the bot appears online
     this._discordGateway?.connect();
 
-    // Start WebSocket connection (no-op for HTTP pollers)
+    // Start WebSocket connection (no-op for HTTP pollers). Arm the first-turn
+    // skill wait BEFORE start(), so a frame that arrives as the socket opens is
+    // observed and written before the provider process is launched.
     if (this._webhookPoller) {
+      this._skillsReady = new Promise<void>((resolve) => { this._markSkillsReady = resolve; });
+      this._bufferedSkills = null;
       this._webhookPoller.start(todoPath, (msg) => callbacks.log(msg), root);
     }
 
@@ -1641,48 +1655,72 @@ export class TaskLoopRunner implements LoopControl {
   }
 
   /**
-   * Handle skill_update pushed from pixel-office: validate + write the agent's
-   * FULL effective skill set to `.claude/skills/<slug>/SKILL.md`. Skills
-   * live-reload (Claude re-reads them each run), so this does NOT restart the
-   * loop — it just sanitizes, full-replaces on disk, folds a prose block into
-   * AGENTS.md for non-Claude providers, and reports the applied names.
+   * Handle a skill_update frame: the sender's FULL effective skill set.
+   * Applied immediately when the opt-in is on. When it is off, the frame is
+   * kept and applied if a later settings frame turns the opt-in on — a frame
+   * that arrives before the opt-in must not be dropped. Does not restart the
+   * loop. Reconnects send the set again; the on-disk files and the manifest
+   * survive the gap, and the new frame full-replaces only slugs we pushed.
    */
   private _handleSkillUpdate(skills: unknown[]): void {
-    const root = this._workspaceRoot;
-    if (!root) return;
-    // Opt-in gate: remote-supplied skills become instruction files a running
-    // Claude agent live-reads. Ignore unless explicitly enabled, mirroring
-    // mcpUpdateEnabled / enableFileBrowser / gitEnabled.
+    this._bufferedSkills = skills;
     if (!this._settings?.skillUpdateEnabled) {
-      this._cb?.log('🔒 skill_update ignored — skillUpdateEnabled is off (set it in .autodev/settings.json to allow)');
+      this._cb?.log('🔒 skill_update buffered — skill updates are off; it will apply if they are turned on');
       return;
     }
-    this._cb?.log('🧩 skill_update received — validating and writing .claude/skills…');
-    const { safe, rejected } = sanitizeRemoteSkills(root, skills);
-    if (rejected.length) {
-      this._cb?.log(`⚠️ skill_update dropped ${rejected.length} entr${rejected.length === 1 ? 'y' : 'ies'}: ${rejected.map(r => `${r.name} (${r.reason})`).join(', ')}`);
-    }
+    this._applyBufferedSkills();
+  }
+
+  /** Write the buffered skill frame when the opt-in is on. No-op otherwise. */
+  private _applyBufferedSkills(): void {
+    const root = this._workspaceRoot;
+    const skills = this._bufferedSkills;
+    if (!root || !skills || !this._settings?.skillUpdateEnabled) { return; }
+    this._bufferedSkills = null;
+    this._commitSkillFrame(root, skills);
+  }
+
+  private _commitSkillFrame(root: string, skills: unknown[]): void {
+    this._cb?.log('🧩 skill_update received — validating and writing skills…');
     try {
-      // Full-replace: writes the safe set and prunes previously-synced skills
-      // that are gone (even when `safe` is empty — that clears them all).
-      const { written, removed, skipped, adopted } = saveProjectSkills(root, safe);
-      if (adopted.length) { this._cb?.log(`🧩 adopted ${adopted.length} existing skill(s) identical to the office/bundled version: ${adopted.join(', ')}`); }
-      if (skipped.length) { this._cb?.log(`⚠️ skipped ${skipped.length} office skill(s) — a different skill with that name already exists (yours is never overwritten; see .autodev/warnings.json): ${skipped.join(', ')}`); }
-      // Non-Claude providers can't load SKILL.md — fold a prose block into AGENTS.md.
-      if (!providerConsumesSkills(this._settings?.provider)) {
-        foldSkillsIntoProfile(root, safe);
+      const outcome = applyRemoteSkillFrame(root, this._settings?.provider, skills);
+      if (outcome.adopted.length) { this._cb?.log(`🧩 adopted ${outcome.adopted.length} existing skill(s) identical to the pushed version: ${outcome.adopted.join(', ')}`); }
+      if (outcome.failures.length) {
+        this._cb?.log(`⚠️ skill_update: ${outcome.failures.length} not loaded: ${outcome.failures.map(r => `${r.name} (${r.reason})`).join(', ')}`);
       }
-      // Reflect the real on-disk skill set in SOUL.md as a managed block of
-      // `file://./.claude/skills/<slug>/SKILL.md` reference lines — attach adds a
-      // line, detach drops it, zero skills removes the block. Use the slugs the
-      // reconcile just computed (never re-read disk). Best-effort: a SOUL write
-      // failure must never break skill sync. The per-turn SOUL content-hash
-      // reminder picks up this external write next turn (same as the persona push).
-      try { applySkillsToSoul(root, written); } catch { /* non-fatal */ }
-      void ConfigManager.reportProjectSkills(root, written, (m) => this._cb?.log(m));
-      this._cb?.log(`✅ skills synced — wrote ${written.length}, removed ${removed.length} (.claude/skills). Live-reloads on the next run — no restart.`);
+      // SOUL.md lists the slugs that actually landed. A write failure here must
+      // not undo the skill files. The per-turn content-hash reminder picks the
+      // change up on the next turn.
+      try { applySkillsToSoul(root, outcome.loaded); } catch { /* non-fatal */ }
+      void ConfigManager.reportProjectSkills(root, { skills: outcome.loaded, failed: outcome.failures, via: outcome.via }, (m) => this._cb?.log(m));
+      this._cb?.log(`✅ skills synced — loaded ${outcome.loaded.length}, removed ${outcome.removed.length} (${outcome.via}). On disk before the next provider turn.`);
     } catch (err) {
       this._cb?.log(`⚠️ skill update failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      // Release the first-turn wait even when the write throws. Holding it
+      // would stall the provider, then log that no frame arrived.
+      const mark = this._markSkillsReady;
+      this._markSkillsReady = null;
+      mark?.();
+    }
+  }
+
+  /**
+   * First turn only. When skill updates are on, wait until the connect-time
+   * set is on disk or the long timeout. When they are off, wait only a short
+   * burst so a settings frame that enables them (and the skill frame beside
+   * it) still lands before the provider starts — then give up, so a connection
+   * that never pushes skills is not held for the long timeout.
+   */
+  private async _waitForInitialSkills(): Promise<void> {
+    const ready = this._skillsReady;
+    this._skillsReady = null;
+    if (!ready) { return; }
+    const budget = this._settings?.skillUpdateEnabled ? undefined : 2_000;
+    const how = await waitForInitialSkillFrame(ready, budget);
+    this._applyBufferedSkills();
+    if (how === 'timeout' && this._settings?.skillUpdateEnabled && this._markSkillsReady) {
+      this._cb?.log('🧩 no skill_update before the first turn — continuing with skills already on disk. A later frame still applies.');
     }
   }
 
@@ -1716,6 +1754,9 @@ export class TaskLoopRunner implements LoopControl {
       // …and apply live so a subsequent mcp_update/skill_update frame is honored
       // immediately, with no restart. Only the whitelisted keys are copied.
       if (this._settings) { Object.assign(this._settings, whitelisted); }
+      // A skill frame that arrived before the opt-in flipped on is applied now,
+      // still before the first provider turn when that turn has not started.
+      this._applyBufferedSkills();
       const parts = Object.entries(whitelisted).map(([k, v]) => `${k}=${v}`).join(', ');
       this._cb?.log(`⚙ settings_update applied: ${parts}`);
     } catch (err) {
@@ -4111,6 +4152,7 @@ export class TaskLoopRunner implements LoopControl {
       }
 
       if (!watchingInProgress) {
+        if (this._iterations === 0) { await this._waitForInitialSkills(); }
         this._iterations++;
         // Track how many times we've dispatched this specific task.
         // If the agent hasn't marked it done after 3 attempts, force-mark it

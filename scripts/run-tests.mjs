@@ -75,6 +75,7 @@ export const TESTS = [
   "test/mcpCatalogMigrate.smoke.mjs",
   "test/mcpDisabledStore.smoke.mjs",
   "test/projectGitignore.smoke.mjs",
+  "test/projectSkills.smoke.mjs",
   "test/mcpStartupTimeout.smoke.mjs",
   "test/autodevSkill.smoke.mjs",
   "test/liveModels.smoke.mjs",

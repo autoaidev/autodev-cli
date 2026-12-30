@@ -69,11 +69,12 @@ export interface AutodevSettings {
   mcpCredResolveHosts: string[];
   /**
    * Opt-in: honor `skill_update` frames pushed over the WS channel. When false
-   * (default), inbound skill_update frames are ignored. Writing remote-supplied
-   * skills drops instruction files into `.claude/skills/` that a running Claude
-   * agent live-reads, so it is an instruction-injection surface and must be
-   * explicitly enabled (mirrors mcpUpdateEnabled). Even when enabled, each skill
-   * is validated (slug shape, size caps, workspace path containment).
+   * (default), an inbound frame is not written; it is kept and applied if this
+   * is later turned on. Writing remote-supplied skills drops instruction files
+   * into the workspace skill directory that the runner reads, so it is an
+   * instruction-injection surface and must be explicitly enabled (mirrors
+   * mcpUpdateEnabled). Even when enabled, each skill is validated (slug shape,
+   * size caps, workspace path containment). See docs/providers.md.
    */
   skillUpdateEnabled: boolean;
   hooksEnabled: boolean;

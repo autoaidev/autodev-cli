@@ -121,7 +121,7 @@ Written by `connect`, `office`, or the top-level `--connect`/`--setup-url`.
 | `prPublicOnly` | `false` | PR mode treats every target of this workspace as public: no task trailer, no agent footer. A supplied branch name is kept. `autodev config set --user prPublicOnly true` sets the same for every workspace. `AUTODEV_PR_PUBLIC=1` forces it for the process (it wins over both keys). See [pr-mode.md](pr-mode.md#public-repositories) |
 | `mcpUpdateEnabled` | `false` | Accept office-pushed MCP servers that run a program. Pushed `http` servers don't need it; see [mcp.md](mcp.md#servers-the-office-pushes) |
 | `mcpCredResolveHosts` | `[]` | Extra hosts that may resolve `{"$cred"}` placeholders for this workspace. Empty means only this workspace's office origin, and only over `https` unless the host is loopback. `connect` does not write this key; it appends a setup origin to the user-level list of the same name. See [mcp.md](mcp.md#servers-the-office-pushes) |
-| `skillUpdateEnabled` | `false` | Accept office-pushed skills (`skill_update`) |
+| `skillUpdateEnabled` | `false` | Accept a remote `skill_update` (the full assigned skill set). See [providers](providers.md#skills). |
 | `vncEnabled`, `vncHost`, `vncPort`, `vncPassword` | `false`, `""`, `5900`, `""` | VNC remote desktop (`vncPassword` is a secret) |
 | `rdpEnabled`, `rdpHost`, `rdpPort`, `rdpUsername`, `rdpPassword`, `rdpDomain`, `rdpGuacWsUrl` | `false`, `""`, `3389`, … | RDP via a Guacamole WebSocket; empty `rdpGuacWsUrl` = `ws://<rdpHost>:4567` |
 | `hooksScope`, `openCodeHooksEnabled` | `project`, `false` | Legacy; ignored |
@@ -456,7 +456,7 @@ Under `.autodev/`:
 | `mcp-disabled.json` | Disabled user MCP servers, with their config |
 | `copilot-mcp.json` | Per-workspace Copilot MCP config |
 | `opencode-acp.json` | Merged opencode config for ACP |
-| `synced-skills.json` | Skills synced from the office into `.claude/skills/` |
+| `synced-skills.json` | Slugs a remote skill sync owns. A later full replace deletes only these. Files live in `.claude/skills/`, or `.autodev/claude/.claude/skills/` in an attached folder. |
 | `pushed-mcp.json` | Names of MCP servers written by an office push (no urls or credentials); removed when empty |
 | `PROGRAM.md`, `profile/` | Agent profile sent to the provider |
 | `MESSAGE.md`, `messages/` | Per-turn message files and attachments |

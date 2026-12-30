@@ -487,7 +487,7 @@ Run an MCP server that operates a pixel-office agent (bridges to …/api/office-
 | `--vnc` | Serve office VNC remote-desktop sessions for this MCP-only agent (input forwarding + framebuffer streaming). |
 | `--rdp` | Serve office RDP remote-desktop sessions for this MCP-only agent (input forwarding + framebuffer streaming). |
 | `--mcp-update` | Honor mcp_update frames: sync remote-supplied MCP config into the workspace (relaunch to pick up spawn changes). |
-| `--skill-update` | Honor skill_update frames: sync remote-supplied Claude Code skills into the workspace (.claude/skills/<slug>/SKILL.md; live-reloads, no relaunch). |
+| `--skill-update` | Honor `skill_update` frames: write the assigned skills before the next turn and report what loaded. See [providers](providers.md#skills). |
 | `-h, --help` | display help for command |
 
 ## autodev office

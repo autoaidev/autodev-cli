@@ -18,8 +18,11 @@
 //   - FAKE_ACP_FAIL_FILE=<file>: while that file exists EVERY prompt is answered
 //     with a JSON-RPC error at once (an "instant failure"); FAKE_ACP_STDERR is
 //     written to stderr first
+//   - FAKE_ACP_PROMPT_STDERR_FILE=<file>: while that file exists, its contents
+//     are written to stderr when each prompt arrives (a file, not an env value,
+//     so a test can switch it between turns of the same agent process)
 import process from 'node:process';
-import { appendFileSync as fsAppend, existsSync as fsExists } from 'node:fs';
+import { appendFileSync as fsAppend, existsSync as fsExists, readFileSync as fsRead } from 'node:fs';
 
 // Optional: record what the env says about grok trace uploads (tracePolicy tests).
 if (process.env.FAKE_ACP_ENV_LOG) { try { fsAppend(process.env.FAKE_ACP_ENV_LOG, String(process.env.GROK_TELEMETRY_TRACE_UPLOAD ?? '<unset>') + '\n'); } catch { /* ignore */ } }
@@ -87,6 +90,9 @@ function handle(msg) {
     const text = (msg.params?.prompt?.[0]?.text) ?? '';
     // Optional: record every prompt text (one JSON string per line).
     if (process.env.FAKE_ACP_PROMPT_LOG) { try { fsAppend(process.env.FAKE_ACP_PROMPT_LOG, JSON.stringify(text) + '\n'); } catch { /* ignore */ } }
+    if (process.env.FAKE_ACP_PROMPT_STDERR_FILE && fsExists(process.env.FAKE_ACP_PROMPT_STDERR_FILE)) {
+      try { process.stderr.write(fsRead(process.env.FAKE_ACP_PROMPT_STDERR_FILE, 'utf8')); } catch { /* ignore */ }
+    }
     // ERRPROMPT: the agent rejects the prompt with a JSON-RPC error (no turn runs).
     if (process.env.FAKE_ACP_FAIL_FILE && fsExists(process.env.FAKE_ACP_FAIL_FILE)) {
       if (process.env.FAKE_ACP_STDERR) { process.stderr.write(process.env.FAKE_ACP_STDERR + '\n'); }

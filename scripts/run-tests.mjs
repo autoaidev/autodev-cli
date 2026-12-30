@@ -89,6 +89,7 @@ export const TESTS = [
   "test/acpTrailingChunk.smoke.mjs",
   "test/retryBackoff.smoke.mjs",
   "test/providerOutage.smoke.mjs",
+  "test/acpOutageWatchdog.smoke.mjs",
   "test/providerLogin.smoke.mjs",
   "test/reauthPauseHold.smoke.mjs",
   "test/programMdFallback.smoke.mjs",

@@ -2299,10 +2299,12 @@ export class TaskLoopRunner implements LoopControl {
    * replacement arrives — or this window passes — the withdrawal might be the
    * model reading the message through the office instead. See _withdrawSteer.
    */
-  private _bufferedReplaceIds: string[] = [];
+  private _bufferedReplaceIds: Array<{ id: string; from: string | null }> = [];
   private _bufferedReplaceTimer: ReturnType<typeof setTimeout> | null = null;
   /** How long a buffered withdrawal waits for the edit's replacement steer. */
   private static readonly BUFFERED_REPLACE_MS = 1000;
+  /** Sender of an office instant message ("📨 Message from Ada: …"). */
+  private static readonly STEER_FROM_RE = /^📨 Message from (.*?): /;
   /** Office edit_message text for a steer the recipient may already have seen. */
   private static readonly EDITED_STEER_RE = /^📨 Message from (.*?) \(edited, replaces the earlier version if you already saw it\): ([\s\S]*)$/;
 
@@ -2806,6 +2808,8 @@ export class TaskLoopRunner implements LoopControl {
     if (!messageId) { return false; }
     let dropped = false;
     let notYetRead = false;
+    let from: string | null = null;
+    const senderOf = (text: string): string | null => TaskLoopRunner.STEER_FROM_RE.exec(String(text ?? '').trim())?.[1] ?? null;
     const root = this._workspaceRoot;
     if (root) {
       for (const s of readPendingSteers(root)) {
@@ -2819,24 +2823,29 @@ export class TaskLoopRunner implements LoopControl {
         try { this._webhookPoller?.markDeliverySeen(s.id); } catch { /* ignore */ }
         dropped = true;
         notYetRead = true;
+        from = from ?? senderOf(s.text);
       }
     }
     const before = this._pendingSteers.length;
-    this._pendingSteers = this._pendingSteers.filter((s) => s.messageId !== messageId);
+    this._pendingSteers = this._pendingSteers.filter((s) => {
+      if (s.messageId !== messageId) { return true; }
+      from = from ?? senderOf(s.text);
+      return false;
+    });
     if (this._pendingSteers.length !== before) { dropped = true; notYetRead = true; }
-    if (notYetRead) { this._armBufferedReplace(messageId); }
+    if (notYetRead) { this._armBufferedReplace(messageId, from); }
     else if (dropped) { this._cb?.log(`⚡ Steer withdrawn — the model already read it via the office (message ${messageId})`); }
     return dropped;
   }
 
   /** Remember a not-yet-read withdrawal so a following edit can replace it. */
-  private _armBufferedReplace(messageId: string): void {
-    this._bufferedReplaceIds.push(messageId);
+  private _armBufferedReplace(messageId: string, from: string | null): void {
+    this._bufferedReplaceIds.push({ id: messageId, from });
     if (this._bufferedReplaceTimer) { clearTimeout(this._bufferedReplaceTimer); }
     this._bufferedReplaceTimer = setTimeout(() => {
       this._bufferedReplaceTimer = null;
       const ids = this._bufferedReplaceIds.splice(0);
-      for (const id of ids) {
+      for (const { id } of ids) {
         this._cb?.log(`⚡ Steer withdrawn — the model already read it via the office (message ${id})`);
       }
     }, TaskLoopRunner.BUFFERED_REPLACE_MS);
@@ -2853,7 +2862,17 @@ export class TaskLoopRunner implements LoopControl {
   private _claimBufferedEdit(text: string): { text: string; oldId: string } | null {
     const m = TaskLoopRunner.EDITED_STEER_RE.exec(String(text ?? '').trim());
     if (!m || this._bufferedReplaceIds.length === 0) { return null; }
-    const oldId = this._bufferedReplaceIds.pop()!;
+    // The frame does not name the id it replaces. The office sends the
+    // withdrawal and the edit back to back for one sender, so pair it with the
+    // newest withdrawn copy from that sender. A copy withdrawn because the model
+    // read it (check_messages) for someone else is not claimed by this edit.
+    let at = -1;
+    for (let i = this._bufferedReplaceIds.length - 1; i >= 0; i--) {
+      const f = this._bufferedReplaceIds[i]!.from;
+      if (f === null || f === m[1]) { at = i; break; }
+    }
+    if (at < 0) { return null; }
+    const oldId = this._bufferedReplaceIds.splice(at, 1)[0]!.id;
     if (this._bufferedReplaceIds.length === 0 && this._bufferedReplaceTimer) {
       clearTimeout(this._bufferedReplaceTimer);
       this._bufferedReplaceTimer = null;

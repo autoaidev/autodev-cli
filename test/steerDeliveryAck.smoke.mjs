@@ -213,6 +213,23 @@ await ok('edit while buffered delivers the edited text, acks the new id, and doe
   assert.ok(!logs.some((l) => l.includes('already read')), logs.join('\n'));
 });
 
+await ok('an edit from one sender does not claim another sender\'s withdrawn copy', async () => {
+  const { root, poller, r, logs } = setup('claude');
+  deliver(poller, steerFrame('d-b', '📨 Message from Bob: read via check_messages', 'msg-bob'));
+  await sleep(20);
+  // Bob's copy is withdrawn because the model read it; then Ada edits a message
+  // whose first copy this loop never buffered.
+  deliver(poller, { type: 'steer_withdrawn', messageId: 'msg-bob' });
+  deliver(poller, steerFrame('d-a', '📨 Message from Ada (edited, replaces the earlier version if you already saw it): new plan', 'msg-ada'));
+  await sleep(30);
+  await r._drainPendingSteers(path.join(root, 'TODO.md'));
+  const todo = fs.readFileSync(path.join(root, 'TODO.md'), 'utf8');
+  assert.match(todo, /Message from Ada \(edited/);
+  assert.ok(!logs.some((l) => l.includes('replaced while buffered')), logs.join('\n'));
+  await sleep(1100);
+  assert.ok(logs.some((l) => /already read it via the office \(message msg-bob\)/.test(l)), logs.join('\n'));
+});
+
 await ok('a buffered steer the model read via the office is still logged as read when no edit follows', async () => {
   const { poller, r, logs } = setup('claude');
   deliver(poller, steerFrame('d-1', 'read already', 'msg-1'));

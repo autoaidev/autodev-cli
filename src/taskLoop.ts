@@ -2270,10 +2270,21 @@ export class TaskLoopRunner implements LoopControl {
       onDelivered?.();
       return 'dropped';
     }
-    // Dedup against a server reconnect-replay while it's still buffered.
-    if (this._pendingSteers.some(s => s.text === clean)) { onDelivered?.(); return 'buffered'; }
+    // Dedup a reconnect-replay of the SAME frame while it is still buffered.
+    // The key is the office message id (metadata.messageId), not the words: two
+    // instant messages that happen to say the same thing are both real and both
+    // have to be queued and acked. A second frame of that same id (or the same
+    // delivery id, for an office that did not send a message id) is the replay.
     const bufferedMessageId = steerId ? this._steerMessageIds.get(steerId) : undefined;
-    this._pendingSteers.push({ text: clean, onDelivered, ...(meta ? { meta } : {}), ...(bufferedMessageId ? { messageId: bufferedMessageId } : {}) });
+    const duplicateFrame = this._pendingSteers.some(s =>
+      (bufferedMessageId !== undefined && s.messageId === bufferedMessageId) ||
+      (steerId !== undefined && steerId !== '' && s.deliveryId === steerId));
+    if (duplicateFrame) { onDelivered?.(); return 'buffered'; }
+    this._pendingSteers.push({
+      text: clean, onDelivered, ...(meta ? { meta } : {}),
+      ...(bufferedMessageId ? { messageId: bufferedMessageId } : {}),
+      ...(steerId ? { deliveryId: steerId } : {}),
+    });
     this._cb?.log(`⚡ Steer queued for next turn boundary: "${clean.slice(0, 80)}"`);
     this._wakeIdleSleep();
     return 'buffered';
@@ -2281,7 +2292,21 @@ export class TaskLoopRunner implements LoopControl {
 
   /** Flush steers buffered during a run into TODO at a turn boundary (no active
    *  provider run), so a provider's own TODO rewrite can't clobber them. */
-  private _pendingSteers: Array<{ text: string; onDelivered?: () => void; meta?: PendingSteerMeta; messageId?: string }> = [];
+  private _pendingSteers: Array<{ text: string; onDelivered?: () => void; meta?: PendingSteerMeta; messageId?: string; deliveryId?: string }> = [];
+  /**
+   * Message ids just removed from the buffer (or recalled before the model had
+   * them). An edit sends steer_withdrawn and then a new steer; until that
+   * replacement arrives — or this window passes — the withdrawal might be the
+   * model reading the message through the office instead. See _withdrawSteer.
+   */
+  private _bufferedReplaceIds: Array<{ id: string; from: string | null }> = [];
+  private _bufferedReplaceTimer: ReturnType<typeof setTimeout> | null = null;
+  /** How long a buffered withdrawal waits for the edit's replacement steer. */
+  private static readonly BUFFERED_REPLACE_MS = 1000;
+  /** Sender of an office instant message ("📨 Message from Ada: …"). */
+  private static readonly STEER_FROM_RE = /^📨 Message from (.*?): /;
+  /** Office edit_message text for a steer the recipient may already have seen. */
+  private static readonly EDITED_STEER_RE = /^📨 Message from (.*?) \(edited, replaces the earlier version if you already saw it\): ([\s\S]*)$/;
 
   /** Harness steers held for a task that is not running (prepended at its dispatch). Bounded: HELD_STEERS_MAX. */
   private readonly _heldSteers = new Map<string, HeldSteer[]>();
@@ -2771,15 +2796,20 @@ export class TaskLoopRunner implements LoopControl {
   }
 
   /**
-   * The office says the model already READ this message (check_messages / get_tasks
-   * mid-turn), so the steer copy must not be submitted again. Drops it from the
-   * durable ACP queue (and recalls it from the live session if it is still held
-   * there, unsent) and from the next-turn buffer. A steer already handed to the
-   * model can't be recalled — it is simply left alone. Returns whether one was dropped.
+   * Drop a steer copy the office no longer wants submitted. Two senders share
+   * this frame: check_messages (the model already read it) and edit_message
+   * (the sender replaced the text while it was still buffered). A copy already
+   * handed to the model can't be recalled and is left alone. A copy that was
+   * still buffered is NOT logged as "already read" until the edit window
+   * passes with no replacement — the replacement steer carries the new text
+   * and is the one that gets acked. Returns whether one was dropped.
    */
   _withdrawSteer(messageId: string): boolean {
     if (!messageId) { return false; }
     let dropped = false;
+    let notYetRead = false;
+    let from: string | null = null;
+    const senderOf = (text: string): string | null => TaskLoopRunner.STEER_FROM_RE.exec(String(text ?? '').trim())?.[1] ?? null;
     const root = this._workspaceRoot;
     if (root) {
       for (const s of readPendingSteers(root)) {
@@ -2792,13 +2822,62 @@ export class TaskLoopRunner implements LoopControl {
         this._acpSteerAcks.delete(s.id);
         try { this._webhookPoller?.markDeliverySeen(s.id); } catch { /* ignore */ }
         dropped = true;
+        notYetRead = true;
+        from = from ?? senderOf(s.text);
       }
     }
     const before = this._pendingSteers.length;
-    this._pendingSteers = this._pendingSteers.filter((s) => s.messageId !== messageId);
-    if (this._pendingSteers.length !== before) { dropped = true; }
-    if (dropped) { this._cb?.log(`⚡ Steer withdrawn — the model already read it via the office (message ${messageId})`); }
+    this._pendingSteers = this._pendingSteers.filter((s) => {
+      if (s.messageId !== messageId) { return true; }
+      from = from ?? senderOf(s.text);
+      return false;
+    });
+    if (this._pendingSteers.length !== before) { dropped = true; notYetRead = true; }
+    if (notYetRead) { this._armBufferedReplace(messageId, from); }
+    else if (dropped) { this._cb?.log(`⚡ Steer withdrawn — the model already read it via the office (message ${messageId})`); }
     return dropped;
+  }
+
+  /** Remember a not-yet-read withdrawal so a following edit can replace it. */
+  private _armBufferedReplace(messageId: string, from: string | null): void {
+    this._bufferedReplaceIds.push({ id: messageId, from });
+    if (this._bufferedReplaceTimer) { clearTimeout(this._bufferedReplaceTimer); }
+    this._bufferedReplaceTimer = setTimeout(() => {
+      this._bufferedReplaceTimer = null;
+      const ids = this._bufferedReplaceIds.splice(0);
+      for (const { id } of ids) {
+        this._cb?.log(`⚡ Steer withdrawn — the model already read it via the office (message ${id})`);
+      }
+    }, TaskLoopRunner.BUFFERED_REPLACE_MS);
+    this._bufferedReplaceTimer.unref?.();
+  }
+
+  /**
+   * An edit of a steer that was still buffered. The office withdraws the old
+   * id and sends the new text wrapped as "if you already saw it". The model
+   * did not see it, so hand it the edited text in the normal message shape
+   * and ack the new id (the caller still uses the new frame's onDelivered).
+   * Returns null when this steer is not that replacement.
+   */
+  private _claimBufferedEdit(text: string): { text: string; oldId: string } | null {
+    const m = TaskLoopRunner.EDITED_STEER_RE.exec(String(text ?? '').trim());
+    if (!m || this._bufferedReplaceIds.length === 0) { return null; }
+    // The frame does not name the id it replaces. The office sends the
+    // withdrawal and the edit back to back for one sender, so pair it with the
+    // newest withdrawn copy from that sender. A copy withdrawn because the model
+    // read it (check_messages) for someone else is not claimed by this edit.
+    let at = -1;
+    for (let i = this._bufferedReplaceIds.length - 1; i >= 0; i--) {
+      const f = this._bufferedReplaceIds[i]!.from;
+      if (f === null || f === m[1]) { at = i; break; }
+    }
+    if (at < 0) { return null; }
+    const oldId = this._bufferedReplaceIds.splice(at, 1)[0]!.id;
+    if (this._bufferedReplaceIds.length === 0 && this._bufferedReplaceTimer) {
+      clearTimeout(this._bufferedReplaceTimer);
+      this._bufferedReplaceTimer = null;
+    }
+    return { text: `📨 Message from ${m[1]}: ${m[2]}`, oldId };
   }
 
   /**
@@ -2808,8 +2887,14 @@ export class TaskLoopRunner implements LoopControl {
    */
   private _onOfficeSteer(text: string, onDelivered: () => void, id?: string, messageId?: string): Promise<SteerReceipt['delivery'] | 'dropped'> {
     if (id && messageId) { this._steerMessageIds.set(id, messageId); }
-    if (String(text ?? '').trim()) { this._noteExternalInput('new_message'); }
-    return this._steerWithEvents(text, id, 'queue', onDelivered)
+    let deliver = text;
+    const edited = this._claimBufferedEdit(text);
+    if (edited) {
+      deliver = edited.text;
+      this._cb?.log(`⚡ Steer replaced while buffered — the model had not read it yet (message ${edited.oldId}${messageId ? ` → ${messageId}` : ''})`);
+    }
+    if (String(deliver ?? '').trim()) { this._noteExternalInput('new_message'); }
+    return this._steerWithEvents(deliver, id, 'queue', onDelivered)
       .finally(() => { if (id) { this._steerMessageIds.delete(id); } });
   }
 

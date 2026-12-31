@@ -489,7 +489,15 @@ function backupOnce(file: string): string | null {
 /** How long a `--version` probe may run before the candidate is rejected. */
 const NODE_PROBE_TIMEOUT_MS = 2000;
 
-const nodeProbeCache = new Map<string, boolean>();
+/**
+ * A probe that timed out is retried after this long. A cold start (antivirus
+ * scanning node.exe, a loaded machine) can miss the timeout once; caching that
+ * as "not node" for the life of the process would leave hooks uninstalled, or
+ * remove AutoDev's own hook commands as if no node existed.
+ */
+const NODE_PROBE_TIMEOUT_RETRY_MS = 60_000;
+
+const nodeProbeCache = new Map<string, { ok: boolean; retryAt?: number }>();
 
 /** Drop cached `--version` results. Tests use this between fixtures. */
 export function clearNodeProbeCache(): void {
@@ -588,9 +596,9 @@ function versionedNodeBins(root: string, binRel: string): string[] {
 
 /**
  * True when `bin` is a real Node binary: `--version` prints vX.Y.Z within a
- * short timeout, and it is not Electron (`process.versions.electron`).
- * The probe env never carries ELECTRON_RUN_AS_NODE, so an Electron binary
- * cannot disguise itself as Node. Results are cached for this process.
+ * short timeout, and it is not Electron (`process.versions.electron`, asked
+ * with ELECTRON_RUN_AS_NODE=1 so an Electron binary answers instead of opening
+ * a window). Results are cached for this process; a timeout is retried later.
  */
 export function verifyNodeBinary(bin: string): boolean {
   let key = bin;
@@ -602,40 +610,47 @@ export function verifyNodeBinary(bin: string): boolean {
     return false;
   }
   const hit = nodeProbeCache.get(key);
-  if (hit !== undefined) { return hit; }
-  const ok = probeNodeBinary(bin);
-  nodeProbeCache.set(key, ok);
-  return ok;
+  if (hit !== undefined && (hit.retryAt === undefined || Date.now() < hit.retryAt)) { return hit.ok; }
+  const res = probeNodeBinary(bin);
+  nodeProbeCache.set(key, res.timedOut ? { ok: false, retryAt: Date.now() + NODE_PROBE_TIMEOUT_RETRY_MS } : { ok: res.ok });
+  return res.ok;
 }
 
-function probeNodeBinary(bin: string): boolean {
-  if (isEditorOrAppBinary(bin) || isUnsafeHookRuntime(bin)) { return false; }
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  delete env['ELECTRON_RUN_AS_NODE'];
+function probeNodeBinary(bin: string): { ok: boolean; timedOut: boolean } {
+  if (isEditorOrAppBinary(bin) || isUnsafeHookRuntime(bin)) { return { ok: false, timedOut: false }; }
+  const base: NodeJS.ProcessEnv = { ...process.env };
+  delete base['ELECTRON_RUN_AS_NODE'];
   const shell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin);
-  const version = spawnSync(bin, ['--version'], {
+  // shell: true joins the command line unquoted; a path with spaces would split.
+  const cmd = shell ? `"${bin}"` : bin;
+  const run = (args: string[], env: NodeJS.ProcessEnv) => spawnSync(cmd, args, {
     encoding: 'utf8',
     timeout: NODE_PROBE_TIMEOUT_MS,
+    // SIGTERM can be ignored, and spawnSync then waits for the child forever.
+    killSignal: 'SIGKILL',
     env,
     windowsHide: true,
     shell,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  if (version.error || version.status !== 0) { return false; }
+  const timedOut = (r: ReturnType<typeof run>): boolean => (r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT';
+  const version = run(['--version'], base);
+  if (timedOut(version)) { return { ok: false, timedOut: true }; }
+  if (version.error || version.status !== 0) { return { ok: false, timedOut: false }; }
   const out = String(version.stdout || '').trim();
-  if (!/^v\d+\.\d+\.\d+/.test(out)) { return false; }
-  const id = spawnSync(bin, ['-p', 'process.versions.electron||""'], {
-    encoding: 'utf8',
-    timeout: NODE_PROBE_TIMEOUT_MS,
-    env,
-    windowsHide: true,
-    shell,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  if (id.error || id.status !== 0) { return false; }
+  // Electron's own --version also prints vX.Y.Z, so this alone is not proof.
+  if (!/^v\d+\.\d+\.\d+/.test(out)) { return { ok: false, timedOut: false }; }
+  // Identity check WITH ELECTRON_RUN_AS_NODE=1: real node ignores it, and an
+  // Electron binary then runs the expression as node and names itself. Without
+  // the flag an Electron binary would treat `-p` as app arguments, open a
+  // window, and be rejected only when the timeout kills it.
+  // A hang here, right after a quick --version, is how an app that ignores the
+  // flag behaves: remembered as "not node", so it is not opened again later.
+  const id = run(['-p', 'process.versions.electron||""'], { ...base, ELECTRON_RUN_AS_NODE: '1' });
+  if (id.error || id.status !== 0) { return { ok: false, timedOut: false }; }
   const ev = String(id.stdout || '').trim().replace(/^['"]|['"]$/g, '');
-  if (ev && ev !== 'undefined' && ev !== 'null') { return false; }
-  return true;
+  if (ev && ev !== 'undefined' && ev !== 'null') { return { ok: false, timedOut: false }; }
+  return { ok: true, timedOut: false };
 }
 
 function resolveNodeOnPath(env: NodeJS.ProcessEnv, search?: NodeSearchOpts): string | null {

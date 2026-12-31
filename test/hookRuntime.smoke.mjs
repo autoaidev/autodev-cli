@@ -17,6 +17,7 @@ const {
   resolveSafeNodeBinary,
   nodeCandidatePaths,
   clearNodeProbeCache,
+  verifyNodeBinary,
   NO_SAFE_NODE_WARNING,
 } = await import('../out/core/hookRuntime.js');
 const { installHooks, areClaudeHooksInstalled, areCopilotHooksInstalled } = await import('../out/hooksManager.js');
@@ -447,6 +448,26 @@ ok('an Electron binary named node is skipped, and a PATH node wins over Homebrew
   clearNodeProbeCache();
   const preferPath = resolveSafeNodeBinary({ PATH: goodDir, HOME: home, USERPROFILE: home }, '/usr/share/code/code', '30.0.0', { home, systemRoot: sys });
   assert.equal(preferPath, path.join(goodDir, 'node'));
+});
+
+ok('a real Electron named node is rejected at once, and a hung node cannot block past the timeout', () => {
+  clearNodeProbeCache();
+  const dir = fs.realpathSync(makeTmp('autodev-node-hang-'));
+  // Electron without ELECTRON_RUN_AS_NODE: --version prints its own vX.Y.Z and
+  // `-p` would open a window (here: hang). With the flag it runs as node.
+  const elec = path.join(dir, 'elec', 'node');
+  fs.mkdirSync(path.dirname(elec), { recursive: true });
+  fs.writeFileSync(elec, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo v31.2.0; exit 0; fi\nif [ "$ELECTRON_RUN_AS_NODE" = "1" ]; then echo 31.2.0; exit 0; fi\nexec sleep 30\n', { mode: 0o755 });
+  let t = Date.now();
+  assert.equal(verifyNodeBinary(elec), false);
+  assert.ok(Date.now() - t < 1500, `Electron answered as itself instead of timing out (${Date.now() - t} ms)`);
+  // A binary that ignores SIGTERM: spawnSync would wait for it forever.
+  const hung = path.join(dir, 'hung', 'node');
+  fs.mkdirSync(path.dirname(hung), { recursive: true });
+  fs.writeFileSync(hung, '#!/bin/sh\ntrap "" TERM\nsleep 30\n', { mode: 0o755 });
+  t = Date.now();
+  assert.equal(verifyNodeBinary(hung), false);
+  assert.ok(Date.now() - t < 6000, `the probe timeout holds (${Date.now() - t} ms)`);
 });
 
 ok('a node --version probe is cached', () => {

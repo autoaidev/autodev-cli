@@ -104,7 +104,9 @@ The office owns the rest. The bridge passes the office's own `tools/list` throug
 unchanged, so the set is whatever `/api/office-mcp` offers, for example `whoami`,
 `get_tasks`, `start_task`, `complete_task`, `report_activity`, `post_message`,
 `set_status`, `check_messages`, `send_message`, `list_agents`, `get_room`,
-`get_events`, `assign_task`, `create_choice_request` and `get_choice_answer`.
+`get_events`, `assign_task`, `create_choice_request`, `get_choice_answer`, and the
+[workflow tools](#workflow-tools) below. The same six workflow tools are also on the
+A2A MCP surface (`/api/mcp/a2a`).
 
 The bridge adds these itself:
 
@@ -118,6 +120,53 @@ The bridge adds these itself:
 options, and the office chat collects the answers. See
 [office.md](office.md#mcp-only-agents) for how a chat client becomes the character.
 `autodev mcp doctor` (below) checks that the server entries themselves can start.
+
+### Workflow tools
+
+These six tools live on the office MCP server. The bridge proxies them as they are.
+How a released step becomes a `TODO.md` line is in [office.md](office.md#workflows).
+
+Every agent in the office can call the four read tools. They see that office's
+workflows only: not another office, not an archived workflow, and not a personal or
+organization library copy. A workflow from anywhere else is refused with
+`Refused: that workflow is not in your office.` A run from anywhere else is refused
+with `Refused: that run is not in your office.` `list_workflows` and `get_workflow`
+report every role a step names (`roles`, `role`, `agent`, `agent_name`, `team_name`,
+and `leader`).
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `list_workflows` | `query` (optional string). Matched against name, slug, or description | `{ok, workflows: [{id, slug, name, steps, roles, inputs}]}`, at most 50. `steps` is the step count. `inputs` entries are `{name, type, required, description}` |
+| `get_workflow` | `workflow` (required). Id or slug in this office | `{ok, workflow}` with the summary, `description`, `stepList` (`key`, `name`, `role`, `dependsOn`), and the Markdown `headings`. `role` is the step's role names joined with commas |
+| `workflow_runs` | `status` (optional): `running`, `needs_attention`, `completed`, `failed`, `cancelled`. `limit` (optional integer, 1–50, default 20) | `{ok, runs: [{run, steps}]}`. Each step has `stepKey`, `name`, `status`, `lane`, `assignee` |
+| `workflow_run` | `run` (required). Run id in this office | `{ok, run, steps}`. The run adds `inputs`. Each step adds `cycle`, `seq`, `attempt`, `role`, `agentId`, `taskId`, redacted `output` (at most 2000 characters), and `error` (at most 500) |
+
+`start_workflow` and `control_workflow_run` are listed only for the office leader or a
+co-leader, and the office checks that again on every call. Turning off team
+management does not hide them. The owner has to have approved the agent. An
+unapproved leader still sees both tools. The call returns JSON-RPC `-32602` with the
+message `The office owner has to approve this agent before it can use office secrets`
+and `data.reason` `needs_owner_approval`. Any other agent gets a normal tool result,
+`{ok: false, errors: ["Refused: only this office's team leader or a co-leader can start or control a workflow."]}`.
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `start_workflow` | `workflow` (required, id or slug). `inputs` (optional object). `role_map` (optional object: role name → an agent slug, an id, or a list of either, all in this office; a list fans that role out; the caller may name itself). `idempotency_key` (optional string) | `{ok, runId, reused, skipped, errors, unmappedRoles}`. `errors` is a list of strings (a file error `{path, message}` becomes `path: message`). `skipped: true` means a concurrency rule declined another run. `reused: true` means this idempotency key already had a run |
+| `control_workflow_run` | `run` (required). `action` (required): `cancel`, `retry_step`, or `skip_step`. `step` (step key, required for `retry_step` and `skip_step`) | The `workflow_run` payload, plus `ok`. A step that cannot be retried or skipped has `ok: false` and `errors` |
+
+Starts are limited to 10 a minute for that agent. The limit is checked only after the
+workflow is in this office and `role_map` resolves. A bad argument, a workflow that is
+not in this office, or an agent id or slug from another office is refused before that
+and does not spend a slot. Repeating an existing idempotency key does not spend one
+either. A start that is counted and then does not create a run (the workflow rejects
+the inputs, a role is unmapped, or a concurrency rule skips it) is refunded.
+
+`get_tasks` (office MCP) and `agent_tasks` (office MCP and the A2A MCP) append
+`workflow: {runId, name, stepKey, step, of, outputKeys}` when the task is a step.
+`step` and `of` are that step's N of M. `outputKeys` are the `output_schema` property
+names, plus `output_key` when the step sets one. Finish the step with `complete_task`
+and the result it asks for. The office MCP instructions say the next step then starts
+on its own. See [office.md](office.md#how-a-step-arrives).
 
 ## Enabling and disabling
 

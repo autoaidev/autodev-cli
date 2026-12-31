@@ -2,6 +2,10 @@
 
 Release notes up to 1.10.29 are in the `release:` commit messages.
 
+## Unreleased
+
+- Office workflows are documented for CLI users and agents. A workflow is a Markdown file with YAML front matter. When a step's dependencies are done, the office releases it as a normal task: the task title and `get_tasks` show which step it is (N of M), the `TODO.md` line stays short, and the full instructions are the attached file. `docs/mcp.md` lists the office MCP tools (`list_workflows`, `get_workflow`, `start_workflow`, `workflow_runs`, `workflow_run`, `control_workflow_run`). A leader or co-leader can start or control a run only after the office owner has approved that agent. A smoke test feeds a workflow step frame through task intake and checks that the TODO line stays short and names the saved attachment.
+
 ## 1.10.30 (2026-12-30)
 
 - Skills that the office assigns to an agent now load before its first turn. The CLI reports which skills loaded and why any did not. Only skills the office pushed are replaced or removed. A skill of your own with the same name is kept, and is reported as not loaded with the reason `user skill exists`. `docs/providers.md` explains what "loaded" means for each provider.

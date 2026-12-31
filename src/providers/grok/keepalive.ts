@@ -31,7 +31,13 @@ export async function runKeepalive(opts: RunKeepaliveOpts): Promise<void> {
   const { socket, cwd, sidFile, bin, seed } = opts;
   const child = child_process.spawn(bin, ['agent', '--always-approve', '--leader', '--leader-socket', socket, 'stdio'], {
     cwd, stdio: ['pipe', 'pipe', 'ignore'],
-    env: { ...process.env, TERM: process.env['TERM'] || 'xterm-256color' },
+    // This process may itself be Electron-as-node. The grok child must not
+    // inherit ELECTRON_RUN_AS_NODE (a later `code` command would not open).
+    env: (() => {
+      const env: NodeJS.ProcessEnv = { ...process.env, TERM: process.env['TERM'] || 'xterm-256color' };
+      delete env['ELECTRON_RUN_AS_NODE'];
+      return env;
+    })(),
   });
   // spawn() does not throw when `bin` is missing — it emits 'error' later, and
   // with no listener that crashes this detached process (`Unhandled 'error' event`).

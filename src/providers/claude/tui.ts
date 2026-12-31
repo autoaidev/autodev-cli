@@ -12,6 +12,7 @@ import * as fs from 'fs';
 import { RateLimitDetector } from '../../rateLimit';
 import { buildTaskProtocolBlock } from '../../messageBuilder';
 import { claudeAttachedArgs } from '../../core/attachedFolder';
+import { captureHostElectronRunAsNode } from '../../core/childEnv';
 import { killProcessTree } from '../../core/killProcessTree';
 import { CANCELLED_EXIT_CODE, cancelBudget, cancelGraceMs, waitUntil, withTimeout } from '../base/cancel';
 
@@ -215,6 +216,10 @@ async function getOrCreateClient(
   }
 
   const lib = _getLib();
+  // The SDK merges this process's env into the claude child. Drop the desktop
+  // app's ELECTRON_RUN_AS_NODE first so a `code` command inside Claude still
+  // opens the editor. Idempotent if cli.ts already captured it.
+  captureHostElectronRunAsNode();
 
   // Deliver the STANDING protocol ONCE via Claude's native system prompt, set at
   // session init. The same text is sourced from buildTaskProtocolBlock() — the

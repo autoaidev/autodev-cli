@@ -25,6 +25,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as child_process from 'child_process';
+import { childProcessEnv } from '../../core/childEnv';
 import { AcpSession, decodeAcpUpdateStandard } from '../acp/AcpSession';
 import type { AcpHostHooks, AcpLaunchSpec, AcpTurnResult } from '../acp/AcpSession';
 import { eventTypeFor } from '../base/ProviderNormalizer';
@@ -95,7 +96,7 @@ let _opencodeAcpSupported: boolean | null = null;
 export function opencodeAcpSupported(): boolean {
   if (_opencodeAcpSupported !== null) { return _opencodeAcpSupported; }
   try {
-    const out = child_process.execSync(`${OPENCODE_BIN} acp --help 2>&1`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000 });
+    const out = child_process.execSync(`${OPENCODE_BIN} acp --help 2>&1`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000, env: childProcessEnv() });
     _opencodeAcpSupported = /Agent Client Protocol|\bACP\b/i.test(out);
   } catch { _opencodeAcpSupported = false; }
   return _opencodeAcpSupported;

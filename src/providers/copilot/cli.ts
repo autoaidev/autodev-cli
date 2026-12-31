@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import { exec } from 'child_process';
+import { childProcessEnv } from '../../core/childEnv';
 import * as path from 'path';
 import { copilotMcpConfigPath } from '../../configManager';
 import { isAttachedRoot, isOfficeMcpName } from '../../core/attachedFolder';
@@ -117,7 +118,7 @@ export function probeCopilotSession(
   return new Promise(resolve => {
     const cmd = `copilot --yolo --allow-all --allow-all-paths --allow-all-urls --allow-all-tools --output-format json -p "session-init"`;
     log(`Copilot CLI probe: ${cmd}`);
-    exec(cmd, { cwd, encoding: 'utf8', timeout: 30000 }, (_err, stdout) => {
+    exec(cmd, { cwd, encoding: 'utf8', timeout: 30000, env: childProcessEnv() }, (_err, stdout) => {
       const match = (stdout ?? '').match(/"sessionId"\s*:\s*"([^"]+)"/);
       const id = match?.[1];
       log(`Copilot CLI probe result: ${id ?? 'no session ID found'}`);

@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { spawnSync } from 'child_process';
+import { childProcessEnv } from './childEnv';
 
 // ---------------------------------------------------------------------------
 // .autodev/CONTROL.md — opt-in "keep-on-green" control spec.
@@ -177,6 +178,7 @@ export function runVerify(commands: string[], cwd: string, timeoutMs: number): V
         encoding: 'utf8',
         timeout: timeoutMs > 0 ? timeoutMs : undefined,
         maxBuffer: 8 * 1024 * 1024,
+        env: childProcessEnv(),
       });
     } catch (e) {
       return { ok: false, output: `${output}\n$ ${cmd}\n${e instanceof Error ? e.message : String(e)}`.trim(), code: 1, timedOut: false };

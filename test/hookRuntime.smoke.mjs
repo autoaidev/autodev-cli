@@ -15,9 +15,12 @@ const {
   hookCommandRuntime,
   repairWorkspaceHookRuntimes,
   resolveSafeNodeBinary,
+  nodeCandidatePaths,
+  clearNodeProbeCache,
+  verifyNodeBinary,
   NO_SAFE_NODE_WARNING,
 } = await import('../out/core/hookRuntime.js');
-const { installHooks } = await import('../out/hooksManager.js');
+const { installHooks, areClaudeHooksInstalled, areCopilotHooksInstalled } = await import('../out/hooksManager.js');
 
 const EDITORS = [
   'code',
@@ -196,7 +199,20 @@ ok('the desktop app env contract: AUTODEV_SKIP_HOOKS wins, AUTODEV_HOOK_NODE is 
   if (/^node(\.exe)?$/i.test(path.basename(process.execPath))) {
     assert.equal(resolveSafeNodeBinary({ PATH: '', AUTODEV_HOOK_NODE: process.execPath }, '/usr/share/code/code', '30.0.0'), process.execPath);
   }
-  assert.equal(resolveSafeNodeBinary({ PATH: '', AUTODEV_HOOK_NODE: '/usr/share/code/code' }, '/usr/share/code/code', '30.0.0'), null);
+  // A pin that is not node is ignored. With no PATH and no well-known install,
+  // the result is null — not the editor. A real node in a common location is
+  // used instead of failing closed.
+  const home = fs.realpathSync(makeTmp('autodev-hook-pin-'));
+  const sys = fs.realpathSync(makeTmp('autodev-hook-pin-sys-'));
+  const env = { PATH: '', HOME: home, USERPROFILE: home, AUTODEV_HOOK_NODE: '/usr/share/code/code' };
+  const search = { home, systemRoot: sys };
+  assert.equal(resolveSafeNodeBinary(env, '/usr/share/code/code', '30.0.0', search), null);
+  writeNodeShim(path.join(sys, 'usr/local/bin/node'));
+  clearNodeProbeCache();
+  assert.equal(
+    resolveSafeNodeBinary(env, '/usr/share/code/code', '30.0.0', search),
+    path.join(sys, 'usr/local/bin/node'),
+  );
 });
 
 ok('unparseable settings are not rewritten', () => {
@@ -233,7 +249,7 @@ ok('with no node runtime, only the unsafe AutoDev commands are removed', () => {
   assert.ok(!JSON.stringify(after).includes('/usr/share/code/code'));
 });
 
-ok('no node under an editor host installs nothing (the Windows failure mode)', () => {
+ok('an editor host never bakes the editor into hooks', () => {
   const savedExec = process.execPath;
   const savedElectron = process.versions.electron;
   const savedPath = process.env.PATH;
@@ -249,11 +265,21 @@ ok('no node under an editor host installs nothing (the Windows failure mode)', (
     delete process.env.Path;
     const root = fs.realpathSync(makeTmp('autodev-hook-nonode-'));
     const result = installHooks('project', root);
-    assert.equal(result.installed, false);
-    assert.equal(result.warning, NO_SAFE_NODE_WARNING);
-    assert.ok(!fs.existsSync(path.join(root, '.claude', 'settings.json')));
-    assert.ok(!fs.existsSync(path.join(root, '.github', 'copilot', 'settings.json')));
-    assert.ok(!fs.existsSync(path.join(root, '.autodev', 'scripts', 'hook-append.mjs')));
+    const texts = ['.claude/settings.json', '.github/copilot/settings.json']
+      .map((rel) => path.join(root, rel))
+      .filter((f) => fs.existsSync(f))
+      .map((f) => fs.readFileSync(f, 'utf8'))
+      .join('\n');
+    assert.ok(!texts.includes('Code.exe'), texts);
+    assert.ok(!texts.includes('ELECTRON_RUN_AS_NODE'), texts);
+    if (!result.installed) {
+      assert.equal(result.warning, NO_SAFE_NODE_WARNING);
+      assert.equal(texts, '');
+      assert.ok(!fs.existsSync(path.join(root, '.autodev', 'scripts', 'hook-append.mjs')));
+    } else {
+      // A machine with Node in a well-known location (not on PATH) may install.
+      assert.match(texts, /node/i);
+    }
   } finally {
     Object.defineProperty(process, 'execPath', { value: savedExec, configurable: true, writable: true });
     if (savedElectron === undefined) { delete process.versions.electron; }
@@ -314,5 +340,213 @@ ok('hooks doctor --fix rewrites a workspace and a second run is clean', () => {
   console.log('  ✓ mcp doctor reports a bad hook runtime and does not rewrite it');
   pass++;
 }
+
+function writeNodeShim(file, { electron = false, logFile = null } = {}) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const logLine = logFile ? `printf '%s\\n' "$1" >> ${JSON.stringify(logFile)}\n` : '';
+  const id = electron ? 'echo 28.0.0' : 'printf "\\n"';
+  const body = `#!/bin/sh\n${logLine}if [ "$1" = "--version" ]; then echo v22.14.0; exit 0; fi\nif [ "$1" = "-p" ]; then ${id}; exit 0; fi\nexit 1\n`;
+  fs.writeFileSync(file, body, { mode: 0o755 });
+  fs.chmodSync(file, 0o755);
+}
+
+ok('node is found in Homebrew, nvm (newest), Volta, fnm, and asdf when PATH is empty', () => {
+  clearNodeProbeCache();
+  const cases = [
+    {
+      name: 'homebrew',
+      place: (home, sys) => path.join(sys, 'opt/homebrew/bin/node'),
+    },
+    {
+      name: 'nvm-newest',
+      place: (home) => path.join(home, '.nvm/versions/node/v22.14.0/bin/node'),
+      prep: (home) => {
+        fs.mkdirSync(path.join(home, '.nvm/versions/node/v9.0.0/bin'), { recursive: true });
+        fs.mkdirSync(path.join(home, '.nvm/versions/node/v10.0.0/bin'), { recursive: true });
+        writeNodeShim(path.join(home, '.nvm/versions/node/v10.0.0/bin/node'));
+        writeNodeShim(path.join(home, '.nvm/versions/node/v18.20.0/bin/node'));
+      },
+    },
+    {
+      name: 'volta',
+      place: (home) => path.join(home, '.volta/bin/node'),
+    },
+    {
+      name: 'fnm',
+      place: (home) => path.join(home, '.fnm/aliases/default/bin/node'),
+    },
+    {
+      name: 'asdf',
+      place: (home) => path.join(home, '.asdf/shims/node'),
+    },
+    {
+      name: 'usr-bin',
+      place: (_home, sys) => path.join(sys, 'usr/bin/node'),
+    },
+  ];
+  for (const c of cases) {
+    const home = fs.realpathSync(makeTmp(`autodev-node-${c.name}-`));
+    const sys = fs.realpathSync(makeTmp(`autodev-node-${c.name}-sys-`));
+    if (c.prep) { c.prep(home); }
+    const bin = c.place(home, sys);
+    writeNodeShim(bin);
+    clearNodeProbeCache();
+    const found = resolveSafeNodeBinary({ PATH: '', HOME: home, USERPROFILE: home }, '/usr/share/code/code', '30.0.0', { home, systemRoot: sys });
+    assert.equal(found, bin, c.name);
+  }
+});
+
+ok('nvm version order is numeric, newest first, and windows install paths are listed', () => {
+  const home = fs.realpathSync(makeTmp('autodev-node-order-'));
+  for (const v of ['v9.0.0', 'v10.0.0', 'v20.9.0', 'v20.10.0']) {
+    fs.mkdirSync(path.join(home, '.nvm/versions/node', v, 'bin'), { recursive: true });
+  }
+  const listed = nodeCandidatePaths({ PATH: '', HOME: home, USERPROFILE: home }, { home, systemRoot: '/no-such-root', platform: 'linux' });
+  const nvm = listed.filter((p) => p.includes(`${path.sep}.nvm${path.sep}`));
+  assert.deepEqual(nvm.map((p) => p.split(path.sep).slice(-3, -2)[0]), ['v20.10.0', 'v20.9.0', 'v10.0.0', 'v9.0.0']);
+  const win = nodeCandidatePaths({
+    PATH: '',
+    ProgramFiles: 'C:\\Program Files',
+    LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local',
+    NVM_SYMLINK: 'C:\\nvm\\symlink',
+    HOME: 'C:\\Users\\me',
+  }, { platform: 'win32', home: 'C:\\Users\\me', systemRoot: '/no-such-root' });
+  const norm = win.map((p) => p.replace(/\\/g, '/').toLowerCase());
+  assert.ok(norm.some((p) => p.endsWith('/program files/nodejs/node.exe')), norm.join('\n'));
+  assert.ok(norm.some((p) => p.endsWith('/appdata/local/programs/nodejs/node.exe')), norm.join('\n'));
+  assert.ok(norm.some((p) => p.endsWith('/nvm/symlink/node.exe')), norm.join('\n'));
+});
+
+ok('a broken newest nvm install is skipped for an older real node', () => {
+  clearNodeProbeCache();
+  const home = fs.realpathSync(makeTmp('autodev-node-nvm-skip-'));
+  const sys = fs.realpathSync(makeTmp('autodev-node-nvm-skip-sys-'));
+  writeNodeShim(path.join(home, '.nvm/versions/node/v22.14.0/bin/node'), { electron: true });
+  const older = path.join(home, '.nvm/versions/node/v20.11.0/bin/node');
+  writeNodeShim(older);
+  const found = resolveSafeNodeBinary(
+    { PATH: '', HOME: home, USERPROFILE: home },
+    '/usr/share/code/code',
+    '30.0.0',
+    { home, systemRoot: sys },
+  );
+  assert.equal(found, older);
+});
+
+ok('an Electron binary named node is skipped, and a PATH node wins over Homebrew', () => {
+  clearNodeProbeCache();
+  const home = fs.realpathSync(makeTmp('autodev-node-elec-'));
+  const sys = fs.realpathSync(makeTmp('autodev-node-elec-sys-'));
+  const pathDir = fs.realpathSync(makeTmp('autodev-node-elec-path-'));
+  writeNodeShim(path.join(pathDir, 'node'), { electron: true });
+  const brew = path.join(sys, 'opt/homebrew/bin/node');
+  writeNodeShim(brew);
+  const found = resolveSafeNodeBinary({ PATH: pathDir, HOME: home, USERPROFILE: home }, '/usr/share/code/code', '30.0.0', { home, systemRoot: sys });
+  assert.equal(found, brew);
+  const goodDir = fs.realpathSync(makeTmp('autodev-node-pathwin-'));
+  writeNodeShim(path.join(goodDir, 'node'));
+  clearNodeProbeCache();
+  const preferPath = resolveSafeNodeBinary({ PATH: goodDir, HOME: home, USERPROFILE: home }, '/usr/share/code/code', '30.0.0', { home, systemRoot: sys });
+  assert.equal(preferPath, path.join(goodDir, 'node'));
+});
+
+ok('a real Electron named node is rejected at once, and a hung node cannot block past the timeout', () => {
+  clearNodeProbeCache();
+  const dir = fs.realpathSync(makeTmp('autodev-node-hang-'));
+  // Electron without ELECTRON_RUN_AS_NODE: --version prints its own vX.Y.Z and
+  // `-p` would open a window (here: hang). With the flag it runs as node.
+  const elec = path.join(dir, 'elec', 'node');
+  fs.mkdirSync(path.dirname(elec), { recursive: true });
+  fs.writeFileSync(elec, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo v31.2.0; exit 0; fi\nif [ "$ELECTRON_RUN_AS_NODE" = "1" ]; then echo 31.2.0; exit 0; fi\nexec sleep 30\n', { mode: 0o755 });
+  let t = Date.now();
+  assert.equal(verifyNodeBinary(elec), false);
+  assert.ok(Date.now() - t < 1500, `Electron answered as itself instead of timing out (${Date.now() - t} ms)`);
+  // A binary that ignores SIGTERM: spawnSync would wait for it forever.
+  const hung = path.join(dir, 'hung', 'node');
+  fs.mkdirSync(path.dirname(hung), { recursive: true });
+  fs.writeFileSync(hung, '#!/bin/sh\ntrap "" TERM\nsleep 30\n', { mode: 0o755 });
+  t = Date.now();
+  assert.equal(verifyNodeBinary(hung), false);
+  assert.ok(Date.now() - t < 6000, `the probe timeout holds (${Date.now() - t} ms)`);
+});
+
+ok('a node --version probe is cached', () => {
+  clearNodeProbeCache();
+  const home = fs.realpathSync(makeTmp('autodev-node-cache-'));
+  const sys = fs.realpathSync(makeTmp('autodev-node-cache-sys-'));
+  const logFile = path.join(home, 'probes.log');
+  const bin = path.join(sys, 'usr/local/bin/node');
+  writeNodeShim(bin, { logFile });
+  const env = { PATH: '', HOME: home, USERPROFILE: home };
+  const a = resolveSafeNodeBinary(env, '/usr/share/code/code', '30.0.0', { home, systemRoot: sys });
+  const b = resolveSafeNodeBinary(env, '/usr/share/code/code', '30.0.0', { home, systemRoot: sys });
+  assert.equal(a, bin);
+  assert.equal(b, bin);
+  const lines = fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean);
+  assert.deepEqual(lines, ['--version', '-p'], `probe ran once, got ${lines.join(',')}`);
+});
+
+ok('no well-known node means hooks stay uninstalled under an editor host', () => {
+  clearNodeProbeCache();
+  const home = fs.realpathSync(makeTmp('autodev-node-none-'));
+  const sys = fs.realpathSync(makeTmp('autodev-node-none-sys-'));
+  assert.equal(resolveSafeNodeBinary({ PATH: '', HOME: home, USERPROFILE: home }, '/usr/share/code/code', '30.0.0', { home, systemRoot: sys }), null);
+});
+
+ok('the hooks backup is refreshed when the file changed since the last backup', () => {
+  const root = fs.realpathSync(makeTmp('autodev-hook-bak-'));
+  const claude = path.join(root, '.claude', 'settings.json');
+  writeJson(claude, {
+    hooks: { PreToolUse: [{ __autodev_hooks__: true, matcher: '', hooks: [{ type: 'command', command: BAD }] }] },
+  }, 2);
+  repairWorkspaceHookRuntimes(root, { fix: true, nodeBin: '/usr/bin/node' });
+  const bak = claude + '.autodev-hooks.bak';
+  const firstBak = fs.readFileSync(bak, 'utf8');
+  assert.ok(firstBak.includes('/usr/share/code/code'));
+  const editedCmd = '"/usr/share/code/code" "/ws/.autodev/scripts/hook-append.mjs" "/ws/.autodev/hooks-events.jsonl" --touched';
+  writeJson(claude, {
+    theme: 'kept-edit',
+    hooks: { PreToolUse: [{ __autodev_hooks__: true, matcher: '', hooks: [{ type: 'command', command: editedCmd }] }] },
+  }, 2);
+  const beforeRepair = fs.readFileSync(claude, 'utf8');
+  repairWorkspaceHookRuntimes(root, { fix: true, nodeBin: '/usr/bin/node' });
+  assert.equal(fs.readFileSync(bak, 'utf8'), beforeRepair, 'backup is the file as it was just before this rewrite');
+  assert.ok(fs.readFileSync(bak, 'utf8').includes('kept-edit'));
+  assert.notEqual(fs.readFileSync(bak, 'utf8'), firstBak);
+  const after = fs.readFileSync(claude, 'utf8');
+  assert.ok(after.includes('/usr/bin/node'));
+  assert.ok(after.includes('kept-edit'));
+  assert.ok(!after.includes('/usr/share/code/code'));
+});
+
+ok('areClaudeHooksInstalled and areCopilotHooksInstalled do not write', () => {
+  const root = fs.realpathSync(makeTmp('autodev-hook-nowrite-'));
+  const claude = path.join(root, '.claude', 'settings.json');
+  const copilot = path.join(root, '.github', 'copilot', 'settings.json');
+  const script = path.join(root, '.autodev', 'scripts', 'hook-append.mjs');
+  writeJson(claude, {
+    hooks: {
+      PostToolBatch: [{ __autodev_hooks__: true, matcher: '', hooks: [{ type: 'command', command: 'echo obsolete' }] }],
+      PreToolUse: [{ __autodev_hooks__: true, matcher: '', hooks: [{ type: 'command', command: BAD }] }],
+    },
+  }, 2);
+  writeJson(copilot, {
+    hooks: { preToolUse: [{ type: 'command', bash: BAD, powershell: BAD, timeoutSec: 30 }] },
+  }, 2);
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.writeFileSync(script, '// stale hook script\n');
+  const snap = (file) => fs.readFileSync(file);
+  const before = [claude, copilot, script].map(snap);
+  assert.equal(areClaudeHooksInstalled(root), false);
+  assert.equal(areCopilotHooksInstalled(root), false);
+  const after = [claude, copilot, script].map(snap);
+  assert.deepEqual(after.map((b) => b.toString('utf8')), before.map((b) => b.toString('utf8')));
+  assert.ok(!fs.existsSync(claude + '.autodev-hooks.bak'));
+  assert.ok(!fs.existsSync(copilot + '.autodev-hooks.bak'));
+  const bare = fs.realpathSync(makeTmp('autodev-hook-nowrite-bare-'));
+  assert.equal(areClaudeHooksInstalled(bare), false);
+  assert.equal(areCopilotHooksInstalled(bare), false);
+  assert.deepEqual(fs.readdirSync(bare), []);
+});
 
 console.log(`\n${pass} checks passed`);

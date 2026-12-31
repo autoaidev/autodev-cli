@@ -15,6 +15,7 @@
  */
 import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 import { spawn } from 'child_process';
+import { childProcessEnv } from './childEnv';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
 import * as http from 'http';
 import * as https from 'https';
@@ -506,6 +507,7 @@ export function openSystemBrowser(url: string): boolean {
   try {
     const child = spawn(spec.cmd, spec.args, {
       detached: true,
+      env: childProcessEnv(),
       stdio: 'ignore',
       windowsVerbatimArguments: spec.windowsVerbatimArguments === true,
     });

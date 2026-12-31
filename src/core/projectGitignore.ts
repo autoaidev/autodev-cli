@@ -121,7 +121,7 @@ function gitDirFromDotGit(dir: string): string | null {
 /** A clean env for our git calls (an inherited GIT_DIR etc. must not redirect them). */
 export function gitEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
-  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_PREFIX']) { delete env[k]; }
+  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_PREFIX', 'ELECTRON_RUN_AS_NODE']) { delete env[k]; }
   return env;
 }
 

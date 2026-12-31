@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import { childProcessEnv } from './core/childEnv';
 import { log } from './logger';
 
 export type IdeId = 'vscode' | 'cursor';
@@ -73,9 +74,9 @@ export function launchIde(ide: IdeId, cwd: string, opts: { newWindow?: boolean }
     }
     const child = isWin
       ? spawn('cmd.exe', ['/d', '/s', '/c', winCmd], {
-          cwd, detached: true, stdio: 'ignore', windowsVerbatimArguments: true,
+          cwd, detached: true, env: childProcessEnv(), stdio: 'ignore', windowsVerbatimArguments: true,
         })
-      : spawn(exe, args, { cwd, detached: true, stdio: 'ignore' });
+      : spawn(exe, args, { cwd, detached: true, env: childProcessEnv(), stdio: 'ignore' });
     child.unref();
     log.success(`Launched ${info.label} → ${cwd}`);
     return true;
@@ -99,11 +100,12 @@ function spawnIdeCliPiped(exe: string, args: string[]): { status: number | null;
   if (process.platform === 'win32') {
     const r = spawnSync('cmd.exe', ['/d', '/s', '/c', buildWinCmd(exe, args)], {
       encoding: 'utf8',
+      env: childProcessEnv(),
       windowsVerbatimArguments: true,
     });
     return { status: r.status, stdout: typeof r.stdout === 'string' ? r.stdout : '' };
   }
-  const r = spawnSync(exe, args, { encoding: 'utf8' });
+  const r = spawnSync(exe, args, { encoding: 'utf8', env: childProcessEnv() });
   return { status: r.status, stdout: typeof r.stdout === 'string' ? r.stdout : '' };
 }
 
@@ -111,11 +113,12 @@ function spawnIdeCliInherit(exe: string, args: string[]): { status: number | nul
   if (process.platform === 'win32') {
     const r = spawnSync('cmd.exe', ['/d', '/s', '/c', buildWinCmd(exe, args)], {
       stdio: 'inherit',
+      env: childProcessEnv(),
       windowsVerbatimArguments: true,
     });
     return { status: r.status };
   }
-  const r = spawnSync(exe, args, { stdio: 'inherit' });
+  const r = spawnSync(exe, args, { stdio: 'inherit', env: childProcessEnv() });
   return { status: r.status };
 }
 

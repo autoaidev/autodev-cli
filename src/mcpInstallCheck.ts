@@ -10,6 +10,7 @@
 // ---------------------------------------------------------------------------
 
 import { spawn } from 'child_process';
+import { childProcessEnv } from './core/childEnv';
 import { spawnSpec, type SpawnSpec } from './core/noShell';
 
 export type McpInstallStatus = 'installed' | 'missing-runner' | 'missing-package' | 'unknown';
@@ -92,6 +93,7 @@ function _runProbe(cmd: string, args: string[], timeoutMs: number): Promise<{ co
     try {
       proc = spawn(spec.command, spec.args, {
         shell: false,
+        env: childProcessEnv(),
         windowsHide: true,
         windowsVerbatimArguments: spec.windowsVerbatimArguments === true,
         stdio: ['ignore', 'pipe', 'ignore'],

@@ -35,6 +35,7 @@ import { fmtNode, renderNeighbors, renderMap, renderSearch, renderToc } from '..
 import { createOperateStatusController, classifyHook } from '../core/operateStatus';
 import { newestGrokSessionDir } from '../providers/grok/sessions';
 import { parseGrokEventLine, classifyGrokActivity, grokEventToHook, isOfficeMcpToolName, grokAssistantText } from '../core/grokEvents';
+import { childProcessEnv } from '../core/childEnv';
 import { applyTelemetryEnv } from '../core/providerTelemetry';
 import { pruneAllHookEvents, rebasePrunedOffset } from '../core/hookEventsPrune';
 
@@ -1539,7 +1540,7 @@ export function mcpOperateCommand(program: Command): void {
         };
         const runWorker = (prompt: string): Promise<string> => new Promise((resolve) => {
           logErr(`🤖 autonomy: working — ${prompt.slice(0, 70).replace(/\n/g, ' ')}…`);
-          const workerEnv = { ...process.env };
+          const workerEnv = childProcessEnv();
           applyTelemetryEnv('claude', workerEnv);
           const child = spawn('claude', ['--dangerously-skip-permissions', '--strict-mcp-config', '--mcp-config', workerMcp, '-p', prompt], { cwd, env: workerEnv, stdio: ['ignore', 'pipe', 'pipe'] });
           let out = '';

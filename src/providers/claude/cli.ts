@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { exec } from 'child_process';
 import { claudeAttachedShellArgs, isAttachedRoot } from '../../core/attachedFolder';
+import { childProcessEnv } from '../../core/childEnv';
 
 // ---------------------------------------------------------------------------
 // Claude project-folder / JSONL session helpers
@@ -517,7 +518,7 @@ export function probeClaudeSession(
   return new Promise(resolve => {
     const cmd = `claude --dangerously-skip-permissions${claudeAttachedShellArgs(cwd)} --output-format json -p "."` ;
     log(`Claude CLI probe: ${cmd}`);
-    exec(cmd, { cwd, encoding: 'utf8', timeout: 30000 }, (_err, stdout) => {
+    exec(cmd, { cwd, encoding: 'utf8', timeout: 30000, env: childProcessEnv() }, (_err, stdout) => {
       const id = (stdout ?? '').match(/"session_id"\s*:\s*"([^"]+)"/)?.[1];
       log(`Claude CLI probe result: ${id ?? 'no session ID found'}`);
       resolve(id);
@@ -541,7 +542,7 @@ export function runClaudeCompact(
     // --resume re-attaches to the same session before running it.
     const cmd = `claude --dangerously-skip-permissions${claudeAttachedShellArgs(cwd)} --resume ${sessionId} -p "/compact"`;
     log(`Claude compact: ${cmd}`);
-    exec(cmd, { cwd, encoding: 'utf8', timeout: 180_000, maxBuffer: 32 * 1024 * 1024 }, (err, stdout) => {
+    exec(cmd, { cwd, encoding: 'utf8', timeout: 180_000, maxBuffer: 32 * 1024 * 1024, env: childProcessEnv() }, (err, stdout) => {
       if (err) {
         log(`Claude compact stderr: ${(err.message ?? '').slice(0, 300)}`);
         reject(err);
@@ -566,7 +567,7 @@ export function runClaudeClear(
   return new Promise((resolve, reject) => {
     const cmd = `claude --dangerously-skip-permissions${claudeAttachedShellArgs(cwd)} --resume ${sessionId} -p "/clear"`;
     log(`Claude clear: ${cmd}`);
-    exec(cmd, { cwd, encoding: 'utf8', timeout: 60_000, maxBuffer: 32 * 1024 * 1024 }, (err, stdout) => {
+    exec(cmd, { cwd, encoding: 'utf8', timeout: 60_000, maxBuffer: 32 * 1024 * 1024, env: childProcessEnv() }, (err, stdout) => {
       if (err) {
         log(`Claude clear stderr: ${(err.message ?? '').slice(0, 300)}`);
         reject(err);

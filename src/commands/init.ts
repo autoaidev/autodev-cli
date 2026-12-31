@@ -5,7 +5,7 @@ import { log } from '../logger';
 import { SETTINGS_DEFAULTS, omitDefaultedKeys } from '../core/settingsLoader';
 import { writeFileSecure } from '../core/secureFile';
 import { ensureProjectIgnore, projectIgnoreTarget } from '../core/projectGitignore';
-import { installHooks, areHooksInstalled } from '../hooksManager';
+import { installHooks, areHooksInstalled, repairWorkspaceHooks } from '../hooksManager';
 import {
   IdeId,
   isIdeId,
@@ -137,6 +137,7 @@ export function runInit(workspacePath: string | undefined, opts: InitOpts): void
   // for this workspace. Skipped with --no-hooks, or if already installed.
   if (opts.hooks !== false) {
     try {
+      try { repairWorkspaceHooks(cwd); } catch (e) { log.warn(`Hooks repair skipped: ${(e as Error).message}`); }
       if (!areHooksInstalled('project', cwd)) {
         const installed = installHooks('project', cwd);
         if (installed.installed) {

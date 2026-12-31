@@ -9,6 +9,7 @@
 // ---------------------------------------------------------------------------
 
 import { spawn, ChildProcessWithoutNullStreams } from 'child_process';
+import { childProcessEnv } from './core/childEnv';
 
 export interface EmailTestEnv {
   MCP_EMAIL_SERVER_ACCOUNT_NAME: string;
@@ -181,7 +182,7 @@ function _humanResult(name: string, result: Record<string, unknown>): string {
 
 export async function testEmailViaMcp(env: EmailTestEnv): Promise<ServerTestResult> {
   const steps: ServerTestResult['steps'] = [];
-  const fullEnv: NodeJS.ProcessEnv = { ...process.env, ...env };
+  const fullEnv: NodeJS.ProcessEnv = childProcessEnv(process.env, env);
   const cmd = 'uvx';
   const args = ['mcp-email-server@latest', 'stdio'];
 

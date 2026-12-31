@@ -23,6 +23,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { childProcessEnv, ELECTRON_RUN_AS_NODE } from '../../core/childEnv';
 
 export const GROK_TRACE_ENV = 'GROK_TELEMETRY_TRACE_UPLOAD';
 /** Marks a GROK_TELEMETRY_TRACE_UPLOAD value WE set (so it is not mistaken for
@@ -103,9 +104,13 @@ export function applyGrokTracePolicyToProcess(): GrokTracePolicy {
 
 /** Spawn env for a grok child: `base` (default process.env) with the policy applied. */
 export function grokSpawnEnv(extra: Record<string, string | undefined> = {}, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env: Record<string, string | undefined> = { ...base, ...extra };
+  // The keepalive passes ELECTRON_RUN_AS_NODE so an Electron host runs that
+  // script as Node. Every other grok child (the leader, headless grok) must
+  // not inherit it — a `code` command inside the agent would open as Node.
+  const keepElectron = Object.prototype.hasOwnProperty.call(extra, ELECTRON_RUN_AS_NODE);
+  const env = childProcessEnv(base, extra, { keepElectronRunAsNode: keepElectron });
   applyGrokTraceEnv(env, currentGrokTracePolicy());
-  return env as NodeJS.ProcessEnv;
+  return env;
 }
 
 /** The one loop-start line. PURE. */

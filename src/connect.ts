@@ -10,7 +10,7 @@ import { clearWarning, recordWarning } from './core/warnings';
 import { isAttachedRoot, isListedCharacterFolder, soulFilePath } from './core/attachedFolder';
 import { skillsRelDir } from './core/projectSkills';
 import { writeFileSecure } from './core/secureFile';
-import { installHooks, areHooksInstalled } from './hooksManager';
+import { installHooks, areHooksInstalled, repairWorkspaceHooks } from './hooksManager';
 import { ConfigManager } from './configManager';
 import { redactSecrets, redactUrl } from './core/redactSecrets';
 import { addUserMcpCredResolveOrigin, payloadResolveOrigin } from './core/mcpCredResolveHosts';
@@ -512,6 +512,8 @@ export function applyWsUrl(cwd: string, wsUrl: string, opts: BindOpts = {}): voi
 function ensureHooksInstalled(cwd: string): void {
   try {
     // Repair editor/app runtimes even when the hooks already count as installed.
+    // The yes/no check does not write; this is the write.
+    try { repairWorkspaceHooks(cwd); } catch (e) { log.warn(`  hooks repair skipped: ${(e as Error).message}`); }
     if (!areHooksInstalled('project', cwd)) {
       const installed = installHooks('project', cwd);
       if (!installed.installed) { return; }

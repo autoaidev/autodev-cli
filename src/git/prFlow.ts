@@ -525,6 +525,7 @@ function run(bin: string, args: string[], cwd: string, timeoutMs: number, extraE
       GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true',
       ...extraEnv,
     };
+    delete env['ELECTRON_RUN_AS_NODE'];
     execFile(bin, args, { cwd, env, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
       const e = err as (NodeJS.ErrnoException & { code?: number | string }) | null;
       let code = 0;

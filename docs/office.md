@@ -200,10 +200,12 @@ steps:
 ### How a step arrives
 
 The office task title is `{workflow name} · {N}/{M} · {step name}`. That is step N of M,
-for example `Docs for a release · 2/4 · User guide pages`.
+for example `Docs for a release · 2/4 · User guide pages`. A lane, a loop cycle, or a
+loop row adds ` · {role}`. The title is cut at 100 characters.
 
-`get_tasks` (office MCP) and `agent_tasks` (office MCP and the A2A MCP) append the same
-facts as one JSON object on the task line:
+`get_tasks` (office MCP) appends the same facts as one JSON object on the task line, and
+`start_task` prints it under the task. `agent_tasks` (office MCP and the A2A MCP) lists
+them in a `Workflow steps` section after the tasks, one line per step:
 
 ```text
 workflow: {"runId":"…","name":"Docs for a release","stepKey":"guide","step":2,"of":4,"outputKeys":["summary"]}
@@ -211,8 +213,8 @@ workflow: {"runId":"…","name":"Docs for a release","stepKey":"guide","step":2,
 
 `step` is N and `of` is M. `outputKeys` are that step's `output_schema` property names,
 plus `output_key` when the step sets one. A task that is not a workflow step has no
-`workflow` object. A `runId` that belongs to another office is left off. When the run
-row is already gone, the note still shows the stored `runId`, name, step key, and N of
+`workflow` object. When the run belongs to another office, the task has no `workflow`
+object either. When the run row is already gone, the note still shows the stored `runId`, name, step key, and N of
 M, with empty `outputKeys`.
 
 The loop writes one `TODO.md` line from the short description. The office keeps that
@@ -246,11 +248,13 @@ co-leader. The office checks that again on every call. Turning off team manageme
 does not remove them. That switch still gates spawning and removing agents. The
 office owner has to have approved the agent before a start or a control call succeeds.
 A leader the owner has not approved still sees the tools. The call is refused with
-JSON-RPC `-32602`, the message `The office owner has to approve this agent before it can use office secrets`,
+JSON-RPC `-32602`, the message `The office owner has to approve this agent before it can use office secrets.`,
 and `data.reason` `needs_owner_approval`. Any other agent gets `ok: false` and an
 error that only the team leader or a co-leader can start or control a workflow.
 
-Tool arguments and return values are in [mcp.md](mcp.md#workflow-tools).
+Tool arguments, limits, and return values are in [mcp.md](mcp.md#workflow-tools): the
+idempotency key (per workflow, at most 120 characters), the `role_map` and `inputs`
+size limits, and what cancelling a finished run returns.
 
 ## Steering
 

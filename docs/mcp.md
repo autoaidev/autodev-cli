@@ -145,24 +145,38 @@ and `leader`).
 co-leader, and the office checks that again on every call. Turning off team
 management does not hide them. The owner has to have approved the agent. An
 unapproved leader still sees both tools. The call returns JSON-RPC `-32602` with the
-message `The office owner has to approve this agent before it can use office secrets`
+message `The office owner has to approve this agent before it can use office secrets.`
 and `data.reason` `needs_owner_approval`. Any other agent gets a normal tool result,
 `{ok: false, errors: ["Refused: only this office's team leader or a co-leader can start or control a workflow."]}`.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `start_workflow` | `workflow` (required, id or slug). `inputs` (optional object). `role_map` (optional object: role name → an agent slug, an id, or a list of either, all in this office; a list fans that role out; the caller may name itself). `idempotency_key` (optional string) | `{ok, runId, reused, skipped, errors, unmappedRoles}`. `errors` is a list of strings (a file error `{path, message}` becomes `path: message`). `skipped: true` means a concurrency rule declined another run. `reused: true` means this idempotency key already had a run |
-| `control_workflow_run` | `run` (required). `action` (required): `cancel`, `retry_step`, or `skip_step`. `step` (step key, required for `retry_step` and `skip_step`) | The `workflow_run` payload, plus `ok`. A step that cannot be retried or skipped has `ok: false` and `errors` |
+| `start_workflow` | `workflow` (required, id or slug). `inputs` (optional object, at most 64 KB as JSON). `role_map` (optional object: role name → an agent slug, an id, or a list of either, all in this office; a list fans that role out; the caller may name itself; at most 100 entries, 16 KB as JSON, and 100 agent refs in all). `idempotency_key` (optional string, at most 120 characters) | `{ok, runId, reused, skipped, errors, unmappedRoles}`. `errors` is a list of strings (a file error `{path, message}` becomes `path: message`). `skipped: true` means a concurrency rule declined another run. `reused: true` means this idempotency key already had a run of this workflow |
+| `control_workflow_run` | `run` (required). `action` (required): `cancel`, `retry_step`, or `skip_step`. `step` (step key, required for `retry_step` and `skip_step`) | The `workflow_run` payload, plus `ok`. A step that cannot be retried or skipped has `ok: false` and `errors`. Cancelling a run that has already completed or failed returns `ok: false` with `That run has already finished.`, and the run keeps its outcome. Cancelling a run that is already cancelled returns `ok: true` |
 
-Starts are limited to 10 a minute for that agent. The limit is checked only after the
-workflow is in this office and `role_map` resolves. A bad argument, a workflow that is
-not in this office, or an agent id or slug from another office is refused before that
-and does not spend a slot. Repeating an existing idempotency key does not spend one
-either. A start that is counted and then does not create a run (the workflow rejects
+The idempotency key is per workflow. The office stores it as that workflow's key, so
+the same key on another workflow starts that workflow instead of returning the first
+run, and an agent's key never matches a run started from the office UI. A key longer
+than 120 characters (counted in bytes) is refused with JSON-RPC `-32602`. A key that
+is empty or only spaces is the same as no key.
+
+An oversized `role_map` (more than 100 entries, more than 16 KB as JSON, or more than
+100 agent refs) is refused with JSON-RPC `-32602` (`role_map is too large.`), and so
+are `inputs` over 64 KB as JSON (`inputs are too large.`). These checks run before the
+office looks up the workflow, so such a call spends no throttle slot.
+
+Starts are limited to 10 a minute for that agent (the office's default). The limit is
+checked only after the workflow is in this office and `role_map` resolves. A bad
+argument, a workflow that is not in this office, or an agent id or slug that is not in
+this office is refused before that and does not spend a slot. An agent of another
+office and an agent that does not exist get the same refusal,
+`Refused: role_map names an agent that is not in your office.` Repeating an existing
+idempotency key does not spend one either. A start that is counted and then does not create a run (the workflow rejects
 the inputs, a role is unmapped, or a concurrency rule skips it) is refunded.
 
-`get_tasks` (office MCP) and `agent_tasks` (office MCP and the A2A MCP) append
-`workflow: {runId, name, stepKey, step, of, outputKeys}` when the task is a step.
+`get_tasks` and `start_task` (office MCP) add `workflow: {runId, name, stepKey, step,
+of, outputKeys}` to a task that is a step. `agent_tasks` (office MCP and the A2A MCP)
+appends a `Workflow steps` section with one `• <task id> workflow: {…}` line per step.
 `step` and `of` are that step's N of M. `outputKeys` are the `output_schema` property
 names, plus `output_key` when the step sets one. Finish the step with `complete_task`
 and the result it asks for. The office MCP instructions say the next step then starts

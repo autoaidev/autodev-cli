@@ -171,7 +171,10 @@ the workspace and named in the text the agent sees.
 - **Mid-turn injection** for claude-tui (stdin), copilot-sdk, opencode-sdk, grok-tui (tmux
   pane) and grok ACP: the message goes straight into the turn in progress.
 - **Everything else:** the steer is held in memory and appended to `TODO.md` at the next
-  turn boundary, then acknowledged.
+  turn boundary, then acknowledged. Two messages with the same words are both kept;
+  only a second frame of the same message id is dropped. Editing a message that is
+  still in that buffer replaces it, and the acknowledgement is for the new id. A
+  message the model has already read cannot be taken back.
 
 ## Presence
 

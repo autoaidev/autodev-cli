@@ -2,6 +2,12 @@
 
 Release notes up to 1.10.29 are in the `release:` commit messages.
 
+## Unreleased
+
+- Buffered instant messages are matched by message id. A second message that uses the same words is queued and acknowledged on its own. A second frame of the same message id is still ignored.
+- Editing an instant message that is still buffered replaces it. The model receives the edited text, the acknowledgement uses the new message id, and the log says the message was replaced while buffered. A message the model already read is unchanged.
+- The dummy provider marks the TODO line it was given when its turn finishes, including a timed sleep. A finished test turn is not followed by a reminder to mark that line.
+
 ## 1.10.30 (2026-12-30)
 
 - Skills that the office assigns to an agent now load before its first turn. The CLI reports which skills loaded and why any did not. Only skills the office pushed are replaced or removed. A skill of your own with the same name is kept, and is reported as not loaded with the reason `user skill exists`. `docs/providers.md` explains what "loaded" means for each provider.

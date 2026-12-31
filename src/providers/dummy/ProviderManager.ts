@@ -11,7 +11,7 @@ import { DummyProviderNormalizer } from './ProviderNormalizer';
 import { DummyProviderUsage } from './ProviderUsage';
 import { extractUserText, parseDummyCommand, parseDummyLongMarker } from './commands';
 import type { DummyLongCommand } from './commands';
-import { generateDummyTurn } from './traces';
+import { completeDummyTodo, generateDummyTurn } from './traces';
 import { DummyOfficeBridge, DummyOfficeConnect } from './office';
 import { HookEventFactory } from '../base/factories';
 import type { HookEvent } from '../base/types';
@@ -124,6 +124,9 @@ export class DummyProvider extends ProviderManager {
     this.sessions.appendMessages(req.root, sessionId, turn.transcript);
 
     try { fs.writeFileSync(req.stdoutFile, turn.stdout, 'utf8'); } catch { /* ignore */ }
+    // Before the exit file: the loop decides "done" vs "remind" from TODO.md
+    // the moment it sees the exit. A still-open line costs a whole reminder turn.
+    try { completeDummyTodo(req.root, prompt); } catch { /* ignore */ }
     try { fs.writeFileSync(req.exitFile, '0\n', 'utf8'); } catch { /* ignore */ }
     this.state.markIdle(req.root);
     ctx.log(`Dummy: turn complete (${turn.events.length} hook events)`);
@@ -167,6 +170,9 @@ export class DummyProvider extends ProviderManager {
         emit(factory.stop());
         emit(factory.sessionEnd('completed'));
         try { fs.appendFileSync(req.stdoutFile, `[dummy: ${long.mode} turn complete]\n`, 'utf8'); } catch { /* ignore */ }
+        // Same as a short turn: tick the named TODO line before the exit file,
+        // so the loop does not send a "mark TODO" reminder after a finished sleep.
+        try { completeDummyTodo(root, fs.readFileSync(req.combinedFile, 'utf8')); } catch { /* ignore */ }
         try { fs.writeFileSync(req.exitFile, '0\n', 'utf8'); } catch { /* ignore */ }
       } else if (how === 'cancelled') {
         emit(factory.toolEnd('Bash', { ...input, output: '[cancelled]' }, callId, true));

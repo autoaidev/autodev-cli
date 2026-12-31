@@ -171,6 +171,58 @@ await ok('AcpSession: Stop (cancelled primary prompt) does NOT send held steers 
   sess.close();
 });
 
+await ok('two instant messages with the same text are both delivered and acked', async () => {
+  const { root, poller, r } = setup('claude');
+  deliver(poller, steerFrame('d-1', 'same words', 'msg-1'));
+  deliver(poller, steerFrame('d-2', 'same words', 'msg-2'));
+  await sleep(30);
+  assert.deepEqual(acks(poller), [], 'same words are not a duplicate ack');
+  await r._drainPendingSteers(path.join(root, 'TODO.md'));
+  const todo = fs.readFileSync(path.join(root, 'TODO.md'), 'utf8');
+  assert.equal(todo.split('same words').length - 1, 2, todo);
+  assert.deepEqual([...acks(poller)].sort(), ['msg-1', 'msg-2']);
+});
+
+await ok('a second frame of the same message id is not queued twice', async () => {
+  const { root, poller, r } = setup('claude');
+  deliver(poller, steerFrame('d-1', 'same words', 'msg-1'));
+  deliver(poller, steerFrame('d-1-replay', 'same words', 'msg-1'));
+  await sleep(30);
+  await r._drainPendingSteers(path.join(root, 'TODO.md'));
+  const todo = fs.readFileSync(path.join(root, 'TODO.md'), 'utf8');
+  assert.equal(todo.split('same words').length - 1, 1, todo);
+  assert.ok(acks(poller).includes('msg-1'));
+  assert.ok(!acks(poller).includes('msg-2'));
+});
+
+await ok('edit while buffered delivers the edited text, acks the new id, and does not claim it was already read', async () => {
+  const { root, poller, r, logs } = setup('claude');
+  deliver(poller, steerFrame('d-1', '📨 Message from Ada: ship the old plan', 'msg-old'));
+  await sleep(20);
+  // The office sends these back to back: withdraw the unread copy, then the new text.
+  deliver(poller, { type: 'steer_withdrawn', messageId: 'msg-old' });
+  deliver(poller, steerFrame('d-2', '📨 Message from Ada (edited, replaces the earlier version if you already saw it): ship the new plan', 'msg-new'));
+  await sleep(30);
+  await r._drainPendingSteers(path.join(root, 'TODO.md'));
+  const todo = fs.readFileSync(path.join(root, 'TODO.md'), 'utf8');
+  assert.match(todo, /📨 Message from Ada: ship the new plan/);
+  assert.doesNotMatch(todo, /old plan/);
+  assert.doesNotMatch(todo, /already saw it/);
+  assert.deepEqual(acks(poller), ['msg-new']);
+  assert.ok(logs.some((l) => l.includes('replaced while buffered')), logs.join('\n'));
+  assert.ok(!logs.some((l) => l.includes('already read')), logs.join('\n'));
+});
+
+await ok('a buffered steer the model read via the office is still logged as read when no edit follows', async () => {
+  const { poller, r, logs } = setup('claude');
+  deliver(poller, steerFrame('d-1', 'read already', 'msg-1'));
+  await sleep(20);
+  assert.equal(r._withdrawSteer('msg-1'), true);
+  assert.ok(!logs.some((l) => l.includes('already read')), 'an edit may still be the next frame');
+  await sleep(1100);
+  assert.ok(logs.some((l) => /already read it via the office \(message msg-1\)/.test(l)), logs.join('\n'));
+});
+
 await ok('steerMode reported to the office matches how the provider takes a steer', async () => {
   const r = new TaskLoopRunner();
   assert.equal(r._steerMode('grok-acp'), 'step');

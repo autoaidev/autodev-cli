@@ -71,8 +71,9 @@ try {
     const early = await api.get(`/v1/tasks/${happyId}/result`);
     assert.equal(early.status, 409, early.text);
     assert.equal(early.json.error.code, 'invalid_state');
-    // The dummy never checks its own line off: the loop reminds once, then
-    // force-completes it (succeeded{verified:false, reason:forced_done}).
+    // The dummy checks off the line the turn named, so the loop sees the
+    // agent finish it (succeeded{verified:true, reason:agent_done}) with no
+    // reminder turn.
     assert.equal(fs.readFileSync(todo, 'utf8').split('\n').filter((l) => l.includes(happyId)).length, 1, 'one TODO line for the idempotent submit');
     await ts.waitFor((e) => e.event === 'task.state' && e.data.data.to === 'succeeded', 40_000, 'succeeded');
     const states = ts.events.filter((e) => e.event === 'task.state').map((e) => e.data.data.to);
@@ -82,8 +83,8 @@ try {
     const res = await api.get(`/v1/tasks/${happyId}/result`);
     assert.equal(res.status, 200, res.text);
     assert.equal(res.json.task.state, 'succeeded');
-    assert.equal(res.json.task.verified, false);
-    assert.equal(res.json.task.reason, 'forced_done');
+    assert.equal(res.json.task.verified, true);
+    assert.equal(res.json.task.reason, 'agent_done');
     assert.ok('final_message' in res.json && 'usage' in res.json);
     ts.close();
   });

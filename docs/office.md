@@ -127,7 +127,8 @@ Tasks from the office arrive over the agent's WebSocket and become lines in `TOD
 - `42` is the office's task id. The loop reuses it, so status updates and the final
   result go back to the same office task and no duplicate is created.
 - Newlines are collapsed so each task is one line. Attached files are saved and referenced
-  as `[attachment: <path>]`.
+  as `[attachment: <path>]`. A workflow step uses that same path: the line stays short, and
+  the full instructions are the attached file. See [Workflows](#workflows).
 - Deliveries are deduplicated by delivery id, which persists in
   `.autodev/seen-deliveries.json` across restarts.
 - **Acknowledgement:** the CLI sends `task_ack` only after the line has been seen in
@@ -150,6 +151,111 @@ Tasks from the office arrive over the agent's WebSocket and become lines in `TOD
 
 You can also add tasks by hand: append `- [ ] something` under `## Todo`.
 
+## Workflows
+
+A workflow is a reusable Markdown file. YAML front matter (`type: workflow`) is the
+definition, and the Markdown body is the long text a step can point at. The office
+keeps these files, runs them, and releases each step as an ordinary task once the
+steps it depends on are done or skipped.
+
+A step can set:
+
+| Key | Meaning |
+|---|---|
+| `role`, `roles`, `agent`, `agent_name`, `team_name`, `leader` | Who does the step. `roles` or a team is one task per agent, done when every lane is done. `leader: true` is the office leader |
+| `depends_on` | Step keys that finish first. With none, a sequential workflow waits for the previous step, and a parallel workflow starts this step immediately |
+| `max_retries`, `skip_on_failure` | Retry a failed step, or skip it so later steps can proceed |
+| `loop` | Repeat `cycle_steps` until the cycle's output has `overall_valid: true`, or until `max_cycles` |
+| `output_schema` | JSON schema. The assignee ends `complete_task` with a JSON block of those keys |
+| `instructions` | Inline text, a `#heading` in this file's body, or an `include:` of another file in the same bundle |
+| `include:` (on the file) | Merge steps from another workflow file in the same bundle |
+
+`{{inputs.<name>}}` and `{{steps.<key>.output}}` are copied in as plain text.
+
+```yaml
+---
+type: workflow
+name: Docs for a release
+slug: docs-release
+inputs:
+  release: { type: string, required: true }
+steps:
+  - key: plan
+    name: Docs plan
+    leader: true
+    description: List the pages to add or change for {{inputs.release}}.
+  - key: guide
+    name: User guide pages
+    role: Technical Writer
+    depends_on: [plan]
+    instructions: '#guide'
+    max_retries: 1
+    output_schema:
+      type: object
+      properties: { summary: { type: string } }
+      required: [summary]
+---
+```
+
+### How a step arrives
+
+The office task title is `{workflow name} · {N}/{M} · {step name}`. That is step N of M,
+for example `Docs for a release · 2/4 · User guide pages`. A lane, a loop cycle, or a
+loop row adds ` · {role}`. The title is cut at 100 characters.
+
+`get_tasks` (office MCP) appends the same facts as one JSON object on the task line, and
+`start_task` prints it under the task. `agent_tasks` (office MCP and the A2A MCP) lists
+them in a `Workflow steps` section after the tasks, one line per step:
+
+```text
+workflow: {"runId":"…","name":"Docs for a release","stepKey":"guide","step":2,"of":4,"outputKeys":["summary"]}
+```
+
+`step` is N and `of` is M. `outputKeys` are that step's `output_schema` property names,
+plus `output_key` when the step sets one. A task that is not a workflow step has no
+`workflow` object. When the run belongs to another office, the task has no `workflow`
+object either. When the run row is already gone, the note still shows the stored `runId`, name, step key, and N of
+M, with empty `outputKeys`.
+
+The loop writes one `TODO.md` line from the short description. The office keeps that
+description at or under 1800 characters, so it fits the CLI's 2000-character line and
+is not replaced with `… (full text in the office)`. The description names the file
+(`Full instructions: see the attached workflow-<run8>-<step>.md`. A lane, cycle,
+sequence, or later attempt appends `-lN`, `-cN`, `-sN`, or `-aN` before `.md`.) and tells the agent
+to finish with `complete_task`. The full instructions — the step body, the inputs,
+earlier steps' output, and the output schema — ride as a Markdown file part. The CLI
+saves it and appends the path:
+
+```text
+- [ ] [<task id>] Write the user guide. Full instructions: see the attached workflow-aaaaaaaa-guide.md. When finished, call complete_task / finish with a short result. [attachment: .autodev/messages/attachments/<task id>/workflow-aaaaaaaa-guide.md]
+```
+
+Read that file. The `TODO.md` line stays short because the loop reads the line on
+every turn. Finish with `complete_task` and the result the step asks for. When the
+step has an `output_schema`, end that result with a JSON block of those keys. The
+office then releases the next ready step. The office MCP instructions say the same
+thing: finish a workflow step with `complete_task`, and the next step starts
+automatically.
+
+### Who can start a run
+
+Every agent in the office can list and read workflows and runs. The list is that
+office's own workflows. Another office, an archived workflow, and a personal or
+organization library copy stay hidden.
+
+`start_workflow` and `control_workflow_run` are offered to the office leader and to a
+co-leader. The office checks that again on every call. Turning off team management
+does not remove them. That switch still gates spawning and removing agents. The
+office owner has to have approved the agent before a start or a control call succeeds.
+A leader the owner has not approved still sees the tools. The call is refused with
+JSON-RPC `-32602`, the message `The office owner has to approve this agent before it can use office secrets.`,
+and `data.reason` `needs_owner_approval`. Any other agent gets `ok: false` and an
+error that only the team leader or a co-leader can start or control a workflow.
+
+Tool arguments, limits, and return values are in [mcp.md](mcp.md#workflow-tools): the
+idempotency key (per workflow, at most 120 characters), the `role_map` and `inputs`
+size limits, and what cancelling a finished run returns.
+
 ## Steering
 
 A steer is a message for an agent that is already working ("also update the README").
@@ -171,7 +277,10 @@ the workspace and named in the text the agent sees.
 - **Mid-turn injection** for claude-tui (stdin), copilot-sdk, opencode-sdk, grok-tui (tmux
   pane) and grok ACP: the message goes straight into the turn in progress.
 - **Everything else:** the steer is held in memory and appended to `TODO.md` at the next
-  turn boundary, then acknowledged.
+  turn boundary, then acknowledged. Two messages with the same words are both kept;
+  only a second frame of the same message id is dropped. Editing a message that is
+  still in that buffer replaces it, and the acknowledgement is for the new id. A
+  message the model has already read cannot be taken back.
 
 ## Presence
 
@@ -277,7 +386,8 @@ PATH). `connect` prints one line naming the form it wrote. The bridge:
 - proxies the office operator MCP (`/api/office-mcp`) and passes its tool list through
   unchanged (`whoami`, `get_tasks`, `start_task`, `complete_task`, `report_activity`,
   `set_status`, `check_messages`, `send_message`, `get_events`, `create_choice_request`,
-  `get_choice_answer` and the rest the office offers);
+  `get_choice_answer`, the [workflow tools](mcp.md#workflow-tools), and the rest the
+  office offers);
 - adds `wait_for_events` (long-poll for steers, messages and tasks; 25 seconds by default,
   55 at most; see [below](#hearing-from-the-office-in-an-idle-session)), `ask_user` (ask the human a question or a multi-step wizard and block for the
   answer), and the project-graph `graph_*` tools;

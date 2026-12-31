@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { dummyProvider } from '../out/providers/dummy/ProviderManager.js';
-import { parseDummyCommand, extractUserText } from '../out/providers/dummy/commands.js';
+import { parseDummyCommand, extractUserText, parseDummyLongMarker } from '../out/providers/dummy/commands.js';
 import { generateDummyTurn } from '../out/providers/dummy/traces.js';
 import { DispatchRequestFactory } from '../out/providers/base/factories.js';
 import { providerRegistry } from '../out/providers/base/ProviderRegistry.js';
@@ -18,6 +18,7 @@ import { makeTmp } from './_tmp.mjs';
 
 let pass = 0;
 const ok = (name, fn) => { fn(); console.log('  ✓', name); pass++; };
+const okAsync = async (name, fn) => { await fn(); console.log('  ✓', name); pass++; };
 
 console.log('dummy provider smoke');
 
@@ -102,6 +103,72 @@ ok('dispatch complete checks off the first TODO item', async () => {
   const todo = fs.readFileSync(path.join(root, 'TODO.md'), 'utf8');
   assert.ok(todo.includes('- [x] First task'), todo);
   assert.ok(todo.includes('- [ ] Second'));
+});
+
+await okAsync('a finished turn marks the named TODO item done and leaves the others', async () => {
+  const root = makeTmp('autodev-dmark-');
+  const todoPath = path.join(root, 'TODO.md');
+  fs.mkdirSync(path.join(root, '.autodev', 'messages'), { recursive: true });
+  fs.writeFileSync(todoPath, [
+    '# TODO', '', '## Todo', '',
+    '- [ ] ship the summary',
+    '- [~] [task-2026-12-31-abcdef] ship the summary',
+    '- [ ] leave this one',
+    '',
+  ].join('\n'), 'utf8');
+  const prompt = [
+    '## Current task', '',
+    '**Task ID:** `[task-2026-12-31-abcdef]`',
+    '**Task text:** ship the summary',
+    `**TODO.md:** \`${todoPath}\`  line 5`,
+    '**Done line (write this only once a real deliverable exists):** `- [x] 2026-12-31  [task-2026-12-31-abcdef] ship the summary`',
+    '',
+  ].join('\n');
+  const combined = path.join(root, '.autodev', 'messages', 'temp.md');
+  fs.writeFileSync(combined, prompt, 'utf8');
+  const req = DispatchRequestFactory.make({
+    root, combinedFile: combined,
+    stdoutFile: path.join(root, 'out.log'),
+    exitFile: path.join(root, 'exit.code'),
+  });
+  await dummyProvider.dispatch(req, DispatchRequestFactory.context());
+  const todo = fs.readFileSync(todoPath, 'utf8');
+  assert.match(todo, /- \[x\] \d{4}-\d{2}-\d{2} {2}\[task-2026-12-31-abcdef\] ship the summary/);
+  assert.ok(todo.includes('- [ ] ship the summary'), todo);
+  assert.ok(todo.includes('- [ ] leave this one'), todo);
+});
+
+await okAsync('a completed sleep turn marks the named TODO item before the exit file', async () => {
+  const root = makeTmp('autodev-dsleep-');
+  const todoPath = path.join(root, 'TODO.md');
+  fs.mkdirSync(path.join(root, '.autodev', 'messages'), { recursive: true });
+  fs.writeFileSync(todoPath, '# TODO\n\n## Todo\n\n- [~] [task-2026-12-31-abcdee] wait then finish\n', 'utf8');
+  const prompt = [
+    '## Current task', '',
+    '**Task ID:** `[task-2026-12-31-abcdee]`',
+    '**Task text:** wait then finish [dummy:sleep 80]',
+    `**TODO.md:** \`${todoPath}\`  line 5`,
+    '',
+    '[dummy:sleep 80]',
+  ].join('\n');
+  const combined = path.join(root, '.autodev', 'messages', 'temp.md');
+  fs.writeFileSync(combined, prompt, 'utf8');
+  assert.deepStrictEqual(parseDummyLongMarker(prompt)?.mode, 'sleep');
+  const exitFile = path.join(root, 'exit.code');
+  const req = DispatchRequestFactory.make({
+    root, combinedFile: combined,
+    stdoutFile: path.join(root, 'out.log'),
+    exitFile,
+  });
+  await dummyProvider.dispatch(req, DispatchRequestFactory.context());
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(exitFile) && fs.readFileSync(exitFile, 'utf8').trim() === '0') break;
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.strictEqual(fs.readFileSync(exitFile, 'utf8').trim(), '0');
+  const todo = fs.readFileSync(todoPath, 'utf8');
+  assert.match(todo, /- \[x\] \d{4}-\d{2}-\d{2} {2}\[task-2026-12-31-abcdee\] wait then finish/);
 });
 
 ok('registry + PROVIDERS include dummy', () => {

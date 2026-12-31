@@ -191,7 +191,8 @@ export const TESTS = [
   "test/opencodeServeReaper.smoke.mjs",
   "test/opencodeServer.smoke.mjs",
   "test/messagesPrune.smoke.mjs",
-  "test/packDomutils.smoke.mjs"
+  "test/packDomutils.smoke.mjs",
+  "test/workflowStepIntake.smoke.mjs"
 ];
 
 const filter = process.argv[2];

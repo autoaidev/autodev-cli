@@ -11,6 +11,7 @@ import type { HookEvent, TranscriptMsg } from '../base/types';
 import type { DummyCommand } from './commands';
 import { resolveTodoPath } from '../../core/attachedFolder';
 import { loadSettingsForRoot } from '../../core/settingsLoader';
+import { markDone, parseTodo } from '../../todo';
 
 export interface DummyTurn {
   events: HookEvent[];
@@ -34,6 +35,46 @@ function readFileSafe(root: string, rel: string): string {
   if (full !== base && !full.startsWith(base + path.sep)) { return '(refused path outside workspace)'; }
   try { return fs.readFileSync(full, 'utf8').slice(0, 800); }
   catch { return `(missing ${rel})`; }
+}
+
+/**
+ * True when `prompt` is a loop turn that names the TODO line it is working on
+ * (`## Current task` / `**Task text:**`). The protocol block always contains
+ * the word "Done", so a command parse of that prompt is not a user asking to
+ * check off the first open line.
+ */
+export function promptNamesCurrentTask(prompt: string): boolean {
+  return /\*\*Task text:\*\* /.test(prompt) || /\*\*Task ID:\*\* `[^`]/.test(prompt);
+}
+
+/**
+ * Mark the TODO line this turn is working on `[x]`. The loop sets that line
+ * to `[~]` before dispatch and treats a still-open line as "the model forgot
+ * to tick the box", which sends a second reminder turn. Returns true when a
+ * line was marked. No-op when the prompt does not name a task.
+ */
+export function completeDummyTodo(root: string, prompt: string): boolean {
+  if (!promptNamesCurrentTask(prompt)) { return false; }
+  const wanted = /\*\*Task text:\*\* (.+)$/m.exec(prompt)?.[1]?.trim();
+  const idRaw = /\*\*Task ID:\*\* `([^`]+)`/.exec(prompt)?.[1]?.trim();
+  const id = idRaw && idRaw !== '(no id)' ? idRaw.replace(/^\[/, '').replace(/\]$/, '') : undefined;
+  if (!wanted && !id) { return false; }
+  const fromPrompt = /\*\*TODO\.md:\*\* `([^`]+)`/.exec(prompt)?.[1];
+  let todoPath: string;
+  try {
+    todoPath = (fromPrompt && fs.existsSync(fromPrompt))
+      ? fromPrompt
+      : resolveTodoPath(root, loadSettingsForRoot(root).todoPath);
+  } catch { return false; }
+  let tasks;
+  try { tasks = parseTodo(todoPath); } catch { return false; }
+  // The id is the line the loop is running. Text is only a fallback: an older
+  // open line can share the same words.
+  let task = id ? tasks.find(t => t.status !== 'done' && t.id === id) : undefined;
+  if (!task && wanted) { task = tasks.find(t => t.status !== 'done' && t.text === wanted); }
+  if (!task) { return false; }
+  try { markDone(todoPath, task); } catch { return false; }
+  return true;
 }
 
 export function generateDummyTurn(root: string, cmd: DummyCommand, sessionId: string): DummyTurn {
@@ -105,6 +146,16 @@ export function generateDummyTurn(root: string, cmd: DummyCommand, sessionId: st
       break;
     }
     case 'complete': {
+      // A loop turn names its own line in the prompt. That line is marked when
+      // the turn finishes (completeDummyTodo) — checking off the first `[ ]`
+      // here would close a different task, because the loop has already moved
+      // the current one to `[~]`.
+      if (promptNamesCurrentTask(cmd.raw)) {
+        const msg = 'Marked the current TODO item complete.';
+        events.push(factory.agentMessage(msg));
+        lines.push(msg);
+        break;
+      }
       // The loop's queue (an explicit todoPath, else `.autodev/TODO.md` in an
       // attached folder — never the user's own TODO.md — else ./TODO.md).
       const todoPath = resolveTodoPath(root, loadSettingsForRoot(root).todoPath);

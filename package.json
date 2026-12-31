@@ -1,6 +1,6 @@
 {
   "name": "autodev-cli",
-  "version": "1.10.29",
+  "version": "1.10.30",
   "description": "AutoAIDev CLI — autonomous AI task loop with VS Code / Cursor launcher",
   "author": "Peter Ivanov <peter@microweber.com>",
   "license": "MIT",
@@ -105,7 +105,7 @@
   "overrides": {
     "test-exclude": {
       "glob": "^15.0.9",
-      "minimatch": "^11.0.19"
+      "minimatch": "^11.0.25"
     },
     "htmlparser2": {
       "domutils": "^4.1.0"

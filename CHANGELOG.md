@@ -4,6 +4,9 @@ Release notes up to 1.10.29 are in the `release:` commit messages.
 
 ## Unreleased
 
+- Buffered instant messages are matched by message id. A second message that uses the same words is queued and acknowledged on its own. A second frame of the same message id is still ignored.
+- Editing an instant message that is still buffered replaces it. The model receives the edited text, the acknowledgement uses the new message id, and the log says the message was replaced while buffered. A message the model already read is unchanged.
+- The dummy provider marks the TODO line it was given when its turn finishes, including a timed sleep. A finished test turn is not followed by a reminder to mark that line.
 - Office workflows are documented for CLI users and agents. A workflow is a Markdown file with YAML front matter. When a step's dependencies are done, the office releases it as a normal task: the task title and `get_tasks` show which step it is (N of M), the `TODO.md` line stays short, and the full instructions are the attached file. `docs/mcp.md` lists the office MCP tools (`list_workflows`, `get_workflow`, `start_workflow`, `workflow_runs`, `workflow_run`, `control_workflow_run`). A leader or co-leader can start or control a run only after the office owner has approved that agent. A smoke test feeds a workflow step frame through task intake and checks that the TODO line stays short and names the saved attachment.
 
 ## 1.10.30 (2026-12-30)

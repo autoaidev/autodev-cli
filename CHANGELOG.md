@@ -2,7 +2,7 @@
 
 Release notes up to 1.10.29 are in the `release:` commit messages.
 
-## Unreleased
+## 1.10.31 (2026-12-31)
 
 - Buffered instant messages are matched by message id. A second message that uses the same words is queued and acknowledged on its own. A second frame of the same message id is still ignored.
 - Editing an instant message that is still buffered replaces it. The model receives the edited text, the acknowledgement uses the new message id, and the log says the message was replaced while buffered. A message the model already read is unchanged.

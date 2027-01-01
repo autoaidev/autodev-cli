@@ -20,7 +20,7 @@ import { RdpSessionManager } from '../rdp/manager';
 import { applyPushedMcp, readMcpUpdateFrame } from '../core/pushedMcp';
 import { mcpCredRefsMeta, type CredOffer } from '../core/mcpCredRefs';
 import { clearSessionBridgeMarker, isAttachedRoot, isLoopProcess, loopOwnsConnectionNotice, writeSessionBridgeMarker } from '../core/attachedFolder';
-import { applyRemoteSkillFrame } from '../core/projectSkills';
+import { applyRemoteSkillFrame, dispatchSkillUpdateLogs, quietSkillReportLog, skillFrameVersion } from '../core/projectSkills';
 import { applySkillsToSoul } from '../connect';
 import { ConfigManager } from '../configManager';
 import { CONSENT_KEYS, consentIgnored, consentSince, WAKE_HEADER } from '../core/localConsent';
@@ -788,21 +788,25 @@ export function mcpOperateCommand(program: Command): void {
       };
 
       // ── Live skill reload (skill_update frame) ───────────────────────────────
-      // The sender pushes the agent's FULL effective skill set. Files are
-      // replaced in place (no relaunch). A frame that arrives while the opt-in
-      // is off is kept and applied if a settings frame turns it on.
+      // The sender pushes the agent's FULL effective skill set. Changed files
+      // are replaced in place (no relaunch). A frame that matches the skills
+      // already on disk does not rewrite them. A frame that arrives while the
+      // opt-in is off is kept and applied if a settings frame turns it on.
       let bufferedSkills: unknown[] | null = null;
-      const commitSkillFrame = (skills: unknown[]): void => {
-        logErr('🧩 skill_update received — validating and writing skills…');
+      let bufferedSkillVersion: string | undefined;
+      const commitSkillFrame = (skills: unknown[], version?: string): void => {
         try {
-          const outcome = applyRemoteSkillFrame(cwd, settings.provider, skills);
-          if (outcome.adopted.length) { logErr(`🧩 adopted ${outcome.adopted.length} existing skill(s) identical to the pushed version: ${outcome.adopted.join(', ')}`); }
-          if (outcome.failures.length) {
-            logErr(`⚠️ skill_update: ${outcome.failures.length} not loaded: ${outcome.failures.map(r => `${r.name} (${r.reason})`).join(', ')}`);
+          const outcome = applyRemoteSkillFrame(cwd, settings.provider, skills, version);
+          dispatchSkillUpdateLogs(outcome, logErr, 'bridge');
+          if (outcome.unchanged) {
+            // Skill files were not rewritten. SOUL's list is content-idempotent:
+            // a matching block is left alone, a missing one is restored.
+            try { applySkillsToSoul(cwd, outcome.loaded); } catch { /* non-fatal */ }
+            void ConfigManager.reportProjectSkills(cwd, { skills: outcome.loaded, failed: outcome.failures, via: outcome.via }, quietSkillReportLog(logErr));
+            return;
           }
           try { applySkillsToSoul(cwd, outcome.loaded); } catch { /* non-fatal */ }
           void ConfigManager.reportProjectSkills(cwd, { skills: outcome.loaded, failed: outcome.failures, via: outcome.via }, logErr);
-          logErr(`✅ skills synced — loaded ${outcome.loaded.length}, removed ${outcome.removed.length} (${outcome.via}).`);
         } catch (err) {
           logErr(`⚠️ skill update failed: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -810,12 +814,15 @@ export function mcpOperateCommand(program: Command): void {
       const applyBufferedSkills = (): void => {
         if (!skillUpdateEnabled || !bufferedSkills) { return; }
         const skills = bufferedSkills;
+        const version = bufferedSkillVersion;
         bufferedSkills = null;
-        commitSkillFrame(skills);
+        bufferedSkillVersion = undefined;
+        commitSkillFrame(skills, version);
       };
-      const handleSkillUpdate = (skills: unknown[]): void => {
+      const handleSkillUpdate = (skills: unknown[], version?: string): void => {
         reloadBridgeSettings();
         bufferedSkills = skills;
+        bufferedSkillVersion = version;
         if (!skillUpdateEnabled) {
           logErr('🔒 skill_update buffered — skill updates are off (set skillUpdateEnabled or pass --skill-update). It will apply if that is turned on.');
           return;
@@ -1005,7 +1012,7 @@ export function mcpOperateCommand(program: Command): void {
             // Live skill reload frame from the office (full effective skill set).
             if (msgType === 'skill_update') {
               const skills = msg['skills'];
-              if (Array.isArray(skills)) { handleSkillUpdate(skills); }
+              if (Array.isArray(skills)) { handleSkillUpdate(skills, skillFrameVersion(msg)); }
               return;
             }
 

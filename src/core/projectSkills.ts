@@ -1,4 +1,5 @@
 import { execFileSync } from 'child_process';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -67,6 +68,11 @@ export interface SkillApplyOutcome {
   failures: SkillFailure[];
   /** How the active provider loads the skills. See describeProviderSkillLoad. */
   via: string;
+  /**
+   * True when this frame's names and content already match the provider's
+   * on-disk skills. Nothing was written and the provider must not be reloaded.
+   */
+  unchanged: boolean;
 }
 
 /**
@@ -90,6 +96,8 @@ const MAX_TOTAL_BYTES  = 4 * 1024 * 1024;  // 4 MB across all skills
 
 const SKILLS_REL_DIR   = path.posix.join('.claude', 'skills');
 const MANIFEST_REL     = path.join('.autodev', 'synced-skills.json');
+/** Content hash + optional office version for the set last applied. Not a skill list. */
+const SKILL_SYNC_STATE_REL = path.join('.autodev', 'skill-sync-state.json');
 
 /**
  * Workspace-relative (posix) skills dir: `.claude/skills`, or — in an attached
@@ -245,6 +253,155 @@ function _composeSkillFile(s: SafeSkill): string {
   return `---\nname: ${s.name}\ndescription: ${desc}\n---\n\n${body}\n`;
 }
 
+function _normText(t: string): string {
+  return t.replace(/\r\n/g, '\n');
+}
+
+/**
+ * Stable sha256 of a skill set. Only names and content (description + body)
+ * participate. Order does not. A frame-level office version is not part of
+ * this hash — callers compare that separately.
+ */
+export function hashSkillSet(skills: readonly { name: string; description: string; body: string }[]): string {
+  const rows = skills.map((s) => ({
+    name: s.name,
+    description: s.description.replace(/[\r\n]+/g, ' ').trim(),
+    body: s.body.replace(/\r\n/g, '\n').replace(/\s+$/, ''),
+  })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return crypto.createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+}
+
+/** Office `version` on a skill_update frame: a short string, or a finite number. */
+export function normalizeSkillVersion(version: unknown): string | undefined {
+  if (typeof version === 'string') {
+    const trimmed = version.trim();
+    if (!trimmed || trimmed.length > 256) { return undefined; }
+    return trimmed;
+  }
+  if (typeof version === 'number' && Number.isFinite(version)) { return String(version); }
+  return undefined;
+}
+
+/** Read `version` from a skill_update frame object. Absent when the office omits it. */
+export function skillFrameVersion(frame: unknown): string | undefined {
+  if (!frame || typeof frame !== 'object') { return undefined; }
+  return normalizeSkillVersion((frame as Record<string, unknown>)['version']);
+}
+
+/** One quiet debug line when a skill frame matches disk. Not a "skills synced" event. */
+export function unchangedSkillUpdateDebug(via: string): string {
+  return `[skill_update] unchanged — skipped write (${via})`;
+}
+
+interface SkillPartition {
+  install: SafeSkill[];
+  skipped: string[];
+  remove: string[];
+}
+
+function _bundledSkill(slug: string): string | null {
+  try { return (require('../protocolSections') as typeof import('../protocolSections')).bundledSkillContent(slug); } catch { return null; }
+}
+
+function _fileMatchesSkillOrBundle(cur: string | null, skill: SafeSkill): boolean {
+  if (cur === null) { return false; }
+  const bundled = _bundledSkill(skill.name);
+  return _normText(cur) === _normText(_composeSkillFile(skill))
+    || (bundled !== null && _normText(cur) === _normText(bundled));
+}
+
+/**
+ * Split a sanitized frame the same way `saveProjectSkills` will: skills we
+ * would install (including an identical file we do not own yet), user skills
+ * we must not touch, and manifest slugs that would be removed.
+ */
+function _partitionSkills(root: string, safe: SafeSkill[]): SkillPartition {
+  const prev = _readManifest(root);
+  const owned = new Set(prev);
+  const install: SafeSkill[] = [];
+  const skipped: string[] = [];
+  const relDir = skillsRelDir(root);
+  for (const s of safe) {
+    const target = resolveWithinRoot(root, path.posix.join(relDir, s.name, 'SKILL.md'), false);
+    if (!target) { continue; }
+    if (!owned.has(s.name) && fs.existsSync(path.dirname(target))) {
+      let cur: string | null = null;
+      try { cur = fs.readFileSync(target, 'utf8'); } catch { cur = null; }
+      if (_fileMatchesSkillOrBundle(cur, s)) { install.push(s); }
+      else { skipped.push(s.name); }
+      continue;
+    }
+    install.push(s);
+  }
+  const next = new Set(install.map((s) => s.name));
+  const remove = prev.filter((slug) => !next.has(slug) && SKILL_NAME_RE.test(slug));
+  return { install, skipped, remove };
+}
+
+/** True when every managed SKILL.md is already the file `saveProjectSkills` would write. */
+function _managedContentMatches(root: string, install: readonly SafeSkill[]): boolean {
+  const prev = _readManifest(root);
+  const wanted = new Map(install.map((s) => [s.name, s]));
+  if (prev.length !== wanted.size) { return false; }
+  const relDir = skillsRelDir(root);
+  for (const slug of prev) {
+    const skill = wanted.get(slug);
+    if (!skill || !SKILL_NAME_RE.test(slug)) { return false; }
+    const target = resolveWithinRoot(root, path.posix.join(relDir, slug, 'SKILL.md'), false);
+    if (!target || !fs.existsSync(target)) { return false; }
+    let text: string;
+    try { text = fs.readFileSync(target, 'utf8'); } catch { return false; }
+    // Same comparison the writer uses. A hash of parsed fields would treat a
+    // trailing space on the description line as equal and leave it forever.
+    if (_normText(text) !== _normText(_composeSkillFile(skill))) { return false; }
+  }
+  return true;
+}
+
+interface SkillSyncState { hash: string; version?: string; }
+
+function _readSkillSyncState(root: string): SkillSyncState | null {
+  try {
+    const f = path.join(root, SKILL_SYNC_STATE_REL);
+    if (!fs.existsSync(f)) { return null; }
+    const parsed = JSON.parse(fs.readFileSync(f, 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { return null; }
+    const hash = (parsed as Record<string, unknown>)['hash'];
+    if (typeof hash !== 'string' || !hash) { return null; }
+    const version = normalizeSkillVersion((parsed as Record<string, unknown>)['version']);
+    return version !== undefined ? { hash, version } : { hash };
+  } catch { return null; }
+}
+
+function _writeSkillSyncState(root: string, state: { hash: string; version?: string }): void {
+  const body = JSON.stringify({
+    hash: state.hash,
+    ...(state.version !== undefined ? { version: state.version } : {}),
+  }, null, 2) + '\n';
+  const f = path.join(root, SKILL_SYNC_STATE_REL);
+  try {
+    if (fs.existsSync(f) && fs.readFileSync(f, 'utf8') === body) { return; }
+  } catch { /* rewrite */ }
+  const dir = path.dirname(f);
+  if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
+  fs.writeFileSync(f, body, 'utf8');
+}
+
+function _payloadHash(contentHash: string, skipped: readonly string[], rejected: readonly RejectedSkill[]): string {
+  const body = JSON.stringify({
+    contentHash,
+    skipped: [...skipped].sort(),
+    // Name alone is not unique: several rejects share "(unnamed)". Sort by
+    // reason too, so the same rejects in a different order stay one payload.
+    rejected: rejected.map((r) => ({ name: r.name, reason: r.reason })).sort((a, b) => {
+      if (a.name !== b.name) { return a.name < b.name ? -1 : 1; }
+      if (a.reason !== b.reason) { return a.reason < b.reason ? -1 : 1; }
+      return 0;
+    }),
+  });
+  return crypto.createHash('sha256').update(body).digest('hex');
+}
+
 function _readManifest(root: string): string[] {
   try {
     const f = path.join(root, MANIFEST_REL);
@@ -255,10 +412,14 @@ function _readManifest(root: string): string[] {
 }
 
 function _writeManifest(root: string, slugs: string[]): void {
+  const body = JSON.stringify(slugs, null, 2) + '\n';
   const f = path.join(root, MANIFEST_REL);
+  try {
+    if (fs.existsSync(f) && fs.readFileSync(f, 'utf8') === body) { return; }
+  } catch { /* rewrite */ }
   const dir = path.dirname(f);
   if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
-  fs.writeFileSync(f, JSON.stringify(slugs, null, 2) + '\n', 'utf8');
+  fs.writeFileSync(f, body, 'utf8');
 }
 
 /**
@@ -314,9 +475,18 @@ export function saveProjectSkills(
       }
     }
     try {
-      const dir = path.dirname(target);
-      if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
-      fs.writeFileSync(target, _composeSkillFile(s), 'utf8');
+      const next = _composeSkillFile(s);
+      let existing: string | null = null;
+      try {
+        if (fs.existsSync(target)) { existing = fs.readFileSync(target, 'utf8'); }
+      } catch { existing = null; }
+      // Same bytes already on disk: do not rewrite. A rewrite bumps mtime and
+      // makes the provider reload a skill that did not change.
+      if (existing === null || _normText(existing) !== _normText(next)) {
+        const dir = path.dirname(target);
+        if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
+        fs.writeFileSync(target, next, 'utf8');
+      }
       written.push(s.name);
       clearWarning(root, 'skill-skipped', target);
     } catch (err) {
@@ -368,40 +538,84 @@ function _writeErrorReason(err: unknown): string {
 
 const SKILLS_FOLD_BEGIN = '<!-- autodev:skills:begin -->';
 const SKILLS_FOLD_END   = '<!-- autodev:skills:end -->';
-const SKILLS_FOLD_RE    = /\n*<!-- autodev:skills:begin -->[\s\S]*?<!-- autodev:skills:end -->\n*/;
+
+/** A skill body must not be able to close the managed block early. */
+function _escapeFoldMarkers(text: string): string {
+  return text
+    .split(SKILLS_FOLD_BEGIN).join('<!-- autodev:skills:begin-escaped -->')
+    .split(SKILLS_FOLD_END).join('<!-- autodev:skills:end-escaped -->');
+}
+
+/** First begin marker through the last end marker, so a nested end cannot split the block. */
+function _foldSpan(content: string): { start: number; end: number } | null {
+  const start = content.indexOf(SKILLS_FOLD_BEGIN);
+  if (start < 0) { return null; }
+  const endMark = content.lastIndexOf(SKILLS_FOLD_END);
+  if (endMark < start) { return null; }
+  return { start, end: endMark + SKILLS_FOLD_END.length };
+}
 
 /**
  * Fold the given skills into a managed "## Skills" block (best-effort,
  * idempotent). An empty list strips the block. Callers pass only the skills
  * that were actually installed — a skipped user skill is not folded over.
  */
+function _skillsFoldBlock(safeSkills: readonly SafeSkill[]): string {
+  if (safeSkills.length === 0) { return ''; }
+  const parts = [...safeSkills].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)).map(s => {
+    const desc = _escapeFoldMarkers(s.description.replace(/[\r\n]+/g, ' ').trim());
+    const body = _escapeFoldMarkers(s.body.trim());
+    return `### ${s.name}\n\n${desc}\n\n${body}`;
+  });
+  return `${SKILLS_FOLD_BEGIN}\n\n## Skills\n\n${parts.join('\n\n')}\n\n${SKILLS_FOLD_END}`;
+}
+
+function _proseTarget(root: string): string {
+  return isAttachedRoot(root) ? attachedPaths(root).skillsProse : path.join(root, 'AGENTS.md');
+}
+
+function _existingFoldBlock(content: string): string {
+  const span = _foldSpan(content);
+  return span ? content.slice(span.start, span.end) : '';
+}
+
+function _readText(file: string): string {
+  try { if (fs.existsSync(file)) { return fs.readFileSync(file, 'utf8'); } } catch { /* empty */ }
+  return '';
+}
+
+/** True when the managed skills block is already the one `foldSkillsIntoProfile` would write. */
+function _proseCurrent(root: string, safeSkills: readonly SafeSkill[]): boolean {
+  return _existingFoldBlock(_readText(_proseTarget(root))) === _skillsFoldBlock(safeSkills);
+}
+
 export function foldSkillsIntoProfile(root: string, safeSkills: SafeSkill[]): void {
   if (!root) { return; }
   // Attached folder: never the user's AGENTS.md — a loop-only `.autodev/SKILLS.md`
   // (pointed at by the per-turn attached-folder reminder) instead.
-  const target = isAttachedRoot(root) ? attachedPaths(root).skillsProse : path.join(root, 'AGENTS.md');
+  const target = _proseTarget(root);
+  const block = _skillsFoldBlock(safeSkills);
+  const content = _readText(target);
+  // The block is already present (or both are absent). Do not rewrite: a
+  // reconnect must not touch AGENTS.md / SKILLS.md when the skills did not change.
+  if (_existingFoldBlock(content) === block) { return; }
 
-  let block = '';
-  if (safeSkills.length > 0) {
-    const parts = safeSkills.map(s => {
-      const desc = s.description.replace(/[\r\n]+/g, ' ').trim();
-      return `### ${s.name}\n\n${desc}\n\n${s.body.trim()}`;
-    });
-    block = `${SKILLS_FOLD_BEGIN}\n\n## Skills\n\n${parts.join('\n\n')}\n\n${SKILLS_FOLD_END}`;
-  }
-
-  let content = '';
-  try { if (fs.existsSync(target)) { content = fs.readFileSync(target, 'utf8'); } } catch { /* treat as empty */ }
-
-  if (SKILLS_FOLD_RE.test(content)) {
-    content = content.replace(SKILLS_FOLD_RE, block ? `\n\n${block}\n` : '\n');
+  const span = _foldSpan(content);
+  let next: string;
+  if (span) {
+    // Through the LAST end marker, so a previous body that contained the
+    // marker cannot leave a second copy of the block behind.
+    const replacement = block ? `\n\n${block}\n` : '\n';
+    next = content.slice(0, span.start) + replacement + content.slice(span.end);
   } else if (block) {
-    content = content ? `${content.replace(/\s+$/, '')}\n\n${block}\n` : `${block}\n`;
+    next = content ? `${content.replace(/\s+$/, '')}\n\n${block}\n` : `${block}\n`;
   } else {
     return; // nothing to add, nothing to strip
   }
+  if (!next.endsWith('\n')) { next += '\n'; }
+  if (next === content) { return; }
 
-  try { fs.writeFileSync(target, content, 'utf8'); } catch { /* best-effort */ }
+  try { fs.writeFileSync(target, next, 'utf8'); } catch { /* best-effort */ }
 }
 
 /** Directory Copilot's `--add-dir` reads for `.github/skills` in an attached folder. */
@@ -557,31 +771,52 @@ export function attachedOpencodeConfigContent(root: string, existing?: string): 
   return JSON.stringify(base);
 }
 
-export function writeAttachedOpencodeSkillPaths(root: string): void {
-  if (!isAttachedRoot(root)) { return; }
-  const paths = attachedOpencodeSkillPaths(root);
-  const files = [
+function _opencodeSkillConfigFiles(root: string): string[] {
+  return [
     attachedPaths(root).opencodeConfig,
     path.join(root, '.autodev', 'opencode-acp.json'),
   ];
-  for (const file of files) {
-    let cfg: Record<string, unknown> | null = null;
-    try {
-      if (!fs.existsSync(file)) { continue; }
-      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { continue; }
-      cfg = parsed as Record<string, unknown>;
-    } catch { continue; }
-    const prev = cfg['skills'];
-    const prevObj = prev && typeof prev === 'object' && !Array.isArray(prev) ? { ...(prev as Record<string, unknown>) } : {};
-    if (paths.length === 0) {
-      delete prevObj['paths'];
-      if (Object.keys(prevObj).length === 0) { delete cfg['skills']; }
-      else { cfg['skills'] = prevObj; }
-    } else {
-      cfg['skills'] = { ...prevObj, paths };
-    }
-    try { fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + '\n', 'utf8'); } catch { /* best-effort */ }
+}
+
+/** Exact next text of one OpenCode config, or null when that file is left alone. */
+function _nextOpencodeSkillConfig(file: string, paths: string[]): string | null {
+  let cfg: Record<string, unknown> | null = null;
+  try {
+    if (!fs.existsSync(file)) { return null; }
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { return null; }
+    cfg = parsed as Record<string, unknown>;
+  } catch { return null; }
+  const prev = cfg['skills'];
+  const prevObj = prev && typeof prev === 'object' && !Array.isArray(prev) ? { ...(prev as Record<string, unknown>) } : {};
+  if (paths.length === 0) {
+    delete prevObj['paths'];
+    if (Object.keys(prevObj).length === 0) { delete cfg['skills']; }
+    else { cfg['skills'] = prevObj; }
+  } else {
+    cfg['skills'] = { ...prevObj, paths };
+  }
+  return JSON.stringify(cfg, null, 2) + '\n';
+}
+
+function _opencodePathsCurrent(root: string): boolean {
+  if (!isAttachedRoot(root)) { return true; }
+  const paths = attachedOpencodeSkillPaths(root);
+  for (const file of _opencodeSkillConfigFiles(root)) {
+    const next = _nextOpencodeSkillConfig(file, paths);
+    if (next === null) { continue; }
+    if (_readText(file) !== next) { return false; }
+  }
+  return true;
+}
+
+export function writeAttachedOpencodeSkillPaths(root: string): void {
+  if (!isAttachedRoot(root)) { return; }
+  const paths = attachedOpencodeSkillPaths(root);
+  for (const file of _opencodeSkillConfigFiles(root)) {
+    const next = _nextOpencodeSkillConfig(file, paths);
+    if (next === null || _readText(file) === next) { continue; }
+    try { fs.writeFileSync(file, next, 'utf8'); } catch { /* best-effort */ }
   }
 }
 
@@ -590,10 +825,42 @@ export function writeAttachedOpencodeSkillPaths(root: string): void {
  * this sync and holds only pushed skills, so replacing its children cannot
  * delete a user skill. No-op outside an attached folder.
  */
-function _syncCopilotSkillMirror(root: string, installed: SafeSkill[]): void {
-  if (!isAttachedRoot(root)) { return; }
+function _copilotMirrorDir(root: string): string | null {
+  if (!isAttachedRoot(root)) { return null; }
   const base = path.join(copilotSkillMirrorRoot(root), '.github', 'skills');
-  const resolved = resolveWithinRoot(root, path.relative(root, base), false);
+  return resolveWithinRoot(root, path.relative(root, base), false);
+}
+
+/** True when the Copilot `--add-dir` mirror already holds exactly `installed`. */
+function _copilotMirrorCurrent(root: string, installed: readonly SafeSkill[]): boolean {
+  const resolved = _copilotMirrorDir(root);
+  if (!resolved) { return true; }
+  const wanted = installed.filter((s) => SKILL_NAME_RE.test(s.name));
+  const exists = fs.existsSync(resolved);
+  if (wanted.length === 0) { return !exists; }
+  if (!exists) { return false; }
+  let names: string[] = [];
+  try { names = fs.readdirSync(resolved); }
+  catch { return false; }
+  const wantedNames = new Set(wanted.map((s) => s.name));
+  // A real replace deletes dotfiles and extra files. Treat them as drift so
+  // one apply wipes the tree, then later identical frames do not rewrite it.
+  if (names.length !== wanted.length || names.some((n) => !wantedNames.has(n))) { return false; }
+  for (const s of wanted) {
+    const dir = path.join(resolved, s.name);
+    let kids: string[] = [];
+    try { kids = fs.readdirSync(dir); } catch { return false; }
+    if (kids.length !== 1 || kids[0] !== 'SKILL.md') { return false; }
+    let text = '';
+    try { text = fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8'); } catch { return false; }
+    if (_normText(text) !== _normText(_composeSkillFile(s))) { return false; }
+  }
+  return true;
+}
+
+function _syncCopilotSkillMirror(root: string, installed: SafeSkill[]): void {
+  if (_copilotMirrorCurrent(root, installed)) { return; }
+  const resolved = _copilotMirrorDir(root);
   if (!resolved) { return; }
   try {
     if (fs.existsSync(resolved)) { fs.rmSync(resolved, { recursive: true, force: true }); }
@@ -610,24 +877,121 @@ function _syncCopilotSkillMirror(root: string, installed: SafeSkill[]): void {
   }
 }
 
+function _derivedCurrent(root: string, provider: string | undefined, install: readonly SafeSkill[]): boolean {
+  const prose = providerConsumesSkills(provider, root) ? [] : install;
+  return _proseCurrent(root, prose) && _copilotMirrorCurrent(root, install) && _opencodePathsCurrent(root);
+}
+
+/**
+ * True when applying this frame would not change the provider's on-disk skills.
+ * A matching office `version` is remembered. A different version with the same
+ * names and content updates that record and still skips the write. Real content
+ * changes, including removals, return false so the caller applies them.
+ */
+function _frameAlreadyApplied(
+  root: string,
+  provider: string | undefined,
+  preview: SkillPartition,
+  rejected: readonly RejectedSkill[],
+  version: string | undefined,
+): boolean {
+  if (preview.remove.length > 0) { return false; }
+  if (!_managedContentMatches(root, preview.install)) { return false; }
+  if (!_derivedCurrent(root, provider, preview.install)) { return false; }
+  const payload = _payloadHash(hashSkillSet(preview.install), preview.skipped, rejected);
+  const stored = _readSkillSyncState(root);
+  if (!stored) {
+    // Files already match, but this process has not recorded the set. Failures
+    // still need one real apply so the warning and the office report happen.
+    if (preview.skipped.length > 0 || rejected.length > 0) { return false; }
+    _writeSkillSyncState(root, { hash: payload, version });
+    return true;
+  }
+  if (stored.hash !== payload) { return false; }
+  if (version !== undefined && version !== stored.version) {
+    _writeSkillSyncState(root, { hash: payload, version });
+  }
+  return true;
+}
+
+function _emptySkillOutcome(via: string): SkillApplyOutcome {
+  return {
+    written: [], removed: [], skipped: [], adopted: [], failed: [], rejected: [],
+    loaded: [], failures: [], via, unchanged: false,
+  };
+}
+
+/**
+ * User-visible lines for one applied frame. An unchanged frame contributes
+ * nothing here — callers log {@link unchangedSkillUpdateDebug} instead.
+ */
+export function dispatchSkillUpdateLogs(
+  outcome: SkillApplyOutcome,
+  log: (m: string) => void,
+  style: 'loop' | 'bridge' = 'loop',
+): void {
+  if (outcome.unchanged) {
+    log(unchangedSkillUpdateDebug(outcome.via));
+    return;
+  }
+  log('🧩 skill_update received — validating and writing skills…');
+  if (outcome.adopted.length) {
+    log(`🧩 adopted ${outcome.adopted.length} existing skill(s) identical to the pushed version: ${outcome.adopted.join(', ')}`);
+  }
+  if (outcome.failures.length) {
+    log(`⚠️ skill_update: ${outcome.failures.length} not loaded: ${outcome.failures.map(r => `${r.name} (${r.reason})`).join(', ')}`);
+  }
+  const tail = style === 'loop' ? '. On disk before the next provider turn.' : '.';
+  log(`✅ skills synced — loaded ${outcome.loaded.length}, removed ${outcome.removed.length} (${outcome.via})${tail}`);
+}
+
+/** Log callback that drops the success line of a skill report. Failures still pass. */
+export function quietSkillReportLog(log: (m: string) => void): (m: string) => void {
+  return (m) => {
+    if (m.startsWith('Skills: reported')) { return; }
+    log(m);
+  };
+}
+
 /**
  * Sanitize, full-replace, and publish one remote skill frame for `provider`.
  * User-authored skills that were never pushed are not modified. A skill that
  * fails validation or cannot be written is returned in `failures` and is not
  * listed in `loaded`.
+ *
+ * `version`, when the office sends one, is stored with the applied set. The
+ * same names and content — with or without that version — do not rewrite files.
+ * A changed body or a skill that left the set is written immediately.
  */
-export function applyRemoteSkillFrame(root: string, provider: string | undefined, skills: unknown): SkillApplyOutcome {
+export function applyRemoteSkillFrame(
+  root: string,
+  provider: string | undefined,
+  skills: unknown,
+  version?: unknown,
+): SkillApplyOutcome {
+  const via = describeProviderSkillLoad(provider, root).via;
+  const versionNorm = normalizeSkillVersion(version);
   // A missing or non-array payload is not a full-replace. The socket already
   // ignores those frames; refusing here keeps a bad caller from deleting the
   // skills that are already on disk.
-  if (!Array.isArray(skills)) {
+  if (!Array.isArray(skills)) { return _emptySkillOutcome(via); }
+  const { safe, rejected } = sanitizeRemoteSkills(root, skills);
+  const preview = _partitionSkills(root, safe);
+  if (_frameAlreadyApplied(root, provider, preview, rejected, versionNorm)) {
+    const skipped: SkillFailure[] = preview.skipped.map((name) => ({ name, reason: 'user skill exists' }));
     return {
-      written: [], removed: [], skipped: [], adopted: [], failed: [], rejected: [],
-      loaded: [], failures: [],
-      via: describeProviderSkillLoad(provider, root).via,
+      written: [],
+      removed: [],
+      skipped: preview.skipped,
+      adopted: [],
+      failed: [],
+      rejected,
+      loaded: preview.install.map((s) => s.name),
+      failures: [...rejected, ...skipped],
+      via,
+      unchanged: true,
     };
   }
-  const { safe, rejected } = sanitizeRemoteSkills(root, skills);
   const saved = saveProjectSkills(root, safe);
   const installedNames = new Set(saved.written);
   const installed = safe.filter((s) => installedNames.has(s.name));
@@ -638,6 +1002,12 @@ export function applyRemoteSkillFrame(root: string, provider: string | undefined
   }
   _syncCopilotSkillMirror(root, installed);
   writeAttachedOpencodeSkillPaths(root);
+  if (saved.failed.length === 0 && _managedContentMatches(root, installed) && _derivedCurrent(root, provider, installed)) {
+    _writeSkillSyncState(root, {
+      hash: _payloadHash(hashSkillSet(installed), saved.skipped, rejected),
+      version: versionNorm,
+    });
+  }
   const skipped: SkillFailure[] = saved.skipped.map((name) => ({
     name,
     reason: 'user skill exists',
@@ -652,6 +1022,7 @@ export function applyRemoteSkillFrame(root: string, provider: string | undefined
     rejected,
     loaded: saved.written,
     failures,
-    via: describeProviderSkillLoad(provider, root).via,
+    via,
+    unchanged: false,
   };
 }

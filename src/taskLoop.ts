@@ -54,7 +54,7 @@ import { applyRuntimeModel } from './core/runnerDefaults';
 import { loadProjectUserMcp } from './core/projectMcp';
 import { applyPushedMcp } from './core/pushedMcp';
 import { mcpCredRefsMeta, type CredOffer } from './core/mcpCredRefs';
-import { applyRemoteSkillFrame, waitForInitialSkillFrame } from './core/projectSkills';
+import { applyRemoteSkillFrame, dispatchSkillUpdateLogs, quietSkillReportLog, waitForInitialSkillFrame } from './core/projectSkills';
 import { applySkillsToSoul } from './connect';
 import { isAttachedRoot, resolveTodoPath, autodevNotesDir } from './core/attachedFolder';
 import { updateJsonConfig } from './core/jsoncFile';
@@ -573,6 +573,8 @@ export class TaskLoopRunner implements LoopControl {
   private _markSkillsReady: (() => void) | null = null;
   /** Latest skill frame not yet applied because the opt-in was off. */
   private _bufferedSkills: unknown[] | null = null;
+  /** Office `version` that arrived with `_bufferedSkills`, when the frame had one. */
+  private _bufferedSkillVersion: string | undefined;
   /** True after we last told the server "all_tasks_done" — cleared on task_start.
    *  Used to re-assert idle state on WS reconnect, otherwise agent_online flips
    *  the server-side status back to 'active' even though we have no work. */
@@ -1275,7 +1277,7 @@ export class TaskLoopRunner implements LoopControl {
       this._webhookPoller.setOnSteerWithdrawn((messageId) => { this._withdrawSteer(messageId); });
       this._webhookPoller.setOnCommand((cmd) => this._handleCommand(cmd));
       this._webhookPoller.setOnMcpUpdate((entries, removed, cred) => this._handleMcpUpdate(entries, removed, cred));
-      this._webhookPoller.setOnSkillUpdate((skills) => this._handleSkillUpdate(skills));
+      this._webhookPoller.setOnSkillUpdate((skills, version) => this._handleSkillUpdate(skills, version));
       this._webhookPoller.setOnSettingsUpdate((s) => this._handleSettingsUpdate(s));
       const loginPoller = this._webhookPoller;
       this._providerLogin?.stop();
@@ -1674,9 +1676,12 @@ export class TaskLoopRunner implements LoopControl {
    * that arrives before the opt-in must not be dropped. Does not restart the
    * loop. Reconnects send the set again; the on-disk files and the manifest
    * survive the gap, and the new frame full-replaces only slugs we pushed.
+   * A frame whose names and content already match disk does not rewrite files
+   * or reload the provider.
    */
-  private _handleSkillUpdate(skills: unknown[]): void {
+  private _handleSkillUpdate(skills: unknown[], version?: string): void {
     this._bufferedSkills = skills;
+    this._bufferedSkillVersion = version;
     if (!this._settings?.skillUpdateEnabled) {
       this._cb?.log('🔒 skill_update buffered — skill updates are off; it will apply if they are turned on');
       return;
@@ -1689,26 +1694,35 @@ export class TaskLoopRunner implements LoopControl {
     const root = this._workspaceRoot;
     const skills = this._bufferedSkills;
     if (!root || !skills || !this._settings?.skillUpdateEnabled) { return; }
+    const version = this._bufferedSkillVersion;
     this._bufferedSkills = null;
-    this._commitSkillFrame(root, skills);
+    this._bufferedSkillVersion = undefined;
+    this._commitSkillFrame(root, skills, version);
   }
 
-  private _commitSkillFrame(root: string, skills: unknown[]): void {
-    this._cb?.log('🧩 skill_update received — validating and writing skills…');
+  private _commitSkillFrame(root: string, skills: unknown[], version?: string): void {
+    const log = (m: string): void => { this._cb?.log(m); };
     try {
-      const outcome = applyRemoteSkillFrame(root, this._settings?.provider, skills);
-      if (outcome.adopted.length) { this._cb?.log(`🧩 adopted ${outcome.adopted.length} existing skill(s) identical to the pushed version: ${outcome.adopted.join(', ')}`); }
-      if (outcome.failures.length) {
-        this._cb?.log(`⚠️ skill_update: ${outcome.failures.length} not loaded: ${outcome.failures.map(r => `${r.name} (${r.reason})`).join(', ')}`);
+      const outcome = applyRemoteSkillFrame(root, this._settings?.provider, skills, version);
+      dispatchSkillUpdateLogs(outcome, log, 'loop');
+      // Identical reconnect: skill files were not rewritten and the provider
+      // is not reloaded. SOUL's skill list is content-idempotent, so this
+      // restores a block the user deleted and does not touch the file when
+      // it already matches. Do not emit "skills synced" / "Skills: reported".
+      // Still tell the office what is loaded, quietly, so a missed report
+      // can land on reconnect.
+      if (outcome.unchanged) {
+        try { applySkillsToSoul(root, outcome.loaded); } catch { /* non-fatal */ }
+        void ConfigManager.reportProjectSkills(root, { skills: outcome.loaded, failed: outcome.failures, via: outcome.via }, quietSkillReportLog(log));
+        return;
       }
       // SOUL.md lists the slugs that actually landed. A write failure here must
       // not undo the skill files. The per-turn content-hash reminder picks the
       // change up on the next turn.
       try { applySkillsToSoul(root, outcome.loaded); } catch { /* non-fatal */ }
-      void ConfigManager.reportProjectSkills(root, { skills: outcome.loaded, failed: outcome.failures, via: outcome.via }, (m) => this._cb?.log(m));
-      this._cb?.log(`✅ skills synced — loaded ${outcome.loaded.length}, removed ${outcome.removed.length} (${outcome.via}). On disk before the next provider turn.`);
+      void ConfigManager.reportProjectSkills(root, { skills: outcome.loaded, failed: outcome.failures, via: outcome.via }, log);
     } catch (err) {
-      this._cb?.log(`⚠️ skill update failed: ${err instanceof Error ? err.message : String(err)}`);
+      log(`⚠️ skill update failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       // Release the first-turn wait even when the write throws. Holding it
       // would stall the provider, then log that no frame arrived.

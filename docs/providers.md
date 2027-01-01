@@ -103,7 +103,13 @@ A remote `skill_update` frame is the full set of skills assigned to this agent
 (`{ name, description, body }` each). The loop writes that set before it starts
 the provider for the first turn, and applies a later frame without restarting.
 On reconnect the files already on disk stay; the next frame replaces the whole
-pushed set. A manifest at `.autodev/synced-skills.json` lists the slugs that
+pushed set. A frame whose names and content already match the files this
+provider loads does not rewrite them, does not reload the provider, and does
+not log "skills synced" — only one debug line. An optional `version` on the
+frame is remembered. The same version with the same content is skipped. A new
+version with the same content is stored and still does not rewrite the files.
+A changed body, or a skill that was unassigned, is applied immediately.
+A manifest at `.autodev/synced-skills.json` lists the slugs that
 push owns, so a skill you created yourself is never overwritten or deleted.
 Slugs must match `^[a-z0-9][a-z0-9-]*$`. A skill that is not loaded is reported
 with a reason: `invalid slug`, `slug too long`, `duplicate slug`, `not an object`,

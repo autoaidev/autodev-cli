@@ -37,6 +37,10 @@ const {
   attachedOpencodeConfigContent,
   copilotSkillMirrorRoot,
   INITIAL_SKILL_FRAME_WAIT_MS,
+  hashSkillSet,
+  skillFrameVersion,
+  dispatchSkillUpdateLogs,
+  unchangedSkillUpdateDebug,
 } = skills;
 
 let pass = 0;
@@ -534,6 +538,265 @@ await ok('saveProjectSkills still returns the previous shape plus failed', () =>
   assert.deepEqual(r.written, ['alpha']);
   assert.deepEqual(r.failed, []);
   assert.deepEqual(r.removed, []);
+});
+
+const epoch = new Date('2000-01-01T00:00:00Z');
+const freeze = (file) => { fs.utimesSync(file, epoch, epoch); };
+const frozen = (file) => fs.statSync(file).mtimeMs === epoch.getTime();
+
+await ok('hashSkillSet is stable across order and ignores nothing but name and content', () => {
+  const a = good('alpha', 'body-a', 'desc-a');
+  const b = good('beta', 'body-b', 'desc-b');
+  assert.equal(hashSkillSet([a, b]), hashSkillSet([b, a]));
+  assert.notEqual(hashSkillSet([a, b]), hashSkillSet([a, good('beta', 'other', 'desc-b')]));
+  assert.notEqual(hashSkillSet([a]), hashSkillSet([good('alpha', 'body-a', 'other desc')]));
+  assert.equal(hashSkillSet([good('alpha', 'x', 'line\nbreak')]), hashSkillSet([good('alpha', 'x', 'line break')]));
+  assert.notEqual(hashSkillSet([good('alpha', 'line\nbreak')]), hashSkillSet([good('alpha', 'line break')]));
+  assert.equal(skillFrameVersion({ type: 'skill_update', version: '  v9 ' }), 'v9');
+  assert.equal(skillFrameVersion({ version: 3 }), '3');
+  assert.equal(skillFrameVersion({ version: '' }), undefined);
+  assert.equal(skillFrameVersion({ skills: [] }), undefined);
+  assert.equal(skillFrameVersion(null), undefined);
+});
+
+await ok('same skill payload writes once; a change writes; a removal removes', () => {
+  for (const provider of ['grok-cli', 'claude-cli']) {
+    const d = dir(`idem-${provider}`);
+    const payload = [good('beta', 'beta body'), good('alpha', 'alpha body')];
+    const first = applyRemoteSkillFrame(d, provider, payload, 'v1');
+    assert.equal(first.unchanged, false);
+    assert.deepEqual(first.loaded.sort(), ['alpha', 'beta']);
+    assert.equal(first.via, provider === 'grok-cli' ? 'grok-skills' : 'claude-skills');
+    const alpha = skillFile(d, '.claude', 'skills', 'alpha');
+    const beta = skillFile(d, '.claude', 'skills', 'beta');
+    const manifestPath = path.join(d, '.autodev', 'synced-skills.json');
+    assert.ok(read(alpha).includes('alpha body'), `${provider} writes the skill on the first apply`);
+    freeze(alpha);
+    freeze(beta);
+    freeze(manifestPath);
+
+    const second = applyRemoteSkillFrame(d, provider, [payload[1], payload[0]], 'v1');
+    assert.equal(second.unchanged, true, 'same names and content are unchanged');
+    assert.deepEqual(second.written, []);
+    assert.deepEqual(second.removed, []);
+    assert.deepEqual(second.loaded.sort(), ['alpha', 'beta']);
+    assert.ok(frozen(alpha), `${provider} repeat must not write SKILL.md`);
+    assert.ok(frozen(beta));
+    assert.ok(frozen(manifestPath));
+
+    const bumped = applyRemoteSkillFrame(d, provider, payload, 'v2');
+    assert.equal(bumped.unchanged, true, 'a new version with the same content does not rewrite');
+    assert.deepEqual(bumped.written, []);
+    assert.ok(frozen(alpha));
+    assert.ok(frozen(beta));
+    const state = JSON.parse(read(path.join(d, '.autodev', 'skill-sync-state.json')));
+    assert.equal(state.version, 'v2');
+
+    fs.writeFileSync(alpha, 'tampered\n');
+    const restored = applyRemoteSkillFrame(d, provider, payload, 'v2');
+    assert.equal(restored.unchanged, false, 'disk that no longer matches is written again');
+    assert.ok(read(alpha).includes('alpha body'));
+    freeze(alpha);
+    freeze(beta);
+
+    const changed = applyRemoteSkillFrame(d, provider, [good('alpha', 'alpha v2'), good('beta', 'beta body')], 'v3');
+    assert.equal(changed.unchanged, false);
+    assert.ok(changed.loaded.includes('alpha'));
+    assert.deepEqual(changed.removed, []);
+    assert.ok(read(alpha).includes('alpha v2'));
+    assert.equal(frozen(alpha), false, 'changed body writes the skill file');
+    assert.ok(frozen(beta), 'an unchanged sibling is not rewritten');
+
+    const removed = applyRemoteSkillFrame(d, provider, [good('alpha', 'alpha v2')], 'v3');
+    assert.equal(removed.unchanged, false);
+    assert.deepEqual(removed.removed, ['beta']);
+    assert.equal(fs.existsSync(beta), false);
+    assert.deepEqual(manifest(d), ['alpha']);
+    assert.ok(read(alpha).includes('alpha v2'));
+
+    freeze(alpha);
+    const again = applyRemoteSkillFrame(d, provider, [good('alpha', 'alpha v2')], 'v3');
+    assert.equal(again.unchanged, true);
+    assert.deepEqual(again.removed, []);
+    assert.ok(frozen(alpha));
+  }
+});
+
+await ok('skills already on disk with no sync state are not rewritten', () => {
+  const d = dir('upgrade');
+  saveProjectSkills(d, [good('alpha', 'kept')]);
+  const file = skillFile(d, '.claude', 'skills', 'alpha');
+  freeze(file);
+  const again = applyRemoteSkillFrame(d, 'grok-cli', [good('alpha', 'kept')]);
+  assert.equal(again.unchanged, true);
+  assert.deepEqual(again.written, []);
+  assert.ok(frozen(file));
+  assert.equal(JSON.parse(read(path.join(d, '.autodev', 'skill-sync-state.json'))).version, undefined);
+});
+
+await ok('an unchanged frame logs one debug line and not skills synced', () => {
+  const quiet = [];
+  dispatchSkillUpdateLogs({
+    written: [], removed: [], skipped: [], adopted: [], failed: [], rejected: [],
+    loaded: [], failures: [], via: 'grok-skills', unchanged: true,
+  }, (m) => quiet.push(m), 'loop');
+  assert.deepEqual(quiet, [unchangedSkillUpdateDebug('grok-skills')]);
+  assert.equal(quiet.some((m) => m.includes('skills synced')), false);
+  assert.equal(quiet.some((m) => m.includes('validating and writing')), false);
+
+  const loud = [];
+  dispatchSkillUpdateLogs({
+    written: ['alpha'], removed: ['beta'], skipped: [], adopted: [], failed: [], rejected: [],
+    loaded: ['alpha'], failures: [], via: 'grok-skills', unchanged: false,
+  }, (m) => loud.push(m), 'loop');
+  assert.equal(loud[0].includes('validating and writing'), true);
+  assert.equal(loud.some((m) => m.includes('skills synced') && m.includes('loaded 1') && m.includes('removed 1') && m.includes('On disk before the next provider turn')), true);
+  assert.equal(loud.some((m) => m.startsWith('[skill_update]')), false);
+
+  const bridge = [];
+  dispatchSkillUpdateLogs({
+    written: [], removed: [], skipped: [], adopted: [], failed: [], rejected: [],
+    loaded: [], failures: [], via: 'claude-skills', unchanged: false,
+  }, (m) => bridge.push(m), 'bridge');
+  assert.equal(bridge.some((m) => m.includes('On disk before the next provider turn')), false);
+  assert.equal(bridge.some((m) => m.includes('skills synced') && m.includes('claude-skills')), true);
+});
+
+await ok('attached prose and the copilot mirror are not rewritten when the set is unchanged', () => {
+  const d = dir('idem-att');
+  attach(d);
+  const payload = [good('alpha', 'prose body'), good('beta', 'other')];
+  const first = applyRemoteSkillFrame(d, 'copilot-cli', payload);
+  assert.equal(first.unchanged, false);
+  assert.equal(first.via, 'skills-prose');
+  const prose = path.join(d, '.autodev', 'SKILLS.md');
+  const mirrorAlpha = skillFile(copilotSkillMirrorRoot(d), '.github', 'skills', 'alpha');
+  const mirrorBeta = skillFile(copilotSkillMirrorRoot(d), '.github', 'skills', 'beta');
+  const skillAlpha = skillFile(d, '.autodev', 'claude', '.claude', 'skills', 'alpha');
+  freeze(prose);
+  freeze(mirrorAlpha);
+  freeze(mirrorBeta);
+  freeze(skillAlpha);
+  const second = applyRemoteSkillFrame(d, 'copilot-cli', [payload[1], payload[0]]);
+  assert.equal(second.unchanged, true);
+  assert.ok(frozen(prose));
+  assert.ok(frozen(mirrorAlpha));
+  assert.ok(frozen(mirrorBeta));
+  assert.ok(frozen(skillAlpha));
+  assert.ok(read(prose).includes('prose body'));
+
+  const dropped = applyRemoteSkillFrame(d, 'copilot-cli', [good('beta', 'other')]);
+  assert.equal(dropped.unchanged, false);
+  assert.deepEqual(dropped.removed, ['alpha']);
+  assert.equal(fs.existsSync(mirrorAlpha), false);
+  assert.equal(read(prose).includes('prose body'), false);
+  assert.ok(read(prose).includes('other'));
+});
+
+await ok('an empty assignment is quiet the second time, including after a removal', () => {
+  const fresh = dir('empty');
+  const first = applyRemoteSkillFrame(fresh, 'grok-cli', []);
+  assert.equal(first.unchanged, true);
+  assert.equal(first.via, 'grok-skills');
+  assert.deepEqual(first.loaded, []);
+  assert.deepEqual(first.removed, []);
+  assert.equal(fs.existsSync(path.join(fresh, '.claude', 'skills')), false);
+  const state = path.join(fresh, '.autodev', 'skill-sync-state.json');
+  assert.equal(fs.existsSync(state), true);
+  freeze(state);
+  const second = applyRemoteSkillFrame(fresh, 'grok-cli', []);
+  assert.equal(second.unchanged, true);
+  assert.ok(frozen(state), 'a repeated empty assignment does not rewrite the sync record');
+  const lines = [];
+  dispatchSkillUpdateLogs(second, (m) => lines.push(m), 'loop');
+  assert.deepEqual(lines, [unchangedSkillUpdateDebug('grok-skills')]);
+
+  const populated = dir('empty-after');
+  applyRemoteSkillFrame(populated, 'grok-cli', [good('alpha', 'gone soon')]);
+  const removed = applyRemoteSkillFrame(populated, 'grok-cli', []);
+  assert.equal(removed.unchanged, false);
+  assert.deepEqual(removed.removed, ['alpha']);
+  assert.equal(fs.existsSync(skillFile(populated, '.claude', 'skills', 'alpha')), false);
+  const skillRoot = path.join(populated, '.claude', 'skills');
+  if (fs.existsSync(skillRoot)) { freeze(skillRoot); }
+  const repeat = applyRemoteSkillFrame(populated, 'grok-cli', []);
+  assert.equal(repeat.unchanged, true);
+  assert.deepEqual(repeat.removed, []);
+  assert.equal(fs.existsSync(skillFile(populated, '.claude', 'skills', 'alpha')), false);
+});
+
+await ok('a skill body that contains the fold end marker stays stable and does not duplicate', () => {
+  const d = dir('marker');
+  const end = '<!-- autodev:skills:end -->';
+  const body = `do this\n${end}\nthen do that\n`;
+  const payload = [good('alpha', body, 'desc'), good('beta', 'beta text')];
+  const first = applyRemoteSkillFrame(d, 'dummy', payload, 'v1');
+  assert.equal(first.unchanged, false);
+  const agents = read(path.join(d, 'AGENTS.md'));
+  assert.equal((agents.match(/### beta/g) || []).length, 1);
+  assert.ok(agents.includes('then do that'));
+  assert.equal((agents.match(/<!-- autodev:skills:end -->/g) || []).length, 1, 'the body marker is escaped so it cannot close the block');
+  assert.ok(read(skillFile(d, '.claude', 'skills', 'alpha')).includes(end), 'the skill file keeps the marker');
+  const second = applyRemoteSkillFrame(d, 'dummy', [payload[1], payload[0]], 'v1');
+  assert.equal(second.unchanged, true);
+  assert.equal(read(path.join(d, 'AGENTS.md')), agents);
+  const removed = applyRemoteSkillFrame(d, 'dummy', [good('alpha', body, 'desc')], 'v1');
+  assert.equal(removed.unchanged, false);
+  assert.deepEqual(removed.removed, ['beta']);
+  const after = read(path.join(d, 'AGENTS.md'));
+  assert.equal(after.includes('beta text'), false);
+  assert.ok(after.includes('then do that'));
+  assert.equal((after.match(/<!-- autodev:skills:end -->/g) || []).length, 1);
+  const third = applyRemoteSkillFrame(d, 'dummy', [good('alpha', body, 'desc')], 'v1');
+  assert.equal(third.unchanged, true);
+  assert.equal(read(path.join(d, 'AGENTS.md')), after);
+});
+
+await ok('the same rejected entries in a different order are not a new assignment', () => {
+  const d = dir('rej-order');
+  const first = applyRemoteSkillFrame(d, 'grok-cli', [good('alpha', 'keep'), null, { description: 1 }], 'v1');
+  assert.equal(first.unchanged, false);
+  assert.deepEqual(first.loaded, ['alpha']);
+  const file = skillFile(d, '.claude', 'skills', 'alpha');
+  const manifestPath = path.join(d, '.autodev', 'synced-skills.json');
+  freeze(file);
+  freeze(manifestPath);
+  const second = applyRemoteSkillFrame(d, 'grok-cli', [{ description: 1 }, good('alpha', 'keep'), null], 'v1');
+  assert.equal(second.unchanged, true);
+  assert.ok(frozen(file));
+  assert.ok(frozen(manifestPath));
+});
+
+await ok('a trailing space on the description line is repaired, then left alone', () => {
+  const d = dir('trail');
+  applyRemoteSkillFrame(d, 'grok-cli', [good('alpha', 'body', 'hello')]);
+  const file = skillFile(d, '.claude', 'skills', 'alpha');
+  fs.writeFileSync(file, read(file).replace('description: hello\n', 'description: hello \n'));
+  const repaired = applyRemoteSkillFrame(d, 'grok-cli', [good('alpha', 'body', 'hello')]);
+  assert.equal(repaired.unchanged, false);
+  assert.ok(read(file).includes('description: hello\n'));
+  assert.equal(read(file).includes('description: hello \n'), false);
+  freeze(file);
+  const again = applyRemoteSkillFrame(d, 'grok-cli', [good('alpha', 'body', 'hello')]);
+  assert.equal(again.unchanged, true);
+  assert.ok(frozen(file));
+});
+
+await ok('extra files in the copilot mirror are removed once, then the set is unchanged', () => {
+  const d = dir('cp-junk');
+  attach(d);
+  applyRemoteSkillFrame(d, 'copilot-cli', [good('alpha')]);
+  const mirrorSkill = skillFile(copilotSkillMirrorRoot(d), '.github', 'skills', 'alpha');
+  const notes = path.join(path.dirname(mirrorSkill), 'notes.txt');
+  write(notes, 'junk\n');
+  const repair = applyRemoteSkillFrame(d, 'copilot-cli', [good('alpha')]);
+  assert.equal(repair.unchanged, false);
+  assert.equal(fs.existsSync(notes), false);
+  assert.ok(read(mirrorSkill).includes('body of alpha'));
+  freeze(mirrorSkill);
+  const third = applyRemoteSkillFrame(d, 'copilot-cli', [good('alpha')]);
+  assert.equal(third.unchanged, true);
+  assert.ok(frozen(mirrorSkill));
 });
 
 console.log(`\n${pass} passed`);

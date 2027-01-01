@@ -164,8 +164,24 @@ which the loop forwards to the office:
   `claude --dangerously-skip-permissions [--resume <id>] [--model M] -p …` per turn.
 - **Sessions:** the client's session id is stored after every turn. Transcripts are
   located under `~/.claude/projects/` (or `$CLAUDE_CONFIG_DIR/projects/`).
-- **Model:** `claudeModel` (e.g. `opus`, `sonnet`, `claude-sonnet-4-5`); a `-1m` suffix is
-  stripped.
+- **Model:** `claudeModel`. The catalog default is `claude-opus-5-5`. A `-1m` suffix is
+  stripped. Short aliases `opus`, `sonnet` and `haiku` still pass through; the context
+  gauge treats them as the current family (1M).
+
+  | Id | Label | Context |
+  |---|---|---|
+  | `claude-fable-5-2` | Fable 5.2 | 1M |
+  | `claude-opus-5-5` | Opus 5.5 | 1M |
+  | `claude-sonnet-5-5` | Sonnet 5.5 | 1M |
+  | `claude-haiku-5-5` | Haiku 5.5 | 1M |
+  | `claude-opus-5` | Opus 5 | 1M |
+  | `claude-opus-4-8` | Opus 4.8 | 1M |
+  | `claude-sonnet-5` | Sonnet 5 | 1M |
+  | `claude-haiku-4-5` | Haiku 4.5 | 200k |
+
+  Ids from an older picker (`claude-opus-4-1`, `claude-opus-4`, `claude-sonnet-4-5`,
+  `claude-sonnet-4-1`, `claude-sonnet-4`, `claude-haiku-4`) are not listed. A value
+  already saved is still sent to Claude and still shown by its name.
 - **Telemetry:** error reports, feedback and surveys are off; basic usage events stay on
   because Remote Control relies on them. The agent's transcripts are bounded. See
   [configuration](configuration.md#provider-telemetry).

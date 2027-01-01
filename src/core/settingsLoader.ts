@@ -101,7 +101,7 @@ export interface AutodevSettings {
   /**
    * Optional model override for Claude CLI. When set, passes `--model <value>`
    * to the `claude` command. Leave empty to use the CLI default.
-   * Example values: `best`, `sonnet`, `opus`, `haiku`.
+   * Example values: `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `opus`.
    */
   claudeModel: string;
   /**

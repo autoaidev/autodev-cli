@@ -5,21 +5,25 @@
 
 import { ProviderUsage, nonNeg } from '../base/ProviderUsage';
 import type { UsagePayload } from '../base/types';
-import { DEFAULT_CLAUDE_CONTEXT_LIMIT } from './ProviderModels';
+import { ClaudeProviderModels, DEFAULT_CLAUDE_CONTEXT_LIMIT } from './ProviderModels';
 
-const CLAUDE_CONTEXT_LIMITS: Array<[RegExp, number]> = [
-  [/opus/i, 200_000],
-  [/sonnet/i, 200_000],
-  [/haiku/i, 200_000],
-];
+const CLAUDE_CATALOG = new ClaudeProviderModels();
 
 export { DEFAULT_CLAUDE_CONTEXT_LIMIT };
 
+/**
+ * Context window for a Claude model id. Catalog entries win (several current
+ * models are 1M). Anything else — including a retired id the picker no longer
+ * lists — uses the 200k fallback so an old setting still gets a window.
+ * A provider prefix (`anthropic/…`) and a trailing `-1m` are stripped first.
+ */
 export function contextLimitForModel(model?: string | null): number {
-  if (model) {
-    for (const [re, lim] of CLAUDE_CONTEXT_LIMITS) {
-      if (re.test(model)) { return lim; }
-    }
+  if (model != null && String(model).trim() !== '') {
+    let id = String(model).trim();
+    if (id.includes('/')) id = id.slice(id.lastIndexOf('/') + 1);
+    id = id.replace(/[:@].*$/, '').replace(/-1m$/i, '').trim();
+    const hit = id ? CLAUDE_CATALOG.resolve(id) : undefined;
+    if (hit) return hit.contextLimit;
   }
   return DEFAULT_CLAUDE_CONTEXT_LIMIT;
 }

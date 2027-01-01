@@ -177,6 +177,7 @@ export const TESTS = [
   "test/rootLockFailOpen.smoke.mjs",
   "test/heldSteerLeak.smoke.mjs",
   "test/harnessClientReset.smoke.mjs",
+  "test/harnessWatchTerminal.smoke.mjs",
   "test/packageTypes.smoke.mjs",
   "test/gracefulShutdown.smoke.mjs",
   "test/prFlow.smoke.mjs",

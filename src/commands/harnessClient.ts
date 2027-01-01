@@ -347,7 +347,11 @@ export function registerHarnessClientCommands(harness: Command): void {
         // A reset may have hidden the terminal transition (restart / gap): ask.
         if (e.type === 'stream.reset' && !replayOnly && TERMINAL.includes((await c.get(taskId!)).state)) { break; }
       }
-      if (cut >= 0) { for (let i = 0; i <= cut; i++) { emit(replay[i]); } }
+      // No transition into `settled` was replayed (the ring dropped it, or
+      // --types filtered it out): print what the replay did return, e.g. the
+      // stream.reset that reports the gap, rather than nothing at all.
+      const upTo = cut >= 0 ? cut : replay.length - 1;
+      for (let i = 0; i <= upTo; i++) { emit(replay[i]); }
       ac.abort();
       await it.return?.(undefined);
     } finally { intr.signal.removeEventListener('abort', onIntr); ac.abort(); intr.dispose(); }

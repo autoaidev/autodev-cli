@@ -130,8 +130,11 @@ try {
     const r2 = await Promise.race([w2.exited, sleep(30_000).then(() => ({ code: 'timeout' }))]);
     assert.equal(r2.code, 0, w2.text());
     const lines = w2.out.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
-    assert.equal(lines.at(-1).type, 'task.state');
+    assert.equal(lines.at(-1).type, 'task.state', w2.text());
     assert.equal(lines.at(-1).data.to, 'succeeded');
+    // whether the watch attached before or after t2 finished: one terminal line, no repeats
+    assert.equal(lines.filter((e) => e.type === 'task.state' && e.data.to === 'succeeded').length, 1, w2.out);
+    for (let i = 1; i < lines.length; i++) { assert.ok(lines[i].seq > lines[i - 1].seq, w2.out); }
   });
 
   S.child.kill('SIGTERM');

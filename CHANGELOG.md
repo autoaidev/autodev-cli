@@ -2,6 +2,11 @@
 
 Release notes up to 1.10.29 are in the `release:` commit messages.
 
+## Unreleased
+
+- A repeated remote skill assignment no longer rewrites skill files or logs "skills synced" on every reconnect. The CLI hashes the skill names and content and compares that with the files already on disk for the current provider. The same set is skipped, with one debug line. A `version` on the assignment is remembered; a new version with the same content does not rewrite files. A changed skill, or one that was unassigned, is still applied immediately.
+- The agent_online hello now carries `skillVersion`: the office version of the skill set on disk, or an empty string when there is none or the files, the prose fold, the Copilot mirror or the provider changed since it was applied. An office that recognises the version answers with a small `skill_update` marked `unchanged` instead of the full set, and the first turn starts without waiting for one. The skill report also names the applied version.
+
 ## 1.10.32 (2027-01-01)
 
 - The Claude model catalog lists the current family first, all with a 1M context window: Fable 5.2 (`claude-fable-5-2`), Opus 5.5 (`claude-opus-5-5`), Sonnet 5.5 (`claude-sonnet-5-5`) and Haiku 5.5 (`claude-haiku-5-5`). Still-served models follow: Opus 5, Opus 4.8 and Sonnet 5 (1M) and Haiku 4.5 (200K). The short aliases `opus`, `sonnet` and `haiku` are sized at 1M.

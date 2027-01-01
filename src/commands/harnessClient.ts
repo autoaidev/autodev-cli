@@ -268,24 +268,41 @@ export function registerHarnessClientCommands(harness: Command): void {
     const stopOnTerminal = !!taskId && !o.follow;
     const userSince = o.since ? String(o.since) : undefined;
     let since = userSince;
-    /** The task was already terminal: replay what is retained after --since, then stop once the stream goes quiet. */
+    /** Epoch observed before the task read. Its head cursor is at or past a transition that already happened. */
+    let pinnedEpoch: string | null = null;
+    /** The task was already terminal: replay retained events, then stop once the stream goes quiet. */
     let replayOnly = false;
+    /**
+     * Current state of a task that finished before this watch attached.
+     * Replay must stop on the transition into THIS state, not an earlier
+     * terminal one (`failed` can be requeued and later `succeeded`).
+     */
+    let settled: string | null = null;
     const ac = new AbortController();
     const onIntr = (): void => { ac.abort(); };
     intr.signal.addEventListener('abort', onIntr, { once: true });
     try {
       if (stopOnTerminal) {
         // Pin the cursor BEFORE reading the task, so a task that finishes
-        // between the two is still seen (its task.state is replayed). A task
-        // that is already terminal never gets another event: without --since
-        // the watch ends at once instead of waiting forever.
-        if (!since) { const h = await c.health(); if (h.epoch) { since = `${h.epoch}:${h.seq}`; } }
+        // between the two is still in the replay. A task that is already
+        // terminal never gets another event: without --since the pinned head
+        // is at or past that transition, and subscribing there prints nothing.
+        if (!since) {
+          const h = await c.health();
+          if (h.epoch) { pinnedEpoch = h.epoch; since = `${h.epoch}:${h.seq}`; }
+        }
         const t = await c.get(taskId!);
         if (TERMINAL.includes(t.state)) {
-          if (!userSince) {
-            if (fmt === 'text') { process.stderr.write(`task ${t.id} is already ${t.state}\n`); }
-            return;
+          if (!userSince && pinnedEpoch) {
+            // Rewind to the start of this epoch and replay this task's retained
+            // events through its terminal task.state. A watch that attaches
+            // after the task finished (or while it finishes) still prints that
+            // transition, then stops. If the ring has evicted it, replayOnly
+            // ends the watch instead of waiting forever.
+            since = `${pinnedEpoch}:0`;
+            settled = t.state;
           }
+          if (!userSince && fmt === 'text') { process.stderr.write(`task ${t.id} is already ${t.state}\n`); }
           replayOnly = true;
         }
       }
@@ -296,6 +313,15 @@ export function registerHarnessClientCommands(harness: Command): void {
         ...(o.types ? { types: listOpt(o.types) } : {}),
         ...(o.include ? { include: listOpt(o.include) as ('thinking' | 'raw')[] } : {}),
       })[Symbol.asyncIterator]();
+      const emit = (e: HarnessEvent): void => {
+        process.stdout.write(fmt === 'json' ? `${JSON.stringify(e)}\n` : `${eventLine(e)}\n`);
+      };
+      // A rewound replay is buffered so a repeated `failed` (requeued, then failed
+      // again) stops on the latest transition into `settled`, and events after
+      // that transition are not printed. `succeeded` / `cancelled` are final, so
+      // the first match is the only one.
+      const replay: HarnessEvent[] = [];
+      let cut = -1;
       for (;;) {
         let quiet: ReturnType<typeof setTimeout> | null = null;
         const next = await Promise.race([
@@ -305,13 +331,23 @@ export function registerHarnessClientCommands(harness: Command): void {
         if (quiet) { clearTimeout(quiet); }
         if (next === 'quiet' || next.done) { break; }
         const e = next.value;
-        process.stdout.write(fmt === 'json' ? `${JSON.stringify(e)}\n` : `${eventLine(e)}\n`);
+        if (settled !== null) {
+          replay.push(e);
+          const to = (e.data as { to?: string } | null)?.to;
+          if (e.type === 'task.state' && e.task_id === taskId && to === settled) {
+            cut = replay.length - 1;
+            if (settled !== 'failed') { break; }
+          }
+          continue;
+        }
+        emit(e);
         if (!stopOnTerminal) { continue; }
         const to = (e.data as { to?: string } | null)?.to;
         if (e.type === 'task.state' && e.task_id === taskId && to && TERMINAL.includes(to)) { break; }
         // A reset may have hidden the terminal transition (restart / gap): ask.
         if (e.type === 'stream.reset' && !replayOnly && TERMINAL.includes((await c.get(taskId!)).state)) { break; }
       }
+      if (cut >= 0) { for (let i = 0; i <= cut; i++) { emit(replay[i]); } }
       ac.abort();
       await it.return?.(undefined);
     } finally { intr.signal.removeEventListener('abort', onIntr); ac.abort(); intr.dispose(); }

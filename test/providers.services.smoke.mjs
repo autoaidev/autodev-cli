@@ -110,12 +110,38 @@ ok('factory: DispatchRequestFactory + SessionFactory + UsageFactory + ModelFacto
   assert.strictEqual(model.id, 'x');
 });
 
-ok('claude usage: factory block → 20% of 200k', () => {
+ok('claude usage: factory block → 4% of the 1M Opus 4.8 window', () => {
   const block = UsageFactory.claudeBlock();
   const usage = extractClaudeUsage(block, 'claude-opus-4-8');
   assert.equal(usage.contextTokens, 40_000);
-  assert.equal(usage.contextPct, 20);
+  assert.equal(usage.contextPct, 4, '40000 / 1000000 = 4%');
   assert.equal(usage.tokens, 6200);
+});
+
+ok('claude catalog: current family first, retired ids omitted, limits match', () => {
+  const ids = new ClaudeProviderModels().list().map(m => m.id);
+  assert.deepStrictEqual(ids.slice(0, 8), [
+    'claude-fable-5-2',
+    'claude-opus-5-5',
+    'claude-sonnet-5-5',
+    'claude-haiku-5-5',
+    'claude-opus-5',
+    'claude-opus-4-8',
+    'claude-sonnet-5',
+    'claude-haiku-4-5',
+  ]);
+  for (const retired of ['claude-opus-4-1', 'claude-opus-4', 'claude-sonnet-4-5', 'claude-sonnet-4-1', 'claude-sonnet-4', 'claude-haiku-4']) {
+    assert.ok(!ids.includes(retired), `${retired} stays out of the picker`);
+  }
+  const byId = Object.fromEntries(new ClaudeProviderModels().list().map(m => [m.id, m.contextLimit]));
+  assert.equal(byId['claude-fable-5-2'], 1_000_000);
+  assert.equal(byId['claude-opus-5-5'], 1_000_000);
+  assert.equal(byId['claude-sonnet-5-5'], 1_000_000);
+  assert.equal(byId['claude-haiku-5-5'], 1_000_000);
+  assert.equal(byId['claude-opus-5'], 1_000_000);
+  assert.equal(byId['claude-opus-4-8'], 1_000_000);
+  assert.equal(byId['claude-sonnet-5'], 1_000_000);
+  assert.equal(byId['claude-haiku-4-5'], 200_000);
 });
 
 ok('copilot usage: factory block extracts tokens', () => {
@@ -194,8 +220,14 @@ ok('normalizers wrap the shared normalizeEvent path', () => {
 });
 
 ok('friendlyModelName still resolves claude aliases (moved into ProviderModels)', () => {
+  assert.strictEqual(friendlyModelName('claude-fable-5-2'), 'Fable 5.2');
+  assert.strictEqual(friendlyModelName('claude-opus-5-5'), 'Opus 5.5');
+  assert.strictEqual(friendlyModelName('claude-sonnet-5-5'), 'Sonnet 5.5');
+  assert.strictEqual(friendlyModelName('claude-haiku-5-5'), 'Haiku 5.5');
   assert.strictEqual(friendlyModelName('claude-opus-4-8'), 'Opus 4.8');
   assert.strictEqual(friendlyModelName('anthropic/claude-sonnet-4-5'), 'Sonnet 4.5');
+  assert.strictEqual(friendlyModelName('claude-sonnet-4-1'), 'Sonnet 4.1');
+  assert.strictEqual(friendlyModelName('claude-haiku-4'), 'Haiku 4');
 });
 
 ok('eventTypeFor map is unchanged for the office chat kinds', () => {

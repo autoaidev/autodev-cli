@@ -6,7 +6,8 @@
 //      head, so a task that finished early in the new epoch is still seen;
 //      de-dupe is per epoch+seq (no duplicates, seq strictly increasing).
 //   12 `autodev harness watch --task <id>` exits at once on an already-terminal
-//      task, and exits after a reset that hid the terminal transition.
+//      task and still prints that task's terminal task.state (a late connect
+//      must not be silent). It also exits after a reset that hid the transition.
 //   13 health(): non-JSON → unavailable; HTTP error → typed; timeout →
 //      unavailable. discoveryAlive: pid 1 needs a matching pidStart; linux
 //      without pidStart → stale (same rule as rootLock).
@@ -77,6 +78,12 @@ try {
       const r = await Promise.race([w.exited, sleep(15_000).then(() => ({ code: 'timeout' }))]);
       assert.equal(r.code, 0, w.text());
       if (fmt === 'text') { assert.match(w.text(), new RegExp(`task ${t0.id} is already succeeded`)); }
+      if (fmt === 'json') {
+        const lines = w.out.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+        assert.equal(lines.at(-1).type, 'task.state', w.out);
+        assert.equal(lines.at(-1).data.to, 'succeeded');
+        assert.equal(lines.at(-1).task_id, t0.id);
+      }
     }
   });
 
@@ -123,8 +130,11 @@ try {
     const r2 = await Promise.race([w2.exited, sleep(30_000).then(() => ({ code: 'timeout' }))]);
     assert.equal(r2.code, 0, w2.text());
     const lines = w2.out.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
-    assert.equal(lines.at(-1).type, 'task.state');
+    assert.equal(lines.at(-1).type, 'task.state', w2.text());
     assert.equal(lines.at(-1).data.to, 'succeeded');
+    // whether the watch attached before or after t2 finished: one terminal line, no repeats
+    assert.equal(lines.filter((e) => e.type === 'task.state' && e.data.to === 'succeeded').length, 1, w2.out);
+    for (let i = 1; i < lines.length; i++) { assert.ok(lines[i].seq > lines[i - 1].seq, w2.out); }
   });
 
   S.child.kill('SIGTERM');

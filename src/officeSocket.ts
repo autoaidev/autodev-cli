@@ -35,6 +35,8 @@ export interface OfficeSocketOpts {
   log?: (line: string) => void;
   /** Extra metadata merged into the agent_online frame (provider, etc.). */
   meta?: Record<string, unknown>;
+  /** Metadata read on each connect and merged after `meta` (values that change between reconnects). */
+  liveMeta?: () => Record<string, unknown>;
 }
 
 export class OfficeSocket {
@@ -170,7 +172,7 @@ export class OfficeSocket {
             contextId: this.slug,
             role: 'ROLE_AGENT',
             parts: [{ text: 'mcp agent online' }],
-            metadata: { event: 'agent_online', ...(this.opts.meta ?? {}) },
+            metadata: { event: 'agent_online', ...(this.opts.meta ?? {}), ...this._liveMeta() },
           },
         });
         this._startHeartbeat();
@@ -316,6 +318,11 @@ export class OfficeSocket {
   }
 
   private _sendJson(obj: unknown): void { this._sendTextFrame(JSON.stringify(obj)); }
+
+  /** A throwing callback must not stop the hello; its fields are left out. */
+  private _liveMeta(): Record<string, unknown> {
+    try { return this.opts.liveMeta?.() ?? {}; } catch { return {}; }
+  }
 
   private _sendTextFrame(text: string): void {
     if (!this._socket) { return; }

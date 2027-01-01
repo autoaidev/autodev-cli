@@ -911,7 +911,7 @@ export class ConfigManager {
    */
   static async reportProjectSkills(
     root: string,
-    report: { skills: readonly string[]; failed?: readonly SkillFailure[]; via?: string },
+    report: { skills: readonly string[]; failed?: readonly SkillFailure[]; via?: string; version?: string },
     log?: (m: string) => void,
   ): Promise<void> {
     try {
@@ -930,13 +930,15 @@ export class ConfigManager {
         .filter((f) => f && typeof f.name === 'string' && typeof f.reason === 'string')
         .map((f) => ({ name: f.name.slice(0, 128), reason: f.reason.slice(0, 200) }));
       const via = typeof report.via === 'string' && report.via.length > 0 && report.via.length <= 64 ? report.via : undefined;
+      // The office version of the set that was applied, when it sent one.
+      const version = typeof report.version === 'string' && report.version.length > 0 && report.version.length <= 256 ? report.version : undefined;
 
       const f = (globalThis as unknown as { fetch?: typeof fetch }).fetch;
       if (! f) { return; }
       const res = await f(`${origin}/api/agent-skill-report`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-        body: JSON.stringify({ skills, failed, ...(via ? { via } : {}) }),
+        body: JSON.stringify({ skills, failed, ...(via ? { via } : {}), ...(version ? { version } : {}) }),
       });
       // The office shows "not loaded yet" until a report lands, so say when it
       // did not. The next skill_update (every reconnect) reports again.

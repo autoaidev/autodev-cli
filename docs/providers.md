@@ -109,6 +109,11 @@ not log "skills synced" — only one debug line. An optional `version` on the
 frame is remembered. The same version with the same content is skipped. A new
 version with the same content is stored and still does not rewrite the files.
 A changed body, or a skill that was unassigned, is applied immediately.
+Each agent_online hello sends `skillVersion`: the `version` of the set on disk,
+or `""` when no versioned set was applied, or the managed files, the prose fold,
+the Copilot mirror or the provider changed since. An office that finds the
+current version answers `{ type: 'skill_update', version, unchanged: true }`
+with no `skills` list; nothing is written and the first turn starts at once.
 A manifest at `.autodev/synced-skills.json` lists the slugs that
 push owns, so a skill you created yourself is never overwritten or deleted.
 Slugs must match `^[a-z0-9][a-z0-9-]*$`. A skill that is not loaded is reported

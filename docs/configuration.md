@@ -485,7 +485,7 @@ Under `.autodev/`:
 | `copilot-mcp.json` | Per-workspace Copilot MCP config |
 | `opencode-acp.json` | Merged opencode config for ACP |
 | `synced-skills.json` | Slugs a remote skill sync owns. A later full replace deletes only these. Files live in `.claude/skills/`, or `.autodev/claude/.claude/skills/` in an attached folder. |
-| `skill-sync-state.json` | Hash of the skill set last applied, and the office `version` when one was sent. A reconnect with the same set does not rewrite skill files. |
+| `skill-sync-state.json` | Hash of the skill set last applied, the office `version` when one was sent, and a fingerprint of the files written. A reconnect with the same set does not rewrite skill files; the hello reports that `version` while the files still match. |
 | `pushed-mcp.json` | Names of MCP servers written by an office push (no urls or credentials); removed when empty |
 | `PROGRAM.md`, `profile/` | Agent profile sent to the provider |
 | `MESSAGE.md`, `messages/` | Per-turn message files and attachments |

@@ -20,7 +20,7 @@ import { RdpSessionManager } from '../rdp/manager';
 import { applyPushedMcp, readMcpUpdateFrame } from '../core/pushedMcp';
 import { mcpCredRefsMeta, type CredOffer } from '../core/mcpCredRefs';
 import { clearSessionBridgeMarker, isAttachedRoot, isLoopProcess, loopOwnsConnectionNotice, writeSessionBridgeMarker } from '../core/attachedFolder';
-import { applyRemoteSkillFrame, dispatchSkillUpdateLogs, quietSkillReportLog, skillFrameVersion } from '../core/projectSkills';
+import { applyRemoteSkillFrame, dispatchSkillUpdateLogs, quietSkillReportLog, skillFrameVersion, skillSyncHelloVersion, skillUnchangedAck } from '../core/projectSkills';
 import { applySkillsToSoul } from '../connect';
 import { ConfigManager } from '../configManager';
 import { CONSENT_KEYS, consentIgnored, consentSince, WAKE_HEADER } from '../core/localConsent';
@@ -802,11 +802,11 @@ export function mcpOperateCommand(program: Command): void {
             // Skill files were not rewritten. SOUL's list is content-idempotent:
             // a matching block is left alone, a missing one is restored.
             try { applySkillsToSoul(cwd, outcome.loaded); } catch { /* non-fatal */ }
-            void ConfigManager.reportProjectSkills(cwd, { skills: outcome.loaded, failed: outcome.failures, via: outcome.via }, quietSkillReportLog(logErr));
+            void ConfigManager.reportProjectSkills(cwd, { skills: outcome.loaded, failed: outcome.failures, via: outcome.via, version: outcome.failed.length === 0 ? version : undefined }, quietSkillReportLog(logErr));
             return;
           }
           try { applySkillsToSoul(cwd, outcome.loaded); } catch { /* non-fatal */ }
-          void ConfigManager.reportProjectSkills(cwd, { skills: outcome.loaded, failed: outcome.failures, via: outcome.via }, logErr);
+          void ConfigManager.reportProjectSkills(cwd, { skills: outcome.loaded, failed: outcome.failures, via: outcome.via, version: outcome.failed.length === 0 ? version : undefined }, logErr);
         } catch (err) {
           logErr(`⚠️ skill update failed: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -929,6 +929,9 @@ export function mcpOperateCommand(program: Command): void {
             rdpPort: rdpEnabled ? (settings.rdpPort ?? 3389) : undefined,
             ...mcpCredRefsMeta(),
           },
+          // The office version of the skill set on disk, read on every connect
+          // so a reconnect after a skill frame reports the set it applied.
+          liveMeta: () => ({ skillVersion: skillSyncHelloVersion(cwd, settings.provider) }),
           onMessage: (msg) => {
             const msgType = msg['type'] as string | undefined;
 
@@ -1013,6 +1016,8 @@ export function mcpOperateCommand(program: Command): void {
             if (msgType === 'skill_update') {
               const skills = msg['skills'];
               if (Array.isArray(skills)) { handleSkillUpdate(skills, skillFrameVersion(msg)); }
+              // An `unchanged` answer to this hello's skillVersion: nothing to write.
+              else if (skillUnchangedAck(msg) !== undefined) { logErr('[skill_update] unchanged — the office confirmed the skills on disk'); }
               return;
             }
 

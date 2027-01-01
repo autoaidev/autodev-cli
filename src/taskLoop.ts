@@ -54,7 +54,7 @@ import { applyRuntimeModel } from './core/runnerDefaults';
 import { loadProjectUserMcp } from './core/projectMcp';
 import { applyPushedMcp } from './core/pushedMcp';
 import { mcpCredRefsMeta, type CredOffer } from './core/mcpCredRefs';
-import { applyRemoteSkillFrame, dispatchSkillUpdateLogs, quietSkillReportLog, waitForInitialSkillFrame } from './core/projectSkills';
+import { applyRemoteSkillFrame, dispatchSkillUpdateLogs, quietSkillReportLog, skillSyncHelloVersion, unchangedSkillUpdateDebug, waitForInitialSkillFrame, describeProviderSkillLoad } from './core/projectSkills';
 import { applySkillsToSoul } from './connect';
 import { isAttachedRoot, resolveTodoPath, autodevNotesDir } from './core/attachedFolder';
 import { updateJsonConfig } from './core/jsoncFile';
@@ -1220,6 +1220,9 @@ export class TaskLoopRunner implements LoopControl {
           workDir:            this._workspaceRoot ?? '',
           gitRepo:            this._gitRepo,
           gitBranch:          this._gitBranch,
+          // The office version of the skill set on disk ('' when none), so a
+          // reconnect with the same set is answered without a full replace.
+          skillVersion:       skillSyncHelloVersion(this._workspaceRoot, this._settings?.provider),
           vncEnabled:         this._settings?.vncEnabled ?? false,
           vncHost:            this._settings?.vncEnabled ? (this._settings?.vncHost || undefined) : undefined,
           vncPort:            this._settings?.vncEnabled ? (this._settings?.vncPort ?? 5900) : undefined,
@@ -1278,6 +1281,7 @@ export class TaskLoopRunner implements LoopControl {
       this._webhookPoller.setOnCommand((cmd) => this._handleCommand(cmd));
       this._webhookPoller.setOnMcpUpdate((entries, removed, cred) => this._handleMcpUpdate(entries, removed, cred));
       this._webhookPoller.setOnSkillUpdate((skills, version) => this._handleSkillUpdate(skills, version));
+      this._webhookPoller.setOnSkillUnchanged(() => this._handleSkillUnchanged());
       this._webhookPoller.setOnSettingsUpdate((s) => this._handleSettingsUpdate(s));
       const loginPoller = this._webhookPoller;
       this._providerLogin?.stop();
@@ -1376,6 +1380,7 @@ export class TaskLoopRunner implements LoopControl {
       workDir:            root,
       gitRepo:            this._gitRepo,
       gitBranch:          this._gitBranch,
+      skillVersion:       skillSyncHelloVersion(root, settings.provider),
       vncEnabled:         settings.vncEnabled ?? false,
       vncHost:            settings.vncEnabled ? (settings.vncHost || undefined) : undefined,
       vncPort:            settings.vncEnabled ? (settings.vncPort ?? 5900) : undefined,
@@ -1700,6 +1705,18 @@ export class TaskLoopRunner implements LoopControl {
     this._commitSkillFrame(root, skills, version);
   }
 
+  /**
+   * The office confirmed that the set this hello reported is current: no files
+   * to write. Release the first-turn wait.
+   */
+  private _handleSkillUnchanged(): void {
+    const root = this._workspaceRoot;
+    if (root) { this._cb?.log(unchangedSkillUpdateDebug(describeProviderSkillLoad(this._settings?.provider, root).via)); }
+    const mark = this._markSkillsReady;
+    this._markSkillsReady = null;
+    mark?.();
+  }
+
   private _commitSkillFrame(root: string, skills: unknown[], version?: string): void {
     const log = (m: string): void => { this._cb?.log(m); };
     try {
@@ -1713,14 +1730,14 @@ export class TaskLoopRunner implements LoopControl {
       // can land on reconnect.
       if (outcome.unchanged) {
         try { applySkillsToSoul(root, outcome.loaded); } catch { /* non-fatal */ }
-        void ConfigManager.reportProjectSkills(root, { skills: outcome.loaded, failed: outcome.failures, via: outcome.via }, quietSkillReportLog(log));
+        void ConfigManager.reportProjectSkills(root, { skills: outcome.loaded, failed: outcome.failures, via: outcome.via, version: outcome.failed.length === 0 ? version : undefined }, quietSkillReportLog(log));
         return;
       }
       // SOUL.md lists the slugs that actually landed. A write failure here must
       // not undo the skill files. The per-turn content-hash reminder picks the
       // change up on the next turn.
       try { applySkillsToSoul(root, outcome.loaded); } catch { /* non-fatal */ }
-      void ConfigManager.reportProjectSkills(root, { skills: outcome.loaded, failed: outcome.failures, via: outcome.via }, log);
+      void ConfigManager.reportProjectSkills(root, { skills: outcome.loaded, failed: outcome.failures, via: outcome.via, version: outcome.failed.length === 0 ? version : undefined }, log);
     } catch (err) {
       log(`⚠️ skill update failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {

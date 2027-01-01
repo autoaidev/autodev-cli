@@ -288,6 +288,37 @@ export function skillFrameVersion(frame: unknown): string | undefined {
   return normalizeSkillVersion((frame as Record<string, unknown>)['version']);
 }
 
+/**
+ * The office `version` of the skill set this workspace has on disk, for the
+ * `skillVersion` field of the agent_online hello. Empty when there is none, or
+ * when the files, the prose fold, the Copilot mirror or the provider's load
+ * path changed since that set was applied. An office that gets the current
+ * version back answers with a small `unchanged` frame instead of the full set.
+ * The key is always sent, so the office can tell "nothing on disk" from an
+ * older CLI that does not report one.
+ */
+export function skillSyncHelloVersion(root: string | null | undefined, provider: string | undefined): string {
+  if (!root) { return ''; }
+  try {
+    const state = _readSkillSyncState(root);
+    if (!state || !state.version || !state.disk) { return ''; }
+    if (state.via !== describeProviderSkillLoad(provider, root).via) { return ''; }
+    return state.disk === _diskFingerprint(root) ? state.version : '';
+  } catch { return ''; }
+}
+
+/**
+ * A `skill_update` frame that says the set on disk is current: `unchanged: true`
+ * and no `skills` list. Returns its version ('' when absent), or undefined for
+ * any other frame. An older office never sends it.
+ */
+export function skillUnchangedAck(frame: unknown): string | undefined {
+  if (!frame || typeof frame !== 'object') { return undefined; }
+  const rec = frame as Record<string, unknown>;
+  if (rec['type'] !== 'skill_update' || rec['unchanged'] !== true || Array.isArray(rec['skills'])) { return undefined; }
+  return normalizeSkillVersion(rec['version']) ?? '';
+}
+
 /** One quiet debug line when a skill frame matches disk. Not a "skills synced" event. */
 export function unchangedSkillUpdateDebug(via: string): string {
   return `[skill_update] unchanged — skipped write (${via})`;
@@ -358,7 +389,13 @@ function _managedContentMatches(root: string, install: readonly SafeSkill[]): bo
   return true;
 }
 
-interface SkillSyncState { hash: string; version?: string; }
+/**
+ * `hash`: the applied payload. `version`: the office's id for that set, when
+ * it sent one. `via` and `disk`: how the provider loads skills, and a
+ * fingerprint of the managed files at the time of the write, so a hello can
+ * tell whether the set on disk is still the one `version` names.
+ */
+interface SkillSyncState { hash: string; version?: string; via?: string; disk?: string; }
 
 function _readSkillSyncState(root: string): SkillSyncState | null {
   try {
@@ -366,17 +403,55 @@ function _readSkillSyncState(root: string): SkillSyncState | null {
     if (!fs.existsSync(f)) { return null; }
     const parsed = JSON.parse(fs.readFileSync(f, 'utf8')) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { return null; }
-    const hash = (parsed as Record<string, unknown>)['hash'];
+    const rec = parsed as Record<string, unknown>;
+    const hash = rec['hash'];
     if (typeof hash !== 'string' || !hash) { return null; }
-    const version = normalizeSkillVersion((parsed as Record<string, unknown>)['version']);
-    return version !== undefined ? { hash, version } : { hash };
+    const state: SkillSyncState = { hash };
+    const version = normalizeSkillVersion(rec['version']);
+    if (version !== undefined) { state.version = version; }
+    if (typeof rec['via'] === 'string') { state.via = rec['via']; }
+    if (typeof rec['disk'] === 'string') { state.disk = rec['disk']; }
+    return state;
   } catch { return null; }
 }
 
-function _writeSkillSyncState(root: string, state: { hash: string; version?: string }): void {
+/** The managed SKILL.md files, the prose fold and the Copilot mirror, as they are on disk now. */
+function _diskFingerprint(root: string): string {
+  const relDir = skillsRelDir(root);
+  const files = [..._readManifest(root)].sort().map((slug) => {
+    const target = SKILL_NAME_RE.test(slug) ? resolveWithinRoot(root, path.posix.join(relDir, slug, 'SKILL.md'), false) : null;
+    let text: string | null = null;
+    try { if (target && fs.existsSync(target)) { text = _normText(fs.readFileSync(target, 'utf8')); } } catch { text = null; }
+    return [slug, text];
+  });
+  const mirror: [string, string[], string | null][] = [];
+  const mirrorDir = _copilotMirrorDir(root);
+  if (mirrorDir && fs.existsSync(mirrorDir)) {
+    let names: string[] = [];
+    try { names = fs.readdirSync(mirrorDir).sort(); } catch { names = []; }
+    for (const name of names) {
+      let kids: string[] = [];
+      try { kids = fs.readdirSync(path.join(mirrorDir, name)).sort(); } catch { kids = []; }
+      let text: string | null = null;
+      try { text = _normText(fs.readFileSync(path.join(mirrorDir, name, 'SKILL.md'), 'utf8')); } catch { text = null; }
+      mirror.push([name, kids, text]);
+    }
+  }
+  const body = JSON.stringify({
+    files,
+    prose: _existingFoldBlock(_readText(_proseTarget(root))),
+    mirror,
+    opencode: _opencodePathsCurrent(root),
+  });
+  return crypto.createHash('sha256').update(body).digest('hex');
+}
+
+function _writeSkillSyncState(root: string, provider: string | undefined, state: { hash: string; version?: string }): void {
   const body = JSON.stringify({
     hash: state.hash,
     ...(state.version !== undefined ? { version: state.version } : {}),
+    via: describeProviderSkillLoad(provider, root).via,
+    disk: _diskFingerprint(root),
   }, null, 2) + '\n';
   const f = path.join(root, SKILL_SYNC_STATE_REL);
   try {
@@ -904,13 +979,13 @@ function _frameAlreadyApplied(
     // Files already match, but this process has not recorded the set. Failures
     // still need one real apply so the warning and the office report happen.
     if (preview.skipped.length > 0 || rejected.length > 0) { return false; }
-    _writeSkillSyncState(root, { hash: payload, version });
+    _writeSkillSyncState(root, provider, { hash: payload, version });
     return true;
   }
   if (stored.hash !== payload) { return false; }
-  if (version !== undefined && version !== stored.version) {
-    _writeSkillSyncState(root, { hash: payload, version });
-  }
+  // Same content. Record a new office version, and refresh via/disk so the
+  // next hello reports this set (an idempotent write when nothing moved).
+  _writeSkillSyncState(root, provider, { hash: payload, version: version ?? stored.version });
   return true;
 }
 
@@ -1003,7 +1078,7 @@ export function applyRemoteSkillFrame(
   _syncCopilotSkillMirror(root, installed);
   writeAttachedOpencodeSkillPaths(root);
   if (saved.failed.length === 0 && _managedContentMatches(root, installed) && _derivedCurrent(root, provider, installed)) {
-    _writeSkillSyncState(root, {
+    _writeSkillSyncState(root, provider, {
       hash: _payloadHash(hashSkillSet(installed), saved.skipped, rejected),
       version: versionNorm,
     });

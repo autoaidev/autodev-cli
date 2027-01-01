@@ -217,6 +217,12 @@ export class WebhookPoller {
     }
   }
 
+  setOnSkillUnchanged(cb: (version: string) => void): void {
+    if (this._impl instanceof WebSocketPoller) {
+      this._impl.setOnSkillUnchanged(cb);
+    }
+  }
+
   setOnSettingsUpdate(cb: (settings: Record<string, unknown>) => void): void {
     if (this._impl instanceof WebSocketPoller) {
       this._impl.setOnSettingsUpdate(cb);

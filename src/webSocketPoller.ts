@@ -18,7 +18,7 @@ import { authReconnectDelayMs, isAuthUpgradeStatus, noteAuthKeyRevoked } from '.
 import { applyPersonaToSoul, type AgentPersona } from './connect';
 import { matchAgentRemovedFrame, type AgentRemovedInfo } from './core/agentRemoved';
 import { readMcpUpdateFrame } from './core/pushedMcp';
-import { skillFrameVersion } from './core/projectSkills';
+import { skillFrameVersion, skillUnchangedAck } from './core/projectSkills';
 import type { CredOffer } from './core/mcpCredRefs';
 
 // ---------------------------------------------------------------------------
@@ -69,6 +69,7 @@ export class WebSocketPoller {
   private _onCommand: ((cmd: string) => void) | null = null;
   private _onMcpUpdate: ((entries: Record<string, unknown>, removed?: string[], cred?: CredOffer) => void) | null = null;
   private _onSkillUpdate: ((skills: unknown[], version?: string) => void) | null = null;
+  private _onSkillUnchanged: ((version: string) => void) | null = null;
   private _onSettingsUpdate: ((settings: Record<string, unknown>) => void) | null = null;
   private _onProviderLogin: ((msg: Record<string, unknown>) => void) | null = null;
   private _onExportRequest: ((agentId: string) => void) | null = null;
@@ -168,6 +169,9 @@ export class WebSocketPoller {
 
   /** Called when a skill_update frame arrives — the full skill set, plus `version` when the office sent one. */
   setOnSkillUpdate(cb: (skills: unknown[], version?: string) => void): void { this._onSkillUpdate = cb; }
+
+  /** Called when the office answers the hello's skillVersion with "unchanged" (no skill list). */
+  setOnSkillUnchanged(cb: (version: string) => void): void { this._onSkillUnchanged = cb; }
 
   /** Called when a settings_update frame arrives — receives the raw `settings` object (whitelisted downstream). */
   setOnSettingsUpdate(cb: (settings: Record<string, unknown>) => void): void { this._onSettingsUpdate = cb; }
@@ -700,6 +704,9 @@ export class WebSocketPoller {
       const skills = msg['skills'];
       if (Array.isArray(skills)) {
         this._onSkillUpdate?.(skills, skillFrameVersion(msg));
+      } else {
+        const ack = skillUnchangedAck(msg);
+        if (ack !== undefined) { this._onSkillUnchanged?.(ack); }
       }
       return;
     }

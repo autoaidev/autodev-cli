@@ -41,6 +41,8 @@ const {
   skillFrameVersion,
   dispatchSkillUpdateLogs,
   unchangedSkillUpdateDebug,
+  skillSyncHelloVersion,
+  skillUnchangedAck,
 } = skills;
 
 let pass = 0;
@@ -797,6 +799,82 @@ await ok('extra files in the copilot mirror are removed once, then the set is un
   const third = applyRemoteSkillFrame(d, 'copilot-cli', [good('alpha')]);
   assert.equal(third.unchanged, true);
   assert.ok(frozen(mirrorSkill));
+});
+
+await ok('the hello reports the office version of the set on disk, and nothing once it drifts', () => {
+  const d = dir('hello');
+  assert.equal(skillSyncHelloVersion(d, 'grok-cli'), '', 'no applied set yet');
+  assert.equal(skillSyncHelloVersion(null, 'grok-cli'), '');
+  const payload = [good('alpha', 'alpha body'), good('beta', 'beta body')];
+  applyRemoteSkillFrame(d, 'grok-cli', payload, 'v1');
+  assert.equal(skillSyncHelloVersion(d, 'grok-cli'), 'v1');
+
+  // A same-content frame with a new version is what the next hello reports.
+  applyRemoteSkillFrame(d, 'grok-cli', payload, 'v2');
+  assert.equal(skillSyncHelloVersion(d, 'grok-cli'), 'v2');
+
+  // An edited, or deleted, managed file is not the set v2 names.
+  const alpha = skillFile(d, '.claude', 'skills', 'alpha');
+  fs.writeFileSync(alpha, 'edited by hand\n');
+  assert.equal(skillSyncHelloVersion(d, 'grok-cli'), '');
+  applyRemoteSkillFrame(d, 'grok-cli', payload, 'v2');
+  assert.equal(skillSyncHelloVersion(d, 'grok-cli'), 'v2', 're-applied');
+  fs.rmSync(path.dirname(alpha), { recursive: true, force: true });
+  assert.equal(skillSyncHelloVersion(d, 'grok-cli'), '');
+  applyRemoteSkillFrame(d, 'grok-cli', payload, 'v2');
+  assert.equal(skillSyncHelloVersion(d, 'grok-cli'), 'v2');
+
+  // Another provider loads skills another way: report nothing until a frame
+  // has been applied for it.
+  assert.equal(skillSyncHelloVersion(d, 'dummy'), '');
+  const prose = applyRemoteSkillFrame(d, 'dummy', payload, 'v2');
+  assert.equal(prose.unchanged, false, 'the prose fold is missing, so this apply writes it');
+  assert.equal(skillSyncHelloVersion(d, 'dummy'), 'v2');
+  const agentsMd = path.join(d, 'AGENTS.md');
+  fs.writeFileSync(agentsMd, '# mine\n');
+  assert.equal(skillSyncHelloVersion(d, 'dummy'), '', 'a removed prose fold is drift');
+
+  // A frame without a version (an older office) leaves no version to report.
+  const old = dir('hello-old');
+  applyRemoteSkillFrame(old, 'grok-cli', payload);
+  assert.equal(skillSyncHelloVersion(old, 'grok-cli'), '');
+});
+
+await ok('the hello version covers the attached-folder copilot mirror', () => {
+  const d = dir('hello-att');
+  attach(d);
+  applyRemoteSkillFrame(d, 'copilot-cli', [good('alpha')], 'v1');
+  assert.equal(skillSyncHelloVersion(d, 'copilot-cli'), 'v1');
+  const mirrorSkill = skillFile(copilotSkillMirrorRoot(d), '.github', 'skills', 'alpha');
+  write(path.join(path.dirname(mirrorSkill), 'extra.txt'), 'x\n');
+  assert.equal(skillSyncHelloVersion(d, 'copilot-cli'), '');
+  applyRemoteSkillFrame(d, 'copilot-cli', [good('alpha')], 'v1');
+  assert.equal(skillSyncHelloVersion(d, 'copilot-cli'), 'v1');
+});
+
+await ok('an unchanged ack is told apart from a skill frame', () => {
+  assert.equal(skillUnchangedAck({ type: 'skill_update', version: 'a'.repeat(64), unchanged: true }), 'a'.repeat(64));
+  assert.equal(skillUnchangedAck({ type: 'skill_update', unchanged: true }), '');
+  assert.equal(skillUnchangedAck({ type: 'skill_update', version: 'v', unchanged: true, skills: [] }), undefined, 'a skill list is a full replace');
+  assert.equal(skillUnchangedAck({ type: 'skill_update', version: 'v', skills: [] }), undefined);
+  assert.equal(skillUnchangedAck({ type: 'skill_update', version: 'v', unchanged: 'yes' }), undefined);
+  assert.equal(skillUnchangedAck({ type: 'settings_update', unchanged: true }), undefined);
+  assert.equal(skillUnchangedAck(null), undefined);
+});
+
+await ok('the websocket poller routes an unchanged ack without touching the skill handler', async () => {
+  const { WebSocketPoller } = await imp('webSocketPoller.js');
+  const poller = new WebSocketPoller('http://127.0.0.1:9', 'k', 'slug');
+  const updates = [];
+  const acks = [];
+  poller.setOnSkillUpdate((list, version) => updates.push([list, version]));
+  poller.setOnSkillUnchanged((version) => acks.push(version));
+  const handle = (msg) => poller._onFrame(true, 0x1, Buffer.from(JSON.stringify(msg)));
+  handle({ type: 'skill_update', version: 'v9', unchanged: true });
+  handle({ type: 'skill_update', version: 'v9', skills: [good('alpha')] });
+  assert.deepEqual(acks, ['v9']);
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0][1], 'v9');
 });
 
 console.log(`\n${pass} passed`);

@@ -2,6 +2,11 @@
 
 Release notes up to 1.10.29 are in the `release:` commit messages.
 
+## 1.10.32 (2027-01-01)
+
+- The Claude model catalog lists the current family first, all with a 1M context window: Fable 5.2 (`claude-fable-5-2`), Opus 5.5 (`claude-opus-5-5`), Sonnet 5.5 (`claude-sonnet-5-5`) and Haiku 5.5 (`claude-haiku-5-5`). Still-served models follow: Opus 5, Opus 4.8 and Sonnet 5 (1M) and Haiku 4.5 (200K). The short aliases `opus`, `sonnet` and `haiku` are sized at 1M.
+- The default Claude model that `autodev models` reports is now `claude-opus-5-5`. Saved settings that name an older model id keep working and keep their label; an id that is not in the catalog still gets a 200K context window. Usage reporting and `docs/providers.md` match the new list.
+
 ## 1.10.31 (2026-12-31)
 
 - Buffered instant messages are matched by message id. A second message that uses the same words is queued and acknowledged on its own. A second frame of the same message id is still ignored.

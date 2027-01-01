@@ -13,7 +13,9 @@ import { providerRegistry } from '../out/providers/base/ProviderRegistry.js';
 import { HookEventFactory, DispatchRequestFactory, SessionFactory, UsageFactory, ModelFactory } from '../out/providers/base/factories.js';
 import { eventTypeFor, normalizeEvent } from '../out/providers/base/ProviderNormalizer.js';
 import { ClaudeProviderEvents } from '../out/providers/claude/ProviderEvents.js';
-import { ClaudeProviderModels } from '../out/providers/claude/ProviderModels.js';
+import { ClaudeProviderModels, DEFAULT_CLAUDE_MODEL } from '../out/providers/claude/ProviderModels.js';
+import { friendlyModelName } from '../out/providers/base/ProviderModels.js';
+import { buildModelCatalog } from '../out/commands/models.js';
 import { ClaudeProviderUsage, extractClaudeUsage } from '../out/providers/claude/ProviderUsage.js';
 import { ClaudeProviderSessions } from '../out/providers/claude/ProviderSessions.js';
 import { ClaudeCliProviderState } from '../out/providers/claude/ProviderState.js';
@@ -36,7 +38,6 @@ import { DummyProviderUsage } from '../out/providers/dummy/ProviderUsage.js';
 import { DummyProviderSessions } from '../out/providers/dummy/ProviderSessions.js';
 import { DummyProviderState } from '../out/providers/dummy/ProviderState.js';
 import { DummyProviderNormalizer } from '../out/providers/dummy/ProviderNormalizer.js';
-import { friendlyModelName } from '../out/providers/base/ProviderModels.js';
 import { makeTmp } from './_tmp.mjs';
 
 
@@ -142,6 +143,49 @@ ok('claude catalog: current family first, retired ids omitted, limits match', ()
   assert.equal(byId['claude-opus-4-8'], 1_000_000);
   assert.equal(byId['claude-sonnet-5'], 1_000_000);
   assert.equal(byId['claude-haiku-4-5'], 200_000);
+});
+
+ok('claude catalog: family default is claude-opus-5-5 (replaces claude-opus-4-8)', async () => {
+  assert.equal(DEFAULT_CLAUDE_MODEL, 'claude-opus-5-5');
+  const claude = new ClaudeProviderModels();
+  assert.equal(claude.defaultModelId(), 'claude-opus-5-5');
+  const catalog = await buildModelCatalog();
+  const entry = catalog.find(e => e.family === 'claude');
+  assert.equal(entry.default, 'claude-opus-5-5', '`autodev models` reports Opus 5.5 as the Claude default');
+  assert.ok(entry.models.some(m => m.id === entry.default), 'the default is in the listed models');
+  // Other families keep "first entry" as their default.
+  for (const e of catalog.filter(x => x.family !== 'claude')) {
+    assert.equal(e.default, e.models[0]?.id ?? '', `${e.family} default is its first model`);
+  }
+});
+
+ok('claude catalog: ids are exact (no date suffix) and aliases use the current window', () => {
+  const list = new ClaudeProviderModels().list();
+  for (const m of list) assert.ok(!/-\d{8}$/.test(m.id), `${m.id} has no date suffix`);
+  const byId = Object.fromEntries(list.map(m => [m.id, m.contextLimit]));
+  for (const alias of ['opus', 'sonnet', 'haiku']) assert.equal(byId[alias], 1_000_000, `${alias} alias → 1M`);
+});
+
+ok('claude catalog: retired ids keep their display names', () => {
+  assert.equal(friendlyModelName('claude-sonnet-4-5'), 'Sonnet 4.5');
+  assert.equal(friendlyModelName('claude-opus-4-1'), 'Opus 4.1');
+  assert.equal(friendlyModelName('claude-haiku-4'), 'Haiku 4');
+  assert.equal(friendlyModelName('claude-fable-5-2'), 'Fable 5.2');
+});
+
+ok('claude/cli manager passes saved model ids to claude unchanged (current and retired)', async () => {
+  __setClaudeCliPersistentForTest(false);
+  try {
+    for (const id of ['claude-fable-5-2', 'claude-opus-5-5', 'claude-haiku-4-5', 'claude-sonnet-4-5', 'claude-opus-4-1', 'claude-opus-4-8']) {
+      const root = makeTmp('autodev-svc-');
+      const req = DispatchRequestFactory.make({ root, settings: { hooksEnabled: false, claudeModel: id } });
+      // `ok` does not await, so another async test's finally may have reset the
+      // override; re-pin it right before the (synchronous) persistent check.
+      __setClaudeCliPersistentForTest(false);
+      const out = await providerRegistry.get('claude-cli').dispatch(req, DispatchRequestFactory.context());
+      assert.ok(new RegExp(`--model ${id}(\\s|$)`).test(out.command), `${id} passed verbatim: ${out.command}`);
+    }
+  } finally { __setClaudeCliPersistentForTest(null); }
 });
 
 ok('copilot usage: factory block extracts tokens', () => {

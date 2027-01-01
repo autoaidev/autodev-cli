@@ -14,7 +14,8 @@ import { DummyProviderModels } from '../providers/dummy/ProviderModels';
  * It instantiates every provider family's ProviderModels and emits their
  * `list()` verbatim (id/label/contextLimit). Nothing is hardcoded here: the
  * lists live next to each provider, so the app never drifts from the CLI that
- * actually runs the loop. `default` is the family's first (recommended) model —
+ * actually runs the loop. `default` is the family's recommended model
+ * (`defaultModelId()`, the first entry unless the family names one) —
  * an empty per-agent model always means "provider default" regardless.
  */
 
@@ -47,7 +48,7 @@ export async function buildModelCatalog(): Promise<ModelCatalogEntry[]> {
       const models = await m.listLive();
       return {
         family: m.family,
-        default: models[0]?.id ?? '',
+        default: m.defaultModelId(models),
         models,
       };
     }),

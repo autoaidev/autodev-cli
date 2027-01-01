@@ -84,7 +84,9 @@ ok('current models use their catalog window', () => {
   assert.equal(contextLimitForModel('claude-opus-4-8'), 1_000_000);
   assert.equal(contextLimitForModel('anthropic/claude-sonnet-5'), 1_000_000);
   assert.equal(contextLimitForModel('claude-haiku-4-5'), 200_000);
-  assert.equal(contextLimitForModel('opus'), 200_000);
+  // Short aliases resolve to the current family in the claude CLI.
+  assert.equal(contextLimitForModel('opus'), 1_000_000);
+  assert.equal(contextLimitForModel('haiku'), 1_000_000);
 });
 
 ok('unknown / absent / retired model defaults to the 200k limit', () => {

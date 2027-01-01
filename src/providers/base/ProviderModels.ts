@@ -108,6 +108,14 @@ export abstract class ProviderModels {
     return this.resolve(id)?.contextLimit ?? this.defaultContextLimit();
   }
 
+  /**
+   * Id `autodev models` reports as the family default. Defaults to the first
+   * entry of `models` (the live list when the family has one).
+   */
+  defaultModelId(models: ModelInfo[] = this.list()): string {
+    return models[0]?.id ?? '';
+  }
+
   defaultContextLimit(): number {
     return this.list()[0]?.contextLimit ?? 128_000;
   }

@@ -85,7 +85,7 @@ autodev defaults -p grok-acp -m grok-4   # used when an agent has none of its ow
 autodev models                                   # model ids per family
 ```
 
-Claude's catalog default is `claude-fable-5-2` (1M context). Also listed: `claude-opus-5-5`,
+Claude's catalog default is `claude-opus-5-5` (1M context). Also listed: `claude-fable-5-2`,
 `claude-sonnet-5-5`, `claude-haiku-5-5`, then `claude-opus-5`, `claude-opus-4-8`,
 `claude-sonnet-5` (1M) and `claude-haiku-4-5` (200k). The table is in
 [docs/providers.md](docs/providers.md).

@@ -164,8 +164,9 @@ which the loop forwards to the office:
   `claude --dangerously-skip-permissions [--resume <id>] [--model M] -p …` per turn.
 - **Sessions:** the client's session id is stored after every turn. Transcripts are
   located under `~/.claude/projects/` (or `$CLAUDE_CONFIG_DIR/projects/`).
-- **Model:** `claudeModel`. The picker default is `claude-fable-5-2`. A `-1m` suffix is
-  stripped. Short aliases `opus`, `sonnet` and `haiku` still pass through.
+- **Model:** `claudeModel`. The catalog default is `claude-opus-5-5`. A `-1m` suffix is
+  stripped. Short aliases `opus`, `sonnet` and `haiku` still pass through; the context
+  gauge treats them as the current family (1M).
 
   | Id | Label | Context |
   |---|---|---|

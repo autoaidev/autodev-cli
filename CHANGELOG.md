@@ -2,8 +2,9 @@
 
 Release notes up to 1.10.29 are in the `release:` commit messages.
 
-## Unreleased
+## 1.10.33 (2027-01-01)
 
+- `autodev harness watch --task <id>` no longer exits silently when the task has already finished. It replays the task's events from the start of the current epoch and prints exactly one terminal `task.state` line, whether it attaches before, during or after the task ends. If the event buffer no longer holds the transition, it prints what it has, including the `stream.reset` that reports the gap. Text and JSON output behave the same; `docs/HARNESS-API.md` describes it.
 - A repeated remote skill assignment no longer rewrites skill files or logs "skills synced" on every reconnect. The CLI hashes the skill names and content and compares that with the files already on disk for the current provider. The same set is skipped, with one debug line. A `version` on the assignment is remembered; a new version with the same content does not rewrite files. A changed skill, or one that was unassigned, is still applied immediately.
 - The agent_online hello now carries `skillVersion`: the office version of the skill set on disk, or an empty string when there is none or the files, the prose fold, the Copilot mirror or the provider changed since it was applied. An office that recognises the version answers with a small `skill_update` marked `unchanged` instead of the full set, and the first turn starts without waiting for one. The skill report also names the applied version.
 

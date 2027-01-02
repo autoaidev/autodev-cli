@@ -4,6 +4,7 @@ import { updateJsonConfig, readJsonConfig } from './core/jsoncFile';
 import { attachedPaths, isAttachedRoot, LOOP_ROOT_ENV } from './core/attachedFolder';
 import { ensureGitExclude } from './core/projectGitignore';
 import { hookPruneSnippet } from './core/hookEventsPrune';
+import { hookToolOutputCapSnippet } from './core/hookToolOutputCap';
 import { log } from './logger';
 import {
   hookCommandRuntime,
@@ -131,11 +132,18 @@ const HOOK_SCRIPTS_MARKER = '// __autodev_hooks_script__';
  *        Non-attached workspaces: unchanged.
  *   v5 — cap the sink: after the append, prune it to its newest ~25% when it
  *        is over `hookEvents.maxSizeMb` (default 50 MB; core/hookEventsPrune).
+ *   v6 — cap tool results (`tool_response` / `tool_output` / `toolResult` /
+ *        `toolOutput`) over 2 KB to a head + byte count + sha256
+ *        (core/hookToolOutputCap), and tag every line `_src: 'hook'` (lines
+ *        the CLI writes itself carry `_src: 'loop'`).
  */
-export const HOOK_SCRIPTS_VERSION = 5;
+export const HOOK_SCRIPTS_VERSION = 6;
 
 /** Shared JS (embedded in both scripts): the size cap (core/hookEventsPrune). */
 const HOOK_PRUNE_JS = hookPruneSnippet();
+
+/** Shared JS (embedded in both scripts): the tool-result cap (core/hookToolOutputCap). */
+const HOOK_CAP_JS = hookToolOutputCapSnippet();
 
 /**
  * Shared JS (embedded in both scripts): the attached-folder gate. Reads the raw
@@ -190,6 +198,7 @@ const [,, jsonlPath, injectEvent, injectProvider] = process.argv;
 ${HOOK_TURN_STAMP_JS}
 ${HOOK_LOOP_GATE_JS}
 ${HOOK_PRUNE_JS}
+${HOOK_CAP_JS}
 let s = '';
 process.stdin.on('data', c => s += c).on('end', () => {
   try {
@@ -201,6 +210,8 @@ process.stdin.on('data', c => s += c).on('end', () => {
     if (injectProvider) { d.provider = injectProvider; }
     d.timestamp = new Date().toISOString();
     stampTurn(d, jsonlPath);
+    if (!Object.prototype.hasOwnProperty.call(d, '_src')) { d._src = 'hook'; }
+    autodevCapToolOutputs(d, require('crypto'));
     fs.mkdirSync(p.dirname(jsonlPath), { recursive: true });
     fs.appendFileSync(jsonlPath, JSON.stringify(d) + '\\n');
     autodevPruneHookFile(fs, jsonlPath, require('os').homedir(), process.env);
@@ -223,11 +234,14 @@ const [,, jsonlPath, payloadFile] = process.argv;
 ${HOOK_TURN_STAMP_JS}
 ${HOOK_LOOP_GATE_JS}
 ${HOOK_PRUNE_JS}
+${HOOK_CAP_JS}
 try {
   if (!loopAllowed(jsonlPath)) { throw 0; }
   const d = JSON.parse(fs.readFileSync(payloadFile, 'utf8'));
   d.timestamp = new Date().toISOString();
   stampTurn(d, jsonlPath);
+  if (!Object.prototype.hasOwnProperty.call(d, '_src')) { d._src = 'hook'; }
+  autodevCapToolOutputs(d, require('crypto'));
   fs.mkdirSync(p.dirname(jsonlPath), { recursive: true });
   fs.appendFileSync(jsonlPath, JSON.stringify(d) + '\\n');
   autodevPruneHookFile(fs, jsonlPath, require('os').homedir(), process.env);

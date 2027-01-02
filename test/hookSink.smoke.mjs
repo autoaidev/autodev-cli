@@ -49,8 +49,8 @@ console.log('no bus (legacy append)');
   ok(recordHookEvent(root, ev1) === true, 'recordHookEvent returns true (also creates .autodev/)');
   let lines = readLines(root);
   ok(lines.length === 1, 'one line written');
-  ok(lines[0] === JSON.stringify({ ...ev1, _task_id: null, _turn_id: null }),
-    'exact legacy line (same key order) + _task_id/_turn_id null when no current-turn.json');
+  ok(lines[0] === JSON.stringify({ ...ev1, _src: 'loop', _task_id: null, _turn_id: null }),
+    "exact legacy line (same key order) + _src 'loop' + _task_id/_turn_id null when no current-turn.json");
   ok(!('_task_id' in ev1), 'caller event object not mutated');
 
   setTurn(root, 'task-A', 't-1');

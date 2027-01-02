@@ -63,6 +63,9 @@ export function recordHookEvent(
 ): boolean {
   try {
     if (!ev || typeof ev !== 'object' || Array.isArray(ev)) { return false; }
+    // Source tag: lines the CLI writes itself are `loop`; the generated hook
+    // scripts tag theirs `hook` (hooksManager v6). A caller's own tag is kept.
+    if (!hasOwn(ev, HOOK_LINE_KEYS.src)) { ev = { ...ev, [HOOK_LINE_KEYS.src]: 'loop' }; }
     if (!opts.bypassBus) {
       const bus = HookBus.get(root);
       if (bus && !bus.closed) {

@@ -113,7 +113,11 @@ Tool activity from every provider ends up in `<workspace>/.autodev/hooks-events.
 
 - **Claude:** hooks for every Claude Code event in `.claude/settings.json` run
   `.autodev/scripts/hook-append.mjs`, which appends the hook's stdin JSON
-  (`src/hooksManager.ts`).
+  (`src/hooksManager.ts`). Tool results over 2 KB are cut to a head plus their
+  byte count and sha256 (`src/core/hookToolOutputCap.ts`); the full output stays
+  in the provider's transcript. grok reads the same `.claude/settings.json`
+  hooks. Each line carries `_src`: `hook` from these scripts, `loop` from the
+  CLI's own writers (`src/core/hookSink.ts`).
 - **Copilot CLI:** hooks in `.github/copilot/settings.json`.
 - **OpenCode CLI:** a plugin at `.opencode/plugins/autodev-hooks.ts`
   (`src/openCodeHooksManager.ts`).

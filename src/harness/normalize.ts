@@ -67,7 +67,7 @@ export function preTruncateStrings<T>(v: T, half: number = PRE_TRUNCATE_HALF_BYT
 }
 
 /** Keys the HookBus adds to a hooks-events.jsonl line; never part of a payload. */
-export const BUS_LINE_KEYS: readonly string[] = ['seq', '_hb', '_task_id', '_turn_id'];
+export const BUS_LINE_KEYS: readonly string[] = ['seq', '_hb', '_task_id', '_turn_id', '_src'];
 
 // ── UTF-8 helpers ──────────────────────────────────────────────────────────
 

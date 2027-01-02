@@ -63,6 +63,8 @@ export const HOOK_LINE_KEYS = {
   turn: '_turn_id',
   /** Self-dedupe marker: the writing process's nonce. */
   marker: '_hb',
+  /** Who wrote the line: `loop` (the CLI, via hookSink) or `hook` (a generated hook script). */
+  src: '_src',
 } as const;
 
 export const HOOKS_EVENTS_FILE = 'hooks-events.jsonl';

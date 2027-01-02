@@ -44,7 +44,8 @@ ok('redactUrl masks ?token= but keeps host + endpoint', () => {
 ok('redactUrl masks userinfo password and secret params, keeps plain params', () => {
   const r = redactUrl(`https://user:${FAKE_PW}@h.example.test/p?api_key=${FAKE_KEY}&page=2#access_token=${FAKE}`);
   noFakes(r, 'userinfo');
-  assert.ok(r.includes('user:***@h.example.test/p'));
+  assert.ok(r.includes(`${SECRET_MASK}@h.example.test/p`));
+  assert.ok(!r.includes('user:'), 'user name is not kept');
   assert.ok(r.includes('page=2'));
 });
 ok('redactUrl leaves URLs without credentials untouched', () => {
@@ -139,6 +140,15 @@ ok('`autodev config set vncPassword …` does not echo the value', () => {
   noFakes(r.out, 'set vncPassword');
   const saved = JSON.parse(fs.readFileSync(path.join(ws, '.autodev', 'settings.json'), 'utf8'));
   assert.strictEqual(saved.vncPassword, FAKE_PW, 'still stored');
+});
+ok('`autodev config set wsUrl` stores a credential URL raw and does not print it', () => {
+  const storedUrl = `https://user:${FAKE_PW}@office.example.test/ws?token=${FAKE}&endpoint=kept`;
+  const r = run('config', 'set', 'wsUrl', storedUrl);
+  assert.strictEqual(r.code, 0);
+  noFakes(r.out, 'set wsUrl');
+  assert.ok(r.out.includes(`${SECRET_MASK}@office.example.test`), 'display marker');
+  const saved = JSON.parse(fs.readFileSync(path.join(ws, '.autodev', 'settings.json'), 'utf8'));
+  assert.strictEqual(saved.wsUrl, storedUrl, 'credential URL written to disk unchanged');
 });
 ok('`autodev config --user` masks the login token', () => {
   const r = run('config', '--user');

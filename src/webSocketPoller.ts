@@ -20,6 +20,7 @@ import { matchAgentRemovedFrame, type AgentRemovedInfo } from './core/agentRemov
 import { readMcpUpdateFrame } from './core/pushedMcp';
 import { skillFrameVersion, skillUnchangedAck } from './core/projectSkills';
 import type { CredOffer } from './core/mcpCredRefs';
+import { redactSecrets } from './core/redactSecrets';
 
 // ---------------------------------------------------------------------------
 // WebSocketPoller — persistent WS connection for ws:// / wss:// endpoints
@@ -963,7 +964,8 @@ export class WebSocketPoller {
         ? lineText + ' ' + attRefs.map(p => `[attachment: ${p}]`).join(' ')
         : lineText;
 
-      this._log(`WS task received: "${taskText.slice(0, 300)}${taskText.length > 300 ? '…' : ''}"${attRefs.length > 0 ? ` (+${attRefs.length} attachment(s))` : ''}`);
+      const shownTask = redactSecrets(taskText);
+      this._log(`WS task received: "${shownTask.slice(0, 300)}${shownTask.length > 300 ? '…' : ''}"${attRefs.length > 0 ? ` (+${attRefs.length} attachment(s))` : ''}`);
 
       // Divert ONLY exact known control commands (/restart, /clear, /retry, …).
       // Any other slash-prefixed text ("/login is broken", "/etc/nginx ...") is

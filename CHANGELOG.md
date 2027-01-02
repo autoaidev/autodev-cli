@@ -2,6 +2,10 @@
 
 Release notes up to 1.10.29 are in the `release:` commit messages.
 
+## Unreleased
+
+- Credentials in URLs are stripped from outbound text and from log and MCP display by one redactor. `scheme://user:password@host` and a username of 16 or more characters become `scheme://***@host`, including when the password contains `@`, the slashes are JSON-escaped or percent-encoded, or the host is an IPv6 address, a trailing-dot name, or a name with an underscore. A percent-encoded slash or question mark ends the host. A schemeless `user:pass@host`, `git@github.com:owner/repo`, and an `@` in a path or query are left as they are. Redaction runs before those strings are cut for errors, tool output, and live narration. Vault and secret values, MCP server config written to disk, and the git remote used to push are not passed through it.
+
 ## 1.10.33 (2027-01-01)
 
 - `autodev harness watch --task <id>` no longer exits silently when the task has already finished. It replays the task's events from the start of the current epoch and prints exactly one terminal `task.state` line, whether it attaches before, during or after the task ends. If the event buffer no longer holds the transition, it prints what it has, including the `stream.reset` that reports the gap. Text and JSON output behave the same; `docs/HARNESS-API.md` describes it.

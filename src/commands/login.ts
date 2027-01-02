@@ -7,7 +7,7 @@ import { Command } from 'commander';
 import { log } from '../logger';
 import { DEFAULT_BASE_URL, loadUserConfig, saveUserConfig } from '../core/userConfig';
 import { preflight } from '../core/officeAuth';
-import { redactSecrets, redactUrl } from '../core/redactSecrets';
+import { redactSecrets, redactThenTruncate, redactUrl } from '../core/redactSecrets';
 import { loadRemoteConfig, resolveRemoteAuth, saveRemoteConfig, workspaceServerUrl } from '../remote/remoteConfig';
 import {
   failureTextIsSso,
@@ -157,7 +157,7 @@ async function mintToken(base: string, email: string, password: string, name: st
     throw new Error('Login failed — check your email and password.');
   }
   if (loginRes.status < 200 || loginRes.status >= 300) {
-    throw new Error(`Login failed (HTTP ${loginRes.status}): ${loginRes.body.slice(0, 200)}`);
+    throw new Error(`Login failed (HTTP ${loginRes.status}): ${redactThenTruncate(loginRes.body, 200)}`);
   }
 
   // 3. Mint a personal-access token (Bearer pat_…), shown once.
@@ -172,7 +172,7 @@ async function mintToken(base: string, email: string, password: string, name: st
   });
   if (isSsoEnforcement(tokRes.status, tokRes.body)) { throw new SsoRequiredError(); }
   if (tokRes.status < 200 || tokRes.status >= 300) {
-    throw new Error(`Could not mint a token (HTTP ${tokRes.status}): ${tokRes.body.slice(0, 200)}`);
+    throw new Error(`Could not mint a token (HTTP ${tokRes.status}): ${redactThenTruncate(tokRes.body, 200)}`);
   }
   let token: string | undefined;
   try {

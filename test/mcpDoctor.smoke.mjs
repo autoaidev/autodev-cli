@@ -431,6 +431,7 @@ await ok('no secrets in output (args, env, headers, package specs, probe stderr)
   const LEAK = 'agt_' + 'LeakySecret0123456789abc';
   const GIT = 'glpat' + 'GitTokenSecret987654';
   const GIT2 = 'ghp' + 'SpecTokenSecret123456';
+  const PCT = 'PctAt' + 'Secret99';
   try {
     w.mcp({
       'pixel-office-key': { command: 'npx', args: ['-y', 'autodev-cli@latest', 'mcp-operate', '--key', KEY, '--url', 'https://office.example/api/office-mcp', '--no-worker'], env: { OFFICE_TOKEN: ENV } },
@@ -439,6 +440,7 @@ await ok('no secrets in output (args, env, headers, package specs, probe stderr)
       leaky: { command: 'npx', args: ['-y', 'leaky-mcp'], env: { LEAKY_TOKEN: LEAK } },
       gitsrv: { command: 'npx', args: ['-y', `git+https://oauth2:${GIT}@gitlab.example.com/org/srv.git`] },
       fork: { command: 'npx', args: ['-y', `autodev-cli@git+https://u:${GIT2}@github.com/x/y.git`, 'mcp-operate', '.'] },
+      pct: { command: 'npx', args: ['-y', 'echo-tool', `https://user%3A${PCT}@example.com/r`, PCT] },
     });
     w.partial();
     w.partial(`autodev-cli@git+https://u:${GIT2}@github.com/x/y.git`, { dep: `git+https://u:${GIT2}@github.com/x/y.git` });
@@ -450,7 +452,7 @@ await ok('no secrets in output (args, env, headers, package specs, probe stderr)
       outs.push(t.stdout + t.stderr);
     }
     for (const out of outs) {
-      for (const s of [KEY, ENV, HDR, LEAK, GIT, GIT2, 'ArgSecretValue', 'EnvSecretValue', 'HeaderSecret', 'LeakySecret', 'GitTokenSecret', 'SpecTokenSecret']) {
+      for (const s of [KEY, ENV, HDR, LEAK, GIT, GIT2, PCT, 'ArgSecretValue', 'EnvSecretValue', 'HeaderSecret', 'LeakySecret', 'GitTokenSecret', 'SpecTokenSecret']) {
         assert.ok(!out.includes(s), `secret ${s.slice(0, 14)}… leaked`);
       }
     }

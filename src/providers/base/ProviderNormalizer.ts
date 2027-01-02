@@ -19,6 +19,8 @@
 //   if (hookEv) fs.appendFileSync(jsonlPath, JSON.stringify(hookEv) + '\n');
 // ---------------------------------------------------------------------------
 
+import { redactThenTruncate } from '../../core/redactSecrets';
+
 export interface HookEvent {
   hook_event_name: string;
   event_type?: string;   // canonical snake_case type (derived from hook_event_name)
@@ -51,7 +53,7 @@ function safeObj(v: unknown): unknown {
 function textOut(v: unknown, maxLen = 400): { text: string } | null {
   if (v == null) { return null; }
   const s = typeof v === 'string' ? v : safeStr(v) ?? '';
-  return s.length > 0 ? { text: s.slice(0, maxLen) } : null;
+  return s.length > 0 ? { text: redactThenTruncate(s, maxLen) } : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -192,7 +194,7 @@ function normalizeCopilotSdk(
       // Build message: prefer content text; fall back to intention summaries; then count
       let summary: string;
       if (content && content.length > 0) {
-        summary = content.slice(0, 400);
+        summary = redactThenTruncate(content, 400);
       } else if (tools && tools.length > 0) {
         const intentions = tools
           .map(t => safeStr(t['intentionSummary']))

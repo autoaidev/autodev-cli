@@ -193,7 +193,7 @@ per character and starts a loop for each; the leader step runs before the first 
 | Interactive panels | `src/git/`, `src/vnc/`, `src/rdp/`, `src/fileBrowser.ts` |
 | Backup / move | `src/agentBackup/`, `src/commands/export.ts`, `src/commands/import.ts` |
 | Project graph | `src/graphStore.ts`, `src/graphRender.ts`: append-only typed nodes/edges in `.autodev/graph/graph.jsonl`, exposed as `graph_*` tools |
-| Secret redaction | `src/core/redactSecrets.ts`: `redactSecrets` for everything sent to the office; `maskSettingValue` / `maskSettings` / `redactUrl` for local output (`config`, `mcp list`, `login`, `office`, `connect`, the `mcp-operate` banner) |
+| Secret redaction | `src/core/redactSecrets.ts`: `redactSecrets` for everything sent to the office; `maskSettingValue` / `maskSettings` / `redactUrl` for local output (`config`, `mcp list`, `login`, `office`, `connect`, the `mcp-operate` banner). Both strip URL userinfo through `redactUrlCredentials` (`https://***@host`) |
 | Notifications / inbound | `src/discordGateway.ts`, `src/discordPoller.ts`, `src/emailPoller.ts` |
 | Usage | `src/core/claudeUsage.ts`, `src/providers/base/ProviderUsage.ts` |
 | Sessions | `src/sessions.ts`, `src/sessionsGlobal.ts` |

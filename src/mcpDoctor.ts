@@ -60,7 +60,7 @@ import {
   claudeMcpTimeout, claudePathKey, readClaudeMcpLogs, RECOMMENDED_MCP_TIMEOUT_MS,
   type ClaudeMcpLogSummary, type ClaudeMcpTimeout,
 } from './core/claudeMcpLogs';
-import { isSecretKey, maskSettingValueRaw, redactSecrets, redactUrl } from './core/redactSecrets';
+import { isSecretKey, maskSettingValueRaw, redactSecrets, redactUrl, urlCredentialUserinfos } from './core/redactSecrets';
 import { killProcessTree } from './core/killProcessTree';
 import { repairWorkspaceHookRuntimes } from './core/hookRuntime';
 
@@ -311,7 +311,6 @@ const SECRETISH = /(?<![A-Za-z0-9])(?:agt_|pat_|sk-)[A-Za-z0-9._-]{6,}|(?<![A-Za
 const SECRETISH_G = /(?<![A-Za-z0-9])(?:agt_|pat_|sk-)[A-Za-z0-9._-]{6,}|(?<![A-Za-z0-9])msk_[A-Za-z0-9_-]{16,}|Bearer\s+\S+/gi;
 // msk_ is {16,} so the redacted marker `msk_REDACTED` and short names are not eaten.
 const TOKEN_SHAPE = /\b(agt_|pat_)[A-Za-z0-9._-]{6,}|\bmsk_[A-Za-z0-9_-]{16,}/g;
-const URL_USERINFO = /:\/\/([^/\s@]+)@/g;
 
 /** Values in an entry that must never be printed: secret env values, secret args, URL credentials. */
 function entrySecrets(e: StdioMcpEntry): string[] {
@@ -328,7 +327,14 @@ function entrySecrets(e: StdioMcpEntry): string[] {
     if (m === '***' || (typeof m === 'string' && /^--?[A-Za-z0-9_-]+=\*\*\*$/.test(m))) { out.push(a); const eq = a.indexOf('='); if (eq > 0) { out.push(a.slice(eq + 1)); } }
     // Inside any other arg: token shapes and URL credentials only (the rest stays readable).
     for (const t of a.match(SECRETISH_G) ?? []) { out.push(t); out.push(t.replace(/^Bearer\s+/i, '')); }
-    for (const u of a.matchAll(URL_USERINFO)) { out.push(u[1]!); const c = u[1]!.indexOf(':'); if (c >= 0) { out.push(u[1]!.slice(c + 1)); } }
+    // Whole userinfo, including a password that itself contains `@` (the first `@` is not the host).
+    for (const u of urlCredentialUserinfos(a)) {
+      out.push(u);
+      const raw = u.indexOf(':');
+      const enc = raw < 0 ? u.search(/%3a/i) : -1;
+      const cut = raw >= 0 ? raw + 1 : enc >= 0 ? enc + 3 : -1;
+      if (cut >= 0) { out.push(u.slice(cut)); }
+    }
   });
   return out.filter((s) => s.length >= 4);
 }

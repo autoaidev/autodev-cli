@@ -270,7 +270,7 @@ function _emitGrokReauthHook(
   providerLabel: string,
   diag?: string,
 ): void {
-  const detail = diag ? ` — grok said: "${diag.slice(0, 160)}"` : '';
+  const detail = diag ? ` — grok said: "${redactThenTruncate(diag, 160)}"` : '';
   log(`Grok: reauthentication required — ${where}${detail}`);
   _emitGrokHook(root, 'reauth_required', {
     provider: providerLabel,
@@ -1045,7 +1045,8 @@ function runGrokTmuxTurn(
     if (activityTimer) { clearTimeout(activityTimer); activityTimer = null; }
     const t = activityBuf.trim(); activityBuf = '';
     if (!t) { return; }
-    const preview = t.length > 280 ? t.slice(0, 277) + '…' : t;
+    const redacted = redactSecrets(t);
+    const preview = redacted.length > 280 ? redacted.slice(0, 277) + '…' : redacted;
     _emitGrokHook(root, 'Notification', { message: preview, title: 'grok', tool_name: 'grok' });
   };
   const scheduleActivity = (): void => {
@@ -1786,7 +1787,8 @@ export function sendGrokPrompt(
     // (clean prose from chat_history.jsonl); don't ALSO emit the stdout scrape or
     // the same narration renders twice. Fallback stays live until then.
     if (!t || _grokFilesActive) { return; }
-    const preview = t.length > 280 ? t.slice(0, 277) + '…' : t;
+    const redacted = redactSecrets(t);
+    const preview = redacted.length > 280 ? redacted.slice(0, 277) + '…' : redacted;
     _emitGrokHook(root, 'Notification', { message: preview, title: 'grok', tool_name: 'grok' });
   };
   const scheduleActivity = (): void => {
@@ -2782,7 +2784,7 @@ export function sendGrokAcpPrompt(
       const cur = _acpSessions.get(root);
       const stderr = cur?.stderrSnapshot ?? '';
       const startupErr = `${(err as Error)?.message ?? err} ${stderr}`;
-      log(`Grok ACP: startup failed (${(err as Error)?.message ?? err}); stderr="${stderr.slice(0, 200)}" — falling back to headless one-shot`);
+      log(`Grok ACP: startup failed (${(err as Error)?.message ?? err}); stderr="${redactThenTruncate(stderr, 200)}" — falling back to headless one-shot`);
       if (cur) { try { cur.close(); } catch { /* ignore */ } }
       _acpSessions.delete(root);
       _acpCreatedSeed.delete(root);
@@ -2792,7 +2794,7 @@ export function sendGrokAcpPrompt(
       // would just re-hit the same logged-out gate, so short-circuit to
       // reauth_required (non-retryable) instead of falling through.
       if (isGrokAuthFailure(startupErr)) {
-        _emitGrokReauthHook(root, stdoutFile, log, 'ACP startup (not signed in)', providerId, stderr.slice(0, 160));
+        _emitGrokReauthHook(root, stdoutFile, log, 'ACP startup (not signed in)', providerId, redactThenTruncate(stderr, 160));
         try { fs.writeFileSync(exitFile, '1\n', 'utf8'); } catch { /* ignore */ }
         return;
       }

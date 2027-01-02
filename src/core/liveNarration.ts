@@ -28,6 +28,7 @@
 import { StringDecoder } from 'string_decoder';
 import { eventTypeFor } from '../hookEventNormalizer';
 import { recordHookEvent } from './hookSink';
+import { redactSecrets } from './redactSecrets';
 
 /** A minimal live hook event in the unified schema pixel-office consumes. */
 export interface LiveHookEvent {
@@ -174,7 +175,8 @@ export class LiveNarrationStreamer {
     const t = this._buf.trim();
     this._buf = '';
     if (!t) { return; }
-    const preview = t.length > this._previewLen ? t.slice(0, this._previewLen - 1) + '…' : t;
+    const redacted = redactSecrets(t);
+    const preview = redacted.length > this._previewLen ? redacted.slice(0, this._previewLen - 1) + '…' : redacted;
     this.emit(buildNotificationEvent(this.provider, this.root, preview));
     // One structured stderr line per emit (never per char): running proof that
     // THIS provider streamed. `stripped` = the coalesced text still carried

@@ -14,6 +14,7 @@
 import { spawn, type ChildProcess } from 'child_process';
 import { childProcessEnv } from '../../core/childEnv';
 import { killProcessTree } from '../../core/killProcessTree';
+import { redactThenTruncate } from '../../core/redactSecrets';
 
 export interface TextPart { type: 'text'; text: string; }
 export interface ModelSpec { providerID: string; modelID: string; }
@@ -127,7 +128,7 @@ export function createOpencodeClient(baseUrl: string, signal: AbortSignal, retry
       ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
     });
     const text = await res.text();
-    if (!res.ok) { throw new Error(`opencode server POST ${path}: HTTP ${res.status} ${text.slice(0, 500)}`.trim()); }
+    if (!res.ok) { throw new Error(`opencode server POST ${path}: HTTP ${res.status} ${redactThenTruncate(text, 500)}`.trim()); }
     let data: unknown = text;
     try { data = text ? JSON.parse(text) : undefined; } catch { /* keep the raw text */ }
     return { data };

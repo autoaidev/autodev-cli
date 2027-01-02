@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { DEFAULT_GIT_EMAIL, DEFAULT_GIT_NAME, SCAFFOLD_PATHS, githubRepoFromUrl, isScaffoldPath, isSafeBranchName } from '../git/prFlow';
+import { redactThenTruncate } from '../core/redactSecrets';
 import { runProc, ProcResult } from './proc';
 
 // ---------------------------------------------------------------------------
@@ -25,7 +26,7 @@ function git(cwd: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}, time
 
 async function gitOk(cwd: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}, timeoutMs?: number): Promise<string> {
   const r = await git(cwd, args, extraEnv, timeoutMs);
-  if (r.code !== 0) { throw new Error(`git ${args[0]} failed: ${(r.stderr || r.stdout).trim().slice(0, 400)}`); }
+  if (r.code !== 0) { throw new Error(`git ${args[0]} failed: ${redactThenTruncate((r.stderr || r.stdout).trim(), 400)}`); }
   return r.stdout;
 }
 

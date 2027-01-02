@@ -139,14 +139,15 @@ export function canRunAsTask(params: unknown): boolean {
 /**
  * Tool arguments that are STORED RAW on purpose. Redacting them corrupts the
  * credential the tool just reported saving:
- *   - `vault_set.value` — encrypted into the office vault
- *   - `set_mcp_servers` `env` / `args` / `headers` — written onto the teammate
+ *   - `vault_set.value` / `secret_set.value` — encrypted into the office vault
+ *   - `set_mcp_servers` `env` / `args` / `headers` / `url` — written onto the teammate
  *   - `write_file.content` — written to disk as the file body
  * Every other string (task output, chat messages, narration, choice text) is
  * still redacted. The bearer api key travels as a header, not in this body.
  */
 const RAW_ARGUMENT_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
   vault_set: new Set(['value']),
+  secret_set: new Set(['value']),
   write_file: new Set(['content']),
   set_mcp_servers: new Set(['env', 'args', 'headers', 'url']),
 };
@@ -197,9 +198,9 @@ function redactOfficeValue(value: unknown, rawKeys: ReadonlySet<string> | undefi
  * Office-bound JSON-RPC body. Prose the office stores and shows (task output,
  * messages, narration, choice text) is passed through `redactSecrets`. Keys,
  * ids and non-secret strings stay. Arguments that ARE the secret
- * (`vault_set.value`, MCP server env/args/headers, `write_file.content`) are
- * copied unchanged — redacting them stores `gh_REDACTED` and the tool still
- * reports success.
+ * (`vault_set.value`, `secret_set.value`, MCP server env/args/headers/url,
+ * `write_file.content`) are copied unchanged — redacting them stores
+ * `gh_REDACTED` or `***@` and the tool still reports success.
  */
 export function redactOfficeRpc<T>(body: T): T {
   return redactOfficeValue(body, RAW_ARGUMENT_KEYS[rpcToolName(body) ?? ''], false) as T;

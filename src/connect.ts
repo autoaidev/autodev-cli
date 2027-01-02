@@ -12,7 +12,7 @@ import { skillsRelDir } from './core/projectSkills';
 import { writeFileSecure } from './core/secureFile';
 import { installHooks, areHooksInstalled, repairWorkspaceHooks } from './hooksManager';
 import { ConfigManager } from './configManager';
-import { redactSecrets, redactUrl } from './core/redactSecrets';
+import { redactSecrets, redactThenTruncate, redactUrl } from './core/redactSecrets';
 import { addUserMcpCredResolveOrigin, payloadResolveOrigin } from './core/mcpCredResolveHosts';
 
 // ---------------------------------------------------------------------------
@@ -392,7 +392,7 @@ function fetchJson<T>(url: string, timeoutMs = 15_000): Promise<T> {
             try { resolve(JSON.parse(body) as T); }
             catch (e) { reject(new Error(`Invalid JSON from ${redactUrl(url)}: ${(e as Error).message}`)); }
           } else {
-            reject(new Error(`HTTP ${res.statusCode} from ${redactUrl(url)}: ${redactSecrets(body.slice(0, 300))}`));
+            reject(new Error(`HTTP ${res.statusCode} from ${redactUrl(url)}: ${redactThenTruncate(body, 300)}`));
           }
         });
       },

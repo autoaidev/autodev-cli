@@ -3,6 +3,7 @@ import * as http from 'http';
 import * as https from 'https';
 import * as path from 'path';
 import * as url from 'url';
+import { redactThenTruncate } from '../core/redactSecrets';
 
 export interface UploadResult {
   id: string;
@@ -97,7 +98,7 @@ export async function uploadAgentBackup(
               filename: String(data['filename'] ?? filename),
               downloadUrl: String(data['downloadUrl'] ?? ''),
             });
-          } catch { reject(new Error(`Parse error: ${raw.slice(0, 200)}`)); }
+          } catch { reject(new Error(`Parse error: ${redactThenTruncate(raw, 200)}`)); }
         });
       },
     );

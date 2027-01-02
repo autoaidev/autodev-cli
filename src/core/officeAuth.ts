@@ -1,12 +1,14 @@
 import * as http from 'http';
 import * as https from 'https';
 import { URL } from 'url';
+import { redactThenTruncate, redactUrl } from './redactSecrets';
 
 // ---------------------------------------------------------------------------
-// Shared pixel-office admin-API helpers (no deps): an authed GET / POST and a
+// Shared pixel-office admin-API helpers (no third-party deps): an authed GET / POST and a
 // cheap green/red preflight used by both `autodev login` and `autodev office`.
 // The Bearer token only ever travels in the Authorization header — it is never
-// logged or put into an error message.
+// logged or put into an error message. The URL and the response body are
+// redacted before they are cut into an error.
 // ---------------------------------------------------------------------------
 
 /** A non-2xx response. `status` lets callers branch on 403/404 without regexing messages. */
@@ -22,7 +24,7 @@ function requestJsonAuth<T>(method: 'GET' | 'POST' | 'PATCH', url: string, token
   return new Promise((resolve, reject) => {
     let parsed: URL;
     try { parsed = new URL(url); }
-    catch { reject(new Error(`Invalid URL: ${url}`)); return; }
+    catch { reject(new Error(`Invalid URL: ${redactUrl(url)}`)); return; }
     const lib = parsed.protocol === 'http:' ? http : https;
     const headers: Record<string, string | number> = {
       'Accept': 'application/json',
@@ -43,15 +45,15 @@ function requestJsonAuth<T>(method: 'GET' | 'POST' | 'PATCH', url: string, token
         const status = res.statusCode ?? 0;
         if (status >= 200 && status < 300) {
           try { resolve(JSON.parse(text) as T); }
-          catch (e) { reject(new Error(`Invalid JSON from ${url}: ${(e as Error).message}`)); }
+          catch (e) { reject(new Error(`Invalid JSON from ${redactUrl(url)}: ${(e as Error).message}`)); }
         } else if (status === 401 || status === 403) {
-          reject(new HttpError(`Auth failed (HTTP ${status}) — token invalid or expired. ${text.slice(0, 200)}`, status));
+          reject(new HttpError(`Auth failed (HTTP ${status}) — token invalid or expired. ${redactThenTruncate(text, 200)}`, status));
         } else {
-          reject(new HttpError(`HTTP ${status} from ${url}: ${text.slice(0, 300)}`, status));
+          reject(new HttpError(`HTTP ${status} from ${redactUrl(url)}: ${redactThenTruncate(text, 300)}`, status));
         }
       });
     });
-    req.setTimeout(timeoutMs, () => { req.destroy(new Error(`Timed out after ${timeoutMs}ms fetching ${url}`)); });
+    req.setTimeout(timeoutMs, () => { req.destroy(new Error(`Timed out after ${timeoutMs}ms fetching ${redactUrl(url)}`)); });
     req.on('error', reject);
     if (payload !== undefined) { req.write(payload); }
     req.end();

@@ -1,6 +1,6 @@
 import * as http from 'http';
 import * as https from 'https';
-import { redactSecrets } from '../core/redactSecrets';
+import { redactSecrets, redactThenTruncate } from '../core/redactSecrets';
 
 // ---------------------------------------------------------------------------
 // pixel-office remote-task API (REMOTE-PR-WORKFLOW §5.6 + §10), Bearer `pat_`.
@@ -64,10 +64,11 @@ export class RemoteApi {
           try { json = text ? JSON.parse(text) : {}; } catch { json = undefined; }
           if (status >= 200 && status < 300 && json !== undefined) { resolve(json as T); return; }
           const j = (json ?? {}) as { message?: unknown; error?: unknown; errors?: unknown };
-          const msg = typeof j.message === 'string' ? j.message : typeof j.error === 'string' ? j.error : text.slice(0, 300);
+          const rawMsg = typeof j.message === 'string' ? j.message : typeof j.error === 'string' ? j.error : text;
+          const msg = redactThenTruncate(rawMsg, 300);
           const errors = j.errors && typeof j.errors === 'object' ? redactDeepStrings(j.errors as Record<string, unknown>) : undefined;
           const hint = status === 401 ? ' — run `autodev login` again' : '';
-          reject(new ApiError(redactSecrets(`HTTP ${status}: ${msg || 'request failed'}${hint}`), status, errors));
+          reject(new ApiError(`HTTP ${status}: ${msg || 'request failed'}${hint}`, status, errors));
         });
       });
       req.setTimeout(timeoutMs, () => req.destroy(new Error(`timed out after ${timeoutMs}ms`)));

@@ -934,9 +934,9 @@ export class AcpSession {
       this._toolNames.delete(u.id);
       this._activity = undefined;
       if (u.status === 'failed' || u.status === 'cancelled') {
-        this.hooks.emitHook('PostToolUseFailure', { tool_name: name, tool_use_id: u.id, outcome: u.status === 'cancelled' ? 'cancelled' : 'error', tool_output: { text: u.outputText.slice(0, 2000) } });
+        this.hooks.emitHook('PostToolUseFailure', { tool_name: name, tool_use_id: u.id, outcome: u.status === 'cancelled' ? 'cancelled' : 'error', tool_output: { text: redactThenTruncate(u.outputText, 2000) } });
       } else {
-        this.hooks.emitHook('PostToolUse', { tool_name: name, tool_use_id: u.id, tool_output: { text: u.outputText.slice(0, 2000) } });
+        this.hooks.emitHook('PostToolUse', { tool_name: name, tool_use_id: u.id, tool_output: { text: redactThenTruncate(u.outputText, 2000) } });
       }
     }
   }
@@ -985,8 +985,9 @@ export class AcpSession {
       buf = buf.slice(nl + 1);
     }
     while (!final && buf.length >= AcpSession.NARRATION_FLUSH_CHARS) {
-      emit(buf.slice(0, AcpSession.NARRATION_FLUSH_CHARS));
-      buf = buf.slice(AcpSession.NARRATION_FLUSH_CHARS);
+      const redacted = redactSecrets(buf);
+      emit(redacted.slice(0, AcpSession.NARRATION_FLUSH_CHARS));
+      buf = redacted.slice(AcpSession.NARRATION_FLUSH_CHARS);
     }
     if (final) { emit(buf); return ''; }
     return buf;

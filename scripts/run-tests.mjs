@@ -163,6 +163,7 @@ export const TESTS = [
   "test/hookSink.smoke.mjs",
   "test/hookEventsPrune.smoke.mjs",
   "test/hookScriptStamping.smoke.mjs",
+  "test/hookToolOutputCap.smoke.mjs",
   "test/harnessEngine.e2e.smoke.mjs",
   "test/hookForwarderBus.smoke.mjs",
   "test/harnessFixloop.smoke.mjs",

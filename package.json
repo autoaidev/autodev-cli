@@ -108,7 +108,7 @@
       "minimatch": "^11.0.25"
     },
     "htmlparser2": {
-      "domutils": "^4.1.0"
+      "domutils": "4.2.0"
     }
   }
 }

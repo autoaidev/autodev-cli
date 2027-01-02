@@ -212,17 +212,27 @@ eq(redactUrlCredentials(`https://user:${PW}@example.com./a`), `https://${M}examp
 eq(redactUrlCredentials(`https://user:${PW}@db_primary.example/a`), `https://${M}db_primary.example/a`, 'underscore in the host');
 eq(redactUrlCredentials(`https://user:${PW}@example.com%2Fmy_file`), `https://${M}example.com%2Fmy_file`, 'percent-encoded slash ends the host');
 eq(redactUrl(`https://user:${PW}@example.com%3Ftoken=${PW}`), `https://${M}example.com%3Ftoken=***`, 'percent-encoded question mark ends the host and masks the token');
-eq(redactUrlCredentials('https://user:p@ss"word@example.com/x'), `https://${M}example.com/x`, 'a quote inside the password does not hide the real host');
 eq(redactUrlCredentials('https://user:pa\\ss@example.com/a'), `https://${M}example.com/a`, 'a backslash in the password does not end the authority');
-eq(redactUrlCredentials('https:\\/\\/user:\\"p@ss\\"@example.com\\/a'), 'https:\\/\\/' + M + 'example.com\\/a', 'JSON-escaped quote inside the password');
+eq(redactUrlCredentials('https:\\/\\/user:' + PW + '@example.com\\",\\"e\\":\\"x:y@example.org'), 'https:\\/\\/' + M + 'example.com\\",\\"e\\":\\"x:y@example.org', 'a JSON-escaped quote ends the URL');
+eq(redactUrlCredentials('https:\\/\\/x\\nuser:' + PW + '@example.com'), 'https:\\/\\/x\\nuser:' + PW + '@example.com', 'a JSON-escaped newline ends the userinfo');
 
-// Quotes end a part. A balanced pair can wrap one part.
+// Quotes end a part, so a URL inside JSON or a quoted string never reaches the next field.
 eq(redactUrlCredentials(`"https://user:${PW}@example.com/a"`), `"https://${M}example.com/a"`, 'double quote ends the URL');
 eq(redactUrlCredentials(`'https://user:${PW}@example.com/a'`), `'https://${M}example.com/a'`, 'single quote ends the URL');
-eq(redactUrlCredentials('https://user:"p@ss"@example.com/a'), `https://${M}example.com/a`, 'quoted password may contain @');
-eq(redactUrlCredentials("https://user:'p@ss'@example.com/a"), `https://${M}example.com/a`, 'single-quoted password may contain @');
-eq(redactUrlCredentials('https://user:"p/ss"@example.com/a'), `https://${M}example.com/a`, 'quoted password may contain a slash');
-eq(redactUrlCredentials(`https://user:"${PW}@example.com/a`), `https://${M}example.com/a`, 'unclosed quote inside the password still redacts');
+const twoFields = '{"url":"https://example.com","note":"bob:' + PW + '@example.org"}';
+eq(redactSecrets(twoFields), twoFields, 'a URL without userinfo does not swallow the next JSON field');
+const nestedJson = '{"a":{"u":"https://x"},"v":"a:' + PW + '@example.com"}';
+eq(redactSecrets(nestedJson), nestedJson, 'JSON structure after a URL is kept');
+const quotedPair = "url='https://x' other='a:" + PW + "@example.com'";
+eq(redactSecrets(quotedPair), quotedPair, 'a single-quoted URL does not swallow the next quoted value');
+const obj = { a: 'see https://example.com/x', b: `mail https://user:${PW}@example.com/y`, c: { d: 'https://h', e: `k:${PW}@example.org` } };
+const round = JSON.parse(redactSecrets(JSON.stringify(obj)));
+eq(JSON.stringify(Object.keys(round)), '["a","b","c"]', 'redacting JSON text keeps every key');
+eq(round.b, `mail https://${M}example.com/y`, 'the credential URL inside JSON text is redacted');
+eq(round.c.e, obj.c.e, 'a schemeless value in a later field stays');
+const inner = JSON.stringify({ text: JSON.stringify({ u: `https://user:${PW}@example.com`, n: 'https://x', m: `a:${PW}@example.org` }) });
+const innerOut = JSON.parse(JSON.parse(redactSecrets(inner)).text);
+ok(innerOut.u === `https://${M}example.com` && innerOut.n === 'https://x' && innerOut.m === `a:${PW}@example.org`, 'JSON text inside a JSON string keeps its fields');
 eq(redactSecrets('{"u":"https:\\/\\/user:p@ss@example.com\\/a"}'), '{"u":"https:\\/\\/' + M + 'example.com\\/a"}', 'JSON string with an @ in the password');
 eq(redactSecrets('{"u":"https://user:' + PW + '@example.com","e":"a@b.com"}'), '{"u":"https://' + M + 'example.com","e":"a@b.com"}', 'a later email is not swallowed when the URL has no path');
 
@@ -271,6 +281,8 @@ redactUrlCredentials(manyQuotes);
 redactSecrets('x'.repeat(200_000));
 redactUrlCredentials('@'.repeat(200_000));
 redactUrlCredentials(('https:\\'.repeat(40_000)));
+redactUrlCredentials('a%3A%2F%2Fu:p'.repeat(16_000));
+redactUrlCredentials('a%3A%2F%2Fu:p@x.com'.repeat(11_000));
 const elapsed = Date.now() - t0;
 ok(craftedOut === crafted, 'a password of @ with no host is unchanged');
 ok(elapsed < 2000, `200 KB crafted input finished in ${elapsed}ms`);

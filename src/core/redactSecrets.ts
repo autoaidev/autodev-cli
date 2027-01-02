@@ -248,7 +248,9 @@ function isSecretParam(name: string): boolean {
 }
 
 // `?name=value` / `&name=value` / `#name=value`, including percent-encoded `?` and `&`.
-const URL_PARAM_RE = /([?&;#]|%3[fF]|%26)([^=&#\s?]+)=([^&#\s]*)/g;
+// The name cannot run across another separator (`;`, `%3F`, `%26`), so a long run of
+// separators with no `=` fails fast at each one instead of rescanning to the end.
+const URL_PARAM_RE = /([?&;#]|%3[fF]|%26)((?:[^=&#\s?;%]|%(?!3[fF]|26))+)=((?:[^&#\s%]|%(?!26))*)/g;
 
 /**
  * Stands in for the whole `user:password@` or long token-as-username.
@@ -261,8 +263,6 @@ export const URL_CREDENTIAL_MARKER = `${SECRET_MASK}@`;
 const URL_TOKEN_USER_MIN = 16;
 /** Scheme names are short; capping the scan keeps a crafted string linear. */
 const SCHEME_MAX = 32;
-/** A quoted user or password longer than this ends the part instead of being skipped. */
-const QUOTED_PART_MAX = 4096;
 /** Host parse never reads more than this, so each `@` check is O(1). */
 const HOST_MAX = 253;
 
@@ -273,10 +273,6 @@ interface UrlCredHit {
   at: number;
   /** Index just past that separator. */
   end: number;
-  /** Running userinfo facts for this separator. Avoids rescanning a long password. */
-  colon: boolean;
-  other: boolean;
-  ulen: number;
 }
 
 function isHexChar(c: string | undefined): boolean {
@@ -300,7 +296,7 @@ function isPct(s: string, i: number, hex: string): boolean {
   return i + 2 < s.length && s[i] === '%' && (s[i + 1] + s[i + 2]).toLowerCase() === hex;
 }
 
-/** Space, slash, quote-adjacent wrappers, and JSON backslash end an authority part. Quotes are handled apart. */
+/** Space, slash, `?`, `#`, angle brackets and backtick end an authority part. Quotes and backslashes are handled apart. */
 function isHardStop(c: string): boolean {
   return c === '/' || c === '?' || c === '#' || c === '\\'
     || c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\0'
@@ -420,24 +416,6 @@ function matchSchemeSep(s: string, colonAt: number): number {
   return matchOneSlash(s, a);
 }
 
-/**
- * If `s[open]` opens a short quoted part (`"p@ss"`, which may contain `/`),
- * return the index just past the closer. A quote that does not close inside
- * the cap is not a quoted part. The cap keeps a run of quotes linear.
- */
-function skipQuotedPart(s: string, open: number): number {
-  const q = s[open];
-  const max = Math.min(s.length, open + 1 + QUOTED_PART_MAX);
-  let i = open + 1;
-  while (i < max) {
-    const c = s[i];
-    if (c === '\\') { i += 2; continue; }
-    if (c === q) { return i + 1; }
-    i++;
-  }
-  return -1;
-}
-
 /** `user:password` (either side may be empty, but not both) or a username of 16+ characters. */
 function flagsAreCredential(colon: boolean, other: boolean, ulen: number): boolean {
   if (ulen <= 0) { return false; }
@@ -447,16 +425,25 @@ function flagsAreCredential(colon: boolean, other: boolean, ulen: number): boole
 
 /**
  * Credential userinfo inside URLs. One left-to-right scan; each `@` host check
- * is capped, and a quoted part is capped, so a crafted 200 KB string stays linear.
+ * is capped, so a crafted 200 KB string stays linear.
  * The separator is the last `@` / `%40` that is followed by a valid host[:port].
- * Once that host is in hand, a quote ends the URL. Before that, a balanced
- * quoted part is one piece of the userinfo (`user:"p@ss"@host`, slash allowed).
+ * A quote (raw or backslash-escaped), whitespace (raw or a JSON `\n`/`\r`/`\t`
+ * escape), a slash, `?` or `#` ends the userinfo, so a URL inside a JSON string
+ * never reaches into the next field.
  * No scheme → nothing (bare `user:pass@host`, `image:tag@sha256:…`, `git@github.com:owner/repo`).
+ *
+ * Every stop above depends only on the character at hand, so two scans that
+ * reach the same index stop at the same index. A scheme whose userinfo starts
+ * inside a span an earlier scheme already scanned can only see `@`s that the
+ * earlier scan saw with a superset of its flags, and the earlier scan kept the
+ * last credential `@` of that span. Such a scheme is skipped. That is what keeps
+ * a run of percent-encoded URLs (`a%3A%2F%2Fu:p…`, repeated) linear.
  */
 function findUrlCredentials(text: string): UrlCredHit[] {
   if (text.indexOf(':') < 0 && text.indexOf('%') < 0) { return []; }
   const n = text.length;
   const hits: UrlCredHit[] = [];
+  let scannedTo = 0;
   let i = 0;
   while (i < n) {
     const startChar = text[i];
@@ -467,65 +454,45 @@ function findUrlCredentials(text: string): UrlCredHit[] {
     while (j < schemeCap && isSchemeChar(text[j])) { j++; }
     const sepEnd = j < n ? matchSchemeSep(text, j) : -1;
     if (sepEnd < 0) { i++; continue; }
+    if (sepEnd < scannedTo) { i = sepEnd; continue; }
 
     const authStart = sepEnd;
-    const ats: UrlCredHit[] = [];
+    let chosen: UrlCredHit | null = null;
     // Facts for the bytes since authStart, maintained as we walk, so each `@`
     // is O(1). Rescanning a long password at every `@` is quadratic.
     let colon = false;
     let other = false;
     let ulen = 0;
-    let seenValid = false;
     let k = authStart;
-    const note = (from: number, to: number): void => {
-      ulen += to - from;
-      let t = from;
-      while (t < to) {
-        if (text[t] === ':') { colon = true; t++; continue; }
-        if (t + 2 < to && isPct(text, t, '3a')) { colon = true; t += 3; continue; }
-        other = true;
-        t++;
-      }
-    };
     while (k < n) {
       const c = text[k];
       if (c === '\\') {
-        const n1 = text[k + 1];
-        // `\/` is a JSON-escaped slash and ends the authority, same as `/`.
-        // `\"` and other escapes are one character of the password.
-        if (!n1 || n1 === '/') { break; }
-        if (n1 === ':') { colon = true; }
-        else { other = true; }
-        ulen += 2;
-        k += 2;
-        continue;
-      }
-      if (isHardStop(c)) { break; }
-      if (c === '"' || c === "'") {
-        if (seenValid) {
-          const next = text[k + 1];
-          // A quote that closes the URL: JSON (`"` then `,` or `}`), a wrapper, or end.
-          // A quote followed by more password text is not that closer
-          // (`user:p@ss"word@host` must keep scanning to the real host).
-          if (next === undefined || next === ' ' || next === '\t' || next === '\n' || next === '\r'
-            || next === ',' || next === '}' || next === ']' || next === ':'
-            || next === '"' || next === "'" || next === ')' || next === '>') { break; }
-        } else {
-          const after = skipQuotedPart(text, k);
-          if (after >= 0) { note(k, after); k = after; continue; }
-        }
+        let b = k;
+        while (b < n && text[b] === '\\') { b++; }
+        const next = text[b];
+        // `\/` is a JSON-escaped slash and `\"` a JSON-escaped quote: both end
+        // the authority, as the raw character does. So do `\n`, `\r`, `\t`.
+        if (next === undefined || next === '/' || next === '"' || next === "'") { break; }
+        const odd = (b - k) % 2 === 1;
+        if (odd && (next === 'n' || next === 'r' || next === 't')) { break; }
         other = true;
-        ulen++;
-        k++;
+        ulen += b - k;
+        k = b;
+        if (odd) {
+          // The escaped character is one character of the userinfo.
+          if (next === ':') { colon = true; }
+          ulen++;
+          k++;
+        }
         continue;
       }
+      if (isHardStop(c) || c === '"' || c === "'") { break; }
       if (c === '@' || isPct(text, k, '40')) {
         const len = c === '@' ? 1 : 3;
-        const hit: UrlCredHit = { start: authStart, at: k, end: k + len, colon, other, ulen };
-        if (!seenValid && flagsAreCredential(colon, other, ulen) && validHostPort(text, k + len, n)) {
-          seenValid = true;
+        // Later wins: the last `@` before a valid host is the separator.
+        if (flagsAreCredential(colon, other, ulen) && validHostPort(text, k + len, n)) {
+          chosen = { start: authStart, at: k, end: k + len };
         }
-        ats.push(hit);
         other = true;
         ulen += len;
         k += len;
@@ -537,14 +504,7 @@ function findUrlCredentials(text: string): UrlCredHit[] {
       ulen++;
       k++;
     }
-    let chosen: UrlCredHit | null = null;
-    for (let a = ats.length - 1; a >= 0; a--) {
-      const at = ats[a];
-      if (!flagsAreCredential(at.colon, at.other, at.ulen)) { continue; }
-      if (!validHostPort(text, at.end, n)) { continue; }
-      chosen = at;
-      break;
-    }
+    scannedTo = k;
     if (!chosen) { i = sepEnd; continue; }
     hits.push(chosen);
     i = chosen.end;

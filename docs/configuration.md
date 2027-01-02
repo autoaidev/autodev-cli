@@ -169,6 +169,7 @@ no allowed senders, nothing is accepted.
 | `grokRecycle.maxAgeHours` | `config set --user`, by hand | Recycle a grok process older than this. Default `6`; `0` = no age limit |
 | `grokRecycle.maxTurns` | `config set --user`, by hand | Recycle after this many turns. Default `150`; `0` = no turn limit |
 | `grokRecycle.hardMaxMb` | `config set --user`, by hand | Hard memory cap checked **during** a turn (MB, RSS + swap). Default `max(2 × maxRssMb, 3500)`; `0` = off |
+| `grokRecycle.idleStopMinutes` | `config set --user`, by hand | Stop an idle agent's grok processes after this many minutes with no turn or message; the next task starts them again and restores the session. Default `0` (off) |
 | `grokTraceUpload` | `config set --user`, by hand | `true` lets grok upload session traces to xAI. Default `false` (see [Grok session traces](#grok-session-traces)) |
 | `claudeTelemetry` | `config set --user`, by hand | `true` lets Claude Code send error reports, feedback and surveys. Default `false` (see [Provider telemetry](#provider-telemetry)) |
 | `opencodeTelemetry` | `config set --user`, by hand | `true` lets opencode share sessions. Default `false` (see [Provider telemetry](#provider-telemetry)) |
@@ -230,6 +231,23 @@ export AUTODEV_GROK_RECYCLE=off                       # per process
 autodev config set grokRecycle.hardMaxMb 6000 --user   # mid-turn cap; 0 = off
 export AUTODEV_GROK_RECYCLE_HARD_MB=0                  # per process
 ```
+
+An agent that sits idle still holds its grok processes (in leader mode: the leader, the
+keepalive and its client, about 350 MB). `grokRecycle.idleStopMinutes` (default `0`, off)
+stops them after that many minutes with no turn and no message, the same way a recycle
+does; the session id is kept, so the next task starts grok again and loads the session.
+Never while a turn or a queued message is running. Each stop is logged and posted to the
+office feed.
+
+```bash
+autodev config set grokRecycle.idleStopMinutes 60 --user   # 0 = off (default)
+export AUTODEV_GROK_IDLE_STOP_MIN=60                       # per process
+```
+
+In leader mode each agent keeps at most one loop client and the keepalive's client on its
+leader. After every turn (at most once a minute, `AUTODEV_GROK_SWEEP_MS`) AutoDev closes
+any other client of the agent's own leader socket, such as one left by a loop that was
+killed. Linux only; processes of other users and other agents are never touched.
 
 An office `restart_agent` (or a `/restart` message) also recycles the grok process: at
 once if the agent is idle. During a persistent-ACP turn the turn is interrupted first,
@@ -418,6 +436,8 @@ without the marker is refused.
 | `AUTODEV_GROK_LEADER_SOCKET_MS`, `AUTODEV_GROK_LEADER_KEEPALIVE_MS` | 30 s, 120 s | Leader startup timeouts. After a failed start the loop uses the non-leader path and tries the leader again 10 minutes later |
 | `AUTODEV_GROK_RECYCLE` | on | `off`/`0` disables grok process recycling; overrides `grokRecycle.enabled` |
 | `AUTODEV_GROK_RECYCLE_RSS_MB`, `AUTODEV_GROK_RECYCLE_AGE_H`, `AUTODEV_GROK_RECYCLE_TURNS` | 1500, 6, 150 | Recycle limits; override `grokRecycle.*`. `0` disables one limit |
+| `AUTODEV_GROK_IDLE_STOP_MIN` | 0 | Stop an idle agent's grok after this many minutes; overrides `grokRecycle.idleStopMinutes`. `0` = off |
+| `AUTODEV_GROK_SWEEP_MS` | 60000 | Minimum gap between the turn-end sweeps for leftover grok leader clients |
 | `GROK_TMUX_LAUNCH_SPACING_MS` | 10 s | Minimum gap between tmux grok launches |
 | `AUTODEV_GROK_MAX_RUN_MS` | 20 min | Max headless turn length |
 | `AUTODEV_GROK_RESUME_MAX_FAILS` | `3` | Failed resumes before one breather turn (a tracked one-turn session id, not the stored one) |

@@ -18,7 +18,7 @@ process.env.GROK_BIN = FAKE_BIN;
 process.env.FAKE_NODE = process.execPath;
 delete process.env.AUTODEV_GROK_LEADER;
 delete process.env.AUTODEV_GROK_PERSISTENT;
-for (const k of ['AUTODEV_GROK_RECYCLE', 'AUTODEV_GROK_RECYCLE_RSS_MB', 'AUTODEV_GROK_RECYCLE_AGE_H', 'AUTODEV_GROK_RECYCLE_TURNS', 'AUTODEV_GROK_RECYCLE_HARD_MB', 'AUTODEV_GROK_HARDCAP_POLL_MS']) { delete process.env[k]; }
+for (const k of ['AUTODEV_GROK_RECYCLE', 'AUTODEV_GROK_RECYCLE_RSS_MB', 'AUTODEV_GROK_RECYCLE_AGE_H', 'AUTODEV_GROK_RECYCLE_TURNS', 'AUTODEV_GROK_RECYCLE_HARD_MB', 'AUTODEV_GROK_HARDCAP_POLL_MS', 'AUTODEV_GROK_IDLE_STOP_MIN', 'AUTODEV_GROK_SWEEP_MS']) { delete process.env[k]; }
 process.env.AUTODEV_GROK_KILL_GRACE_MS = '400';
 
 const R = await import('../out/providers/grok/recycle.js');
@@ -37,11 +37,11 @@ console.log('grokRecycle: limits, decision, sweep matcher, e2e recycle');
 
 // ── limits resolution ───────────────────────────────────────────────────────
 ok('defaults: enabled, 1500 MB, 6 h, 150 turns', () => {
-  assert.deepEqual(R.resolveRecycleLimits(null, {}), { enabled: true, maxRssMb: 1500, maxAgeHours: 6, maxTurns: 150, hardMaxMb: 3500 });
+  assert.deepEqual(R.resolveRecycleLimits(null, {}), { enabled: true, maxRssMb: 1500, maxAgeHours: 6, maxTurns: 150, hardMaxMb: 3500, idleStopMinutes: 0 });
 });
 ok('config.json grokRecycle.* overrides; 0 disables one limit; enabled=false disables', () => {
   const l = R.resolveRecycleLimits({ grokRecycle: { maxRssMb: 2000, maxAgeHours: 0, maxTurns: '40' } }, {});
-  assert.deepEqual(l, { enabled: true, maxRssMb: 2000, maxAgeHours: 0, maxTurns: 40, hardMaxMb: 4000 });
+  assert.deepEqual(l, { enabled: true, maxRssMb: 2000, maxAgeHours: 0, maxTurns: 40, hardMaxMb: 4000, idleStopMinutes: 0 });
   assert.equal(R.resolveRecycleLimits({ grokRecycle: { enabled: false } }, {}).enabled, false);
   assert.equal(R.resolveRecycleLimits({ grokRecycle: { maxRssMb: 'junk', maxTurns: -5 } }, {}).maxRssMb, 1500, 'junk → default');
   assert.equal(R.resolveRecycleLimits({ grokRecycle: { maxTurns: -5 } }, {}).maxTurns, 0, 'negative clamps to 0 (off)');
@@ -50,7 +50,7 @@ ok('config.json grokRecycle.* overrides; 0 disables one limit; enabled=false dis
 ok('env wins over config; AUTODEV_GROK_RECYCLE=off|0 disables, =1 re-enables', () => {
   const cfg = { grokRecycle: { enabled: false, maxRssMb: 2000 } };
   const l = R.resolveRecycleLimits(cfg, { AUTODEV_GROK_RECYCLE: '1', AUTODEV_GROK_RECYCLE_RSS_MB: '50', AUTODEV_GROK_RECYCLE_AGE_H: '0.5', AUTODEV_GROK_RECYCLE_TURNS: '3' });
-  assert.deepEqual(l, { enabled: true, maxRssMb: 50, maxAgeHours: 0.5, maxTurns: 3, hardMaxMb: 3500 });
+  assert.deepEqual(l, { enabled: true, maxRssMb: 50, maxAgeHours: 0.5, maxTurns: 3, hardMaxMb: 3500, idleStopMinutes: 0 });
   assert.equal(R.resolveRecycleLimits(null, { AUTODEV_GROK_RECYCLE: 'off' }).enabled, false);
   assert.equal(R.resolveRecycleLimits(null, { AUTODEV_GROK_RECYCLE: '0' }).enabled, false);
   assert.equal(R.resolveRecycleLimits(null, { AUTODEV_GROK_RECYCLE_RSS_MB: '' }).maxRssMb, 1500, 'empty env → ignored');
@@ -396,8 +396,75 @@ await okAsync('leader mode: 5 concurrent durable-steer ensures share ONE client 
   }
 });
 
+// ── idle stop (opt-in) ───────────────────────────────────────────────────────
+await okAsync('idle stop: off by default — a turn end arms nothing', async () => {
+  resetEnv({ AUTODEV_GROK_RECYCLE: 'off' });
+  const root = workspace(); const logs = [];
+  assert.equal(await turn(root, 'one', logs), '0');
+  assert.equal(tui.__grokIdleStopArmedForTest(root), false);
+  assert.equal(tui.hasGrokAcpSession(root), true);
+  tui.closeGrokTuiSession(root, () => {});
+});
+
+await okAsync('idle stop: an idle backend is stopped after the window; the next task restores the session', async () => {
+  resetEnv({ AUTODEV_GROK_RECYCLE: 'off', AUTODEV_GROK_IDLE_STOP_MIN: '0.01' }); // 600 ms
+  const root = workspace(); const logs = [];
+  const mlog = path.join(root, 'methods.log'); process.env.FAKE_ACP_LOG = mlog;
+  assert.equal(await turn(root, 'one', logs), '0');
+  assert.equal(tui.__grokIdleStopArmedForTest(root), true, 'armed at the turn end');
+  assert.ok(await waitFor(() => !tui.hasGrokAcpSession(root) && logs.some((l) => /💤 grok: idle for/.test(l)), 8000), logs.join('\n'));
+  assert.ok(hookLines(root).some((e) => e.hook_event_name === 'Notification' && e.title === 'grok idle stop'), 'office-visible Notification');
+  assert.equal(await turn(root, 'two', logs), '0');
+  assert.ok(logs.some((l) => /starting grok again after the idle stop/.test(l)), 'restart logged');
+  const methods = fs.readFileSync(mlog, 'utf8').split('\n').filter(Boolean);
+  assert.equal(methods.filter((m) => m === 'initialize').length, 2, 'one respawn');
+  assert.equal(methods.filter((m) => m === 'session/load').length, 1, 'session restored, not a new one');
+  tui.closeGrokTuiSession(root, () => {});
+  assert.equal(tui.__grokIdleStopArmedForTest(root), false, 'close clears the timer');
+});
+
+// ── leader mode: turn-end sweep of leftover clients ──────────────────────────
+if (process.platform === 'linux') {
+  await okAsync('leader mode: a leftover client is closed at the turn end; the keepalive\'s client (below a wrapper) and the held one stay', async () => {
+    resetEnv({ AUTODEV_GROK_RECYCLE: 'off', AUTODEV_GROK_SWEEP_MS: '0' });
+    process.env.AUTODEV_GROK_LEADER = '1';
+    const root = workspace(); const logs = [];
+    const dir = tmp('grok-sweep-bin-');
+    const fakeGrok = path.join(dir, 'grok');
+    fs.symlinkSync(process.execPath, fakeGrok);
+    const sock = leader.leaderSocketPath(root); fs.writeFileSync(sock, '');
+    const clientArgs = ['-e', 'setInterval(()=>{},1000)', 'agent', '--leader', '--leader-socket', sock, 'stdio'];
+    const l1 = cp.spawn('sleep', ['60'], { stdio: 'ignore' });
+    // keepalive stand-in → wrapper → client: the client is a GRANDCHILD of the keepalive.
+    const kaCode = `const cp=require('child_process');cp.spawn('sh',['-c',${JSON.stringify(`"${fakeGrok}" ${clientArgs.map((a) => `'${a}'`).join(' ')}; :`)}],{stdio:'ignore'});setInterval(()=>{},1000)`;
+    const k1 = cp.spawn(process.execPath, ['-e', kaCode], { stdio: 'ignore' });
+    leader.writeLeaderInfo(root, { pid: l1.pid, keepalivePid: k1.pid, socket: sock, startedAt: new Date().toISOString(), sessionId: 'fake-1', root });
+    let stray = null;
+    const kaClient = () => R.selectStrayLeaderClients(R.listProcsLinux(), sock, { uid: process.getuid() });
+    try {
+      assert.ok(await waitFor(() => kaClient().length === 1, 5000), 'keepalive client up');
+      const kaPid = kaClient()[0];
+      assert.equal(await turn(root, 'one', logs), '0');
+      assert.equal(tui.hasGrokAcpSession(root), true);
+      // A client nobody owns (e.g. left by a killed loop) appears after the client was made.
+      stray = cp.spawn(fakeGrok, clientArgs, { stdio: 'ignore' });
+      await waitFor(() => kaClient().includes(stray.pid), 3000);
+      assert.equal(await turn(root, 'two', logs), '0');
+      assert.ok(await waitFor(() => !alive(stray.pid) || stray.exitCode !== null || stray.signalCode !== null, 3000), 'stray closed');
+      assert.ok(logs.some((l) => new RegExp(`closed 1 leftover client process\\(es\\) of this agent \\(pids ${stray.pid}\\)`).test(l)), logs.join('\n'));
+      assert.ok(alive(kaPid), 'keepalive client kept');
+      assert.equal(tui.hasGrokAcpSession(root), true, 'held client kept');
+    } finally {
+      for (const c of [stray, l1]) { try { c?.kill('SIGKILL'); } catch { /* gone */ } }
+      try { (await import('../out/core/killProcessTree.js')).killProcessTree(k1.pid); } catch { /* gone */ }
+      tui.closeGrokTuiSession(root, () => {});
+      delete process.env.AUTODEV_GROK_LEADER;
+    }
+  });
+}
+
 function resetEnv(vars) {
-  for (const k of ['AUTODEV_GROK_RECYCLE', 'AUTODEV_GROK_RECYCLE_RSS_MB', 'AUTODEV_GROK_RECYCLE_AGE_H', 'AUTODEV_GROK_RECYCLE_TURNS', 'AUTODEV_GROK_RECYCLE_HARD_MB', 'AUTODEV_GROK_HARDCAP_POLL_MS', 'FAKE_ACP_LOG', 'FAKE_ACP_PARAMS_LOG']) { delete process.env[k]; }
+  for (const k of ['AUTODEV_GROK_RECYCLE', 'AUTODEV_GROK_RECYCLE_RSS_MB', 'AUTODEV_GROK_RECYCLE_AGE_H', 'AUTODEV_GROK_RECYCLE_TURNS', 'AUTODEV_GROK_RECYCLE_HARD_MB', 'AUTODEV_GROK_HARDCAP_POLL_MS', 'AUTODEV_GROK_IDLE_STOP_MIN', 'AUTODEV_GROK_SWEEP_MS', 'FAKE_ACP_LOG', 'FAKE_ACP_PARAMS_LOG']) { delete process.env[k]; }
   Object.assign(process.env, vars);
   R.resetRecycleLimitsCache();
 }

@@ -53,7 +53,7 @@ export interface UserConfig {
    * true), `maxRssMb` (1500), `maxAgeHours` (6), `maxTurns` (150); 0 disables a
    * single limit. Read there, not here.
    */
-  grokRecycle?: { enabled?: boolean; maxRssMb?: number; maxAgeHours?: number; maxTurns?: number };
+  grokRecycle?: { enabled?: boolean; maxRssMb?: number; maxAgeHours?: number; maxTurns?: number; hardMaxMb?: number; idleStopMinutes?: number };
   /**
    * Grok session directories this CLI created (providers/grok/sessionRetention).
    * `keep` (default 5) is the newest sessions kept per workspace besides the one

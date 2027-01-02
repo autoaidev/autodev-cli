@@ -1410,6 +1410,16 @@ export class AcpSession {
     this._inflight.clear();
     if (c) {
       try { c.stdin?.end(); } catch { /* ignore */ }
+      // The whole tree, not just the direct child: grok forks a per-turn worker
+      // with the same argv, and a wrapper (GROK_BIN pointing at a script) runs
+      // the real agent as its child. SIGKILL of the direct child alone left
+      // those running, reparented to init and still attached to the leader
+      // (the watchdog / resume-stall / idle-steer paths all end here).
+      // keepDetached: a daemon the agent started in its own session from a tool
+      // shell (a dev server) is left running, as a recycle does.
+      if (typeof c.pid === 'number' && c.exitCode === null && c.signalCode === null) {
+        try { killProcessTree(c.pid, { keepDetached: true }); } catch { /* ignore */ }
+      }
       try { c.kill('SIGKILL'); } catch { /* ignore */ }
     }
   }

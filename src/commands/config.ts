@@ -55,6 +55,8 @@ const USER_SET_KEYS: Record<string, unknown> = {
   'grokRecycle.maxTurns': RECYCLE_DEFAULTS.maxTurns,
   // Mid-turn hard cap on RSS+swap (0 = off; unset = max(2 × maxRssMb, 3500)).
   'grokRecycle.hardMaxMb': RECYCLE_DEFAULTS.hardMaxMb,
+  // Stop an idle agent's grok after this many minutes with no turn (0 = off, default).
+  'grokRecycle.idleStopMinutes': RECYCLE_DEFAULTS.idleStopMinutes,
   // Let grok upload session traces (full conversations, code included) to xAI.
   // Default false: AutoDev sets GROK_TELEMETRY_TRACE_UPLOAD=false (tracePolicy.ts).
   grokTraceUpload: false,
@@ -81,7 +83,7 @@ function setUserKey(key: string, value: string): void {
   const res = coerceSettingValue(value, USER_SET_KEYS[key]);
   if (!res.ok) { log.error(`Invalid value for "${key}": ${res.error}`); process.exit(1); return; }
   if (key === 'hookEvents.maxSizeMb' && (res.value as number) < 0) { log.error('hookEvents.maxSizeMb must be >= 0 (0 disables pruning)'); process.exit(1); return; }
-  if ((key.startsWith('grokRecycle.max') || key === 'grokRecycle.hardMaxMb') && (res.value as number) < 0) { log.error(`${key} must be >= 0 (0 disables that limit)`); process.exit(1); return; }
+  if ((key.startsWith('grokRecycle.max') || key === 'grokRecycle.hardMaxMb' || key === 'grokRecycle.idleStopMinutes') && (res.value as number) < 0) { log.error(`${key} must be >= 0 (0 disables that limit)`); process.exit(1); return; }
   if (key === 'claudeTranscriptDays' && (res.value as number) < 0) { log.error('claudeTranscriptDays must be >= 0 (0 keeps them all)'); process.exit(1); return; }
   if ((key === 'grokSessions.keep' || key === 'grokSessions.maxAgeDays') && (!Number.isInteger(res.value) || (res.value as number) < 0)) {
     log.error(`${key} must be an integer >= 0`); process.exit(1); return;

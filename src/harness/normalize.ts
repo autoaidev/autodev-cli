@@ -276,6 +276,16 @@ function toolOutputOf(raw: Record<string, unknown>): unknown {
   return to ?? null;
 }
 
+/** A failed tool's error text / code / kind, when the line carries them
+ *  (ACP PostToolUseFailure `error`/`error_code`/`error_kind`, grok native hook
+ *  `error`, Cursor-style `error_message`). Text capped at 500 chars. */
+function toolErrorOf(raw: Record<string, unknown>): { error: string; code: string; kind: string } {
+  const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+  let error = str(raw['error']) || str(raw['error_message']);
+  if (!error && raw['error'] && typeof raw['error'] === 'object') { error = str((raw['error'] as Record<string, unknown>)['message']); }
+  return { error: error.slice(0, 500), code: str(raw['error_code']).slice(0, 80), kind: str(raw['error_kind']).slice(0, 40) };
+}
+
 function toolOk(raw: Record<string, unknown>, name: string): boolean {
   if (name === 'PostToolUseFailure' || raw['event_type'] === 'tool_error') { return false; }
   if (raw['success'] === false) { return false; }
@@ -525,6 +535,12 @@ export class EnvelopeNormalizer {
           duration_ms: open ? Math.max(0, endMs - open.startMs) : null,
         };
         if (capped.truncated) { data['truncated'] = true; }
+        if (!data['ok']) {
+          const err = toolErrorOf(raw);
+          if (err.error) { data['error'] = err.error; }
+          if (err.code) { data['error_code'] = err.code; }
+          if (err.kind) { data['error_kind'] = err.kind; }
+        }
         this._o.emit({ ...base, type: 'tool.ended', data: withInferred(data) });
         return;
       }

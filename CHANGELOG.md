@@ -4,6 +4,7 @@ Release notes up to 1.10.29 are in the `release:` commit messages.
 
 ## Unreleased
 
+- A failed ACP tool call (grok-acp, opencode ACP) now says why. PostToolUseFailure carries `error` (the provider's error text, redacted and cut to 500 characters), `error_code` (the provider's code; for grok the result variant, such as `MultipleMatchesFound` or `InvalidInput`) and `error_kind` (`multiple_matches`, `not_found`, `invalid_input`, `permission_denied` or `timeout` when one applies). A failure with no text says so instead of leaving `error` empty, and a tool closed at turn end says it got no result. The harness `tool.ended` event has the same `error`, `error_code` and `error_kind` on a failed call.
 - Credentials in URLs are stripped from outbound text and from log and MCP display by one redactor. `scheme://user:password@host` and a username of 16 or more characters become `scheme://***@host`, including when the password contains `@`, the slashes are JSON-escaped or percent-encoded, or the host is an IPv6 address, a trailing-dot name, or a name with an underscore. A percent-encoded slash or question mark ends the host. A schemeless `user:pass@host`, `git@github.com:owner/repo`, and an `@` in a path or query are left as they are. Redaction runs before those strings are cut for errors, tool output, and live narration. Vault and secret values, MCP server config written to disk, and the git remote used to push are not passed through it.
 
 ## 1.10.33 (2027-01-01)

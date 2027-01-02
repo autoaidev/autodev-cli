@@ -182,7 +182,7 @@ export type AcpUpdate =
   | { kind: 'assistant'; text: string }
   | { kind: 'reasoning'; text: string }
   | { kind: 'tool_call'; id: string; name: string; input: unknown }
-  | { kind: 'tool_result'; id: string; outputText: string; status: string }
+  | { kind: 'tool_result'; id: string; outputText: string; status: string; errorText?: string; errorCode?: string }
   | { kind: 'usage'; raw: unknown }
   | { kind: 'other' };
 
@@ -260,6 +260,10 @@ export function decodeAcpUpdateStandard(msg: unknown): AcpUpdate {
     // Only TERMINAL statuses close a tool call; in_progress/pending are interim.
     if (status !== 'completed' && status !== 'failed' && status !== 'cancelled') { return { kind: 'other' }; }
     const id = String(u['toolCallId'] ?? '');
+    if (status === 'failed') {
+      const e = extractToolError(u);
+      return { kind: 'tool_result', id, status, outputText: extractToolOutput(u), errorText: e.text, errorCode: e.code };
+    }
     return { kind: 'tool_result', id, status, outputText: extractToolOutput(u) };
   }
   if (su === 'usage_update') {
@@ -300,6 +304,77 @@ export function extractToolOutput(u: Record<string, unknown>): string {
     }
     if (parts.length) { return parts.join('\n'); }
   }
+  return '';
+}
+
+/**
+ * The error of a FAILED tool_call_update: its text and the provider's error
+ * code. PURE.
+ *   text — the update's content text; else a string rawOutput; else the first
+ *          string value of an object rawOutput (grok's tagged variant, e.g.
+ *          `{type:'SearchReplace', MultipleMatchesFound:'The string to replace
+ *          was found multiple times…'}`), or its `error` / `message`.
+ *   code — an explicit `code` / `error_code` on rawOutput, else grok's variant
+ *          key (the rawOutput key that is not `type`, e.g. `MultipleMatchesFound`).
+ * Either is '' when the update does not carry it.
+ */
+export function extractToolError(u: Record<string, unknown>): { text: string; code: string } {
+  let text = '';
+  let code = '';
+  const content = u['content'];
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const c of content) {
+      const cc = c as { type?: string; text?: string; content?: { text?: string } };
+      if (cc?.type === 'text' && typeof cc.text === 'string') { parts.push(cc.text); }
+      else if (cc?.content && typeof cc.content.text === 'string') { parts.push(cc.content.text); }
+    }
+    text = parts.join('\n').trim();
+  }
+  const raw = u['rawOutput'];
+  if (typeof raw === 'string') {
+    if (!text) { text = raw.trim(); }
+  } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const r = raw as Record<string, unknown>;
+    for (const k of ['code', 'error_code', 'errorCode']) {
+      if (typeof r[k] === 'string' && (r[k] as string).trim()) { code = (r[k] as string).trim(); break; }
+    }
+    for (const [k, v] of Object.entries(r)) {
+      if (k === 'type' || k === 'code' || k === 'error_code' || k === 'errorCode') { continue; }
+      if (!code && /^[A-Z][A-Za-z0-9]*$/.test(k)) { code = k; }
+      if (!text && typeof v === 'string' && v.trim()) { text = v.trim(); }
+      if (code && text) { break; }
+    }
+    if (!text) {
+      for (const k of ['error', 'message']) {
+        const v = r[k];
+        if (typeof v === 'string' && v.trim()) { text = v.trim(); break; }
+        if (v && typeof v === 'object' && typeof (v as Record<string, unknown>)['message'] === 'string') {
+          text = String((v as Record<string, unknown>)['message']).trim(); break;
+        }
+      }
+    }
+  }
+  return { text, code };
+}
+
+/**
+ * A short, provider-neutral kind for a tool error, so an agent or a person can
+ * tell the common edit failures apart without reading the text. PURE.
+ *   multiple_matches — the old text matched more than once
+ *   not_found        — the old text / file / path was not found
+ *   invalid_input    — the arguments were rejected (e.g. old and new text equal)
+ *   permission_denied, timeout — when the code or text says so
+ * '' when none applies.
+ */
+export function toolErrorKind(code: string, text: string): string {
+  const c = String(code || '').toLowerCase();
+  const t = String(text || '').toLowerCase();
+  if (/multiple ?match|multiplematch|found multiple times|more than once|ambiguous/.test(c) || /found multiple times|more than once|multiple matches|matches \d+ times/.test(t)) { return 'multiple_matches'; }
+  if (/notfound|not_found|nomatch|no_match/.test(c) || /not found|could not find|couldn't find|no such file|does not exist|did not match|no match/.test(t)) { return 'not_found'; }
+  if (/permission|denied|forbidden/.test(c) || /permission denied|eacces|eperm|not permitted/.test(t)) { return 'permission_denied'; }
+  if (/timeout|timedout/.test(c) || /timed out|timeout/.test(t)) { return 'timeout'; }
+  if (/invalid/.test(c) || /invalid|are the same|must be different/.test(t)) { return 'invalid_input'; }
   return '';
 }
 
@@ -933,12 +1008,31 @@ export class AcpSession {
       if (!name) { return; } // no matching Pre (skipped mcp tool / replay) — don't emit orphan
       this._toolNames.delete(u.id);
       this._activity = undefined;
+      if (u.status === 'failed') { this._emitToolFailure(name, u); return; }
       if (u.status === 'failed' || u.status === 'cancelled') {
         this.hooks.emitHook('PostToolUseFailure', { tool_name: name, tool_use_id: u.id, outcome: u.status === 'cancelled' ? 'cancelled' : 'error', tool_output: { text: redactThenTruncate(u.outputText, 2000) } });
       } else {
         this.hooks.emitHook('PostToolUse', { tool_name: name, tool_use_id: u.id, tool_output: { text: redactThenTruncate(u.outputText, 2000) } });
       }
     }
+  }
+
+  /**
+   * A FAILED tool call: PostToolUseFailure carrying the provider's error text
+   * (redacted, then cut to 500 chars), its error code and a short kind
+   * (see toolErrorKind), so the failure is not an empty `error`.
+   */
+  private _emitToolFailure(name: string, u: { id: string; outputText: string; errorText?: string; errorCode?: string }): void {
+    const text = (u.errorText || u.outputText || '').trim();
+    const ev: Record<string, unknown> = {
+      tool_name: name, tool_use_id: u.id, outcome: 'error',
+      error: text ? redactThenTruncate(text, 500) : 'tool call failed (no error text from the provider)',
+      tool_output: { text: redactThenTruncate(u.outputText, 2000) },
+    };
+    if (u.errorCode) { ev['error_code'] = u.errorCode.slice(0, 80); }
+    const kind = toolErrorKind(u.errorCode ?? '', text);
+    if (kind) { ev['error_kind'] = kind; }
+    this.hooks.emitHook('PostToolUseFailure', ev);
   }
 
   /**
@@ -951,7 +1045,7 @@ export class AcpSession {
     if (this._toolNames.size === 0) { return; }
     for (const [id, name] of this._toolNames) {
       try {
-        this.hooks.emitHook('PostToolUseFailure', { tool_name: name, tool_use_id: id, outcome, tool_output: { text: `[${outcome}]` } });
+        this.hooks.emitHook('PostToolUseFailure', { tool_name: name, tool_use_id: id, outcome, error: `tool call ${outcome} (no result from the provider)`, tool_output: { text: `[${outcome}]` } });
       } catch { /* ignore */ }
     }
     this._toolNames.clear();

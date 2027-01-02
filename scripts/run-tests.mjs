@@ -108,6 +108,7 @@ export const TESTS = [
   "test/grokAcpProvider.smoke.mjs",
   "test/grokAcpTurnCompletion.smoke.mjs",
   "test/acpSession.smoke.mjs",
+  "test/acpToolError.smoke.mjs",
   "test/durableSteer.smoke.mjs",
   "test/todoTaskVerifier.smoke.mjs",
   "test/grokLeader.smoke.mjs",

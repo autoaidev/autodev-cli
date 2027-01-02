@@ -371,7 +371,7 @@ Every event, on every transport, has the same envelope:
 | `message` | `{role:"assistant", text, final}`. Text is coalesced (250 ms or 4 KB); one event is at most 32 KB |
 | `thinking` | `{text}`. Only with `include=thinking` |
 | `tool.started` | `{call_id, name, input, truncated?}` |
-| `tool.ended` | `{call_id, name, ok, output, duration_ms, truncated?}` |
+| `tool.ended` | `{call_id, name, ok, output, duration_ms, truncated?, error?, error_code?, error_kind?}` — the `error*` keys only on a failed call that reported them |
 | `todo.updated` | `{items:[{id,text,state}], removed, total, source}`. Changes only, debounced 500 ms |
 | `usage` | `{input_tokens, output_tokens, tokens, context_tokens, context_pct, model}` |
 | `prompt.requested` | `{prompt_id, question, options, allow_other, multi_select, steps?}` |

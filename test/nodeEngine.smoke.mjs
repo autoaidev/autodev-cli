@@ -34,7 +34,13 @@ ok('engines.node is >=22.12 and the helper reads it', () => {
 });
 
 ok('domutils override is nested under htmlparser2, not global', () => {
-  assert.equal(pkg.overrides?.htmlparser2?.domutils, '^4.1.0');
+  // An exact 4.x version (4.1.0 or newer) that matches the lockfile: a range
+  // breaks `npm ci` for this bundled package whenever domutils publishes.
+  const dom = pkg.overrides?.htmlparser2?.domutils;
+  const m = /^4\.(\d+)\.(\d+)$/.exec(String(dom));
+  assert.ok(m && Number(m[1]) >= 1, `override ${dom} is an exact 4.x version`);
+  const lock = JSON.parse(fs.readFileSync(path.join(PKG, 'package-lock.json'), 'utf8'));
+  assert.equal(lock.packages['node_modules/domutils'].version, dom);
   assert.equal(pkg.overrides?.domutils, undefined);
   assert.equal(Object.prototype.hasOwnProperty.call(pkg.overrides, 'domutils'), false);
 });

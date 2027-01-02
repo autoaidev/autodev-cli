@@ -2,7 +2,7 @@
 //
 // The fixture is a small synthetic HTML-only message. Its expected text was
 // produced by mailparser 3.12.4 → html-to-text 10.0.1 → htmlparser2 10.1.0
-// with domutils 3.2.2. The CLI overrides htmlparser2's domutils to ^4.1.0;
+// with domutils 3.2.2. The CLI overrides htmlparser2's domutils to an exact 4.x version;
 // this test fails if that change alters the text the poller would store.
 //
 // Run: node test/htmlMailText.smoke.mjs

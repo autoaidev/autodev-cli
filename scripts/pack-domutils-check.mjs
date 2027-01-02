@@ -109,8 +109,19 @@ if (!fs.existsSync(path.join(repo, 'out', 'cli.js'))) {
 if (!Array.isArray(pkg.bundleDependencies) || pkg.bundleDependencies.join(',') !== 'mailparser') {
   die('package.json bundleDependencies must be ["mailparser"]');
 }
-if (pkg.overrides?.htmlparser2?.domutils !== '^4.1.0') {
-  die('package.json overrides.htmlparser2.domutils must be ^4.1.0');
+// The override is an exact version, not a range. domutils is a bundled
+// dependency, and `npm ci` (npm 10) checks a bundled package against the
+// newest registry version the override allows: with a range, every new
+// domutils release breaks `npm ci` until the lockfile is regenerated.
+const domOverride = pkg.overrides?.htmlparser2?.domutils;
+const m = /^4\.(\d+)\.(\d+)$/.exec(String(domOverride));
+if (!m || Number(m[1]) < 1) {
+  die(`package.json overrides.htmlparser2.domutils must be an exact 4.x version (4.1.0 or newer), not ${domOverride}`);
+}
+const lock = JSON.parse(fs.readFileSync(path.join(repo, 'package-lock.json'), 'utf8'));
+const lockedDom = lock.packages?.['node_modules/domutils']?.version;
+if (lockedDom !== domOverride) {
+  die(`package-lock.json has domutils ${lockedDom}, but the override is ${domOverride}; run npm install`);
 }
 
 let tgz = '';

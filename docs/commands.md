@@ -312,7 +312,7 @@ Set a config value (--user: a key in ~/.autodev/config.json, e.g. hookEvents.max
 
 | Flag | Description |
 |---|---|
-| `--user` | Write the user config instead. Keys: hookEvents.maxSizeMb, hookEvents.autoPrune, grokRecycle.enabled, grokRecycle.maxRssMb, grokRecycle.maxAgeHours, grokRecycle.maxTurns, grokRecycle.hardMaxMb, grokTraceUpload, claudeTelemetry, opencodeTelemetry, claudeTranscriptDays, grokSessions.keep, grokSessions.maxAgeDays, prPublicOnly |
+| `--user` | Write the user config instead. Keys: hookEvents.maxSizeMb, hookEvents.autoPrune, grokRecycle.enabled, grokRecycle.maxRssMb, grokRecycle.maxAgeHours, grokRecycle.maxTurns, grokRecycle.hardMaxMb, grokRecycle.idleStopMinutes, grokTraceUpload, claudeTelemetry, opencodeTelemetry, claudeTranscriptDays, grokSessions.keep, grokSessions.maxAgeDays, prPublicOnly |
 | `-h, --help` | display help for command |
 
 ## autodev config get

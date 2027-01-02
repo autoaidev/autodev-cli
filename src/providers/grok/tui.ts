@@ -50,7 +50,8 @@ import { recordHookEvent } from '../../core/hookSink';
 import { RateLimitDetector } from '../../rateLimit';
 import { saveSessionId, getSessionId, clearSessionId } from '../../sessionState';
 import { MCP_STARTUP_TIMEOUT_DEFAULT_SEC } from '../../core/mcpStartupTimeout';
-import { killProcessTree, killProcessTreeAndWait, terminateProcessTree, grokKillGraceMs } from '../../core/killProcessTree';
+import { killProcessTree, killProcessTreeAndWait, terminateProcessTree, grokKillGraceMs, snapshotProcessTable } from '../../core/killProcessTree';
+import { readPendingSteers } from '../../pendingSteers';
 import { CANCELLED_EXIT_CODE, cancelBudget, cancelGraceMs, waitUntil } from '../base/cancel';
 import { classifyGrokTurn, GROK_AUTH_MARKERS, GROK_REAUTH_MESSAGE, isGrokAuthFailure } from './authClassify';
 import { scanGrokTurnEnd, scanGrokFirstToken, scanGrokTurnStart, grokLoopForwardHooks } from '../../core/grokEvents';
@@ -66,7 +67,7 @@ import { leaderModeEnabled, ensureLeader, stopLeader, stopLeaderGraceful, killLe
 import type { LeaderFailureKind } from './leader';
 import { childProcessEnv } from '../../core/childEnv';
 import { grokSpawnEnv, applyGrokTracePolicyToProcess, GROK_TRACE_ENV } from './tracePolicy';
-import { currentRecycleLimits, decideRecycle, decideHardCap, processTreeMem, listProcsLinux, selectStrayLeaderClients, mcpServerChildMatcher } from './recycle';
+import { currentRecycleLimits, decideRecycle, decideHardCap, decideIdleStop, processTreeMem, listProcsLinux, selectStrayLeaderClients, mcpServerChildMatcher } from './recycle';
 import { resolveGrokBin } from '../../core/binDetect';
 
 // ---------------------------------------------------------------------------
@@ -2263,21 +2264,53 @@ function dropAcpSession(root: string): void {
 
 /**
  * Kill leader clients of THIS agent's socket that nothing owns any more: left by
- * an earlier loop process, or by the pre-1.10.7 concurrent-ensure bug. Linux
- * only (/proc); same uid only; matched by this agent's own socket path; never
- * the live keepalive's client and never a session this process holds. By pid —
- * never `pkill -f`.
+ * an earlier loop process, by the pre-1.10.7 concurrent-ensure bug, or a forked
+ * per-turn worker that outlived its client. Linux only (/proc); same uid only;
+ * matched by this agent's own socket path; never a session this process holds
+ * or anything below it, and never the live keepalive's client (at any depth, so
+ * a wrapper between them is fine). With a leader.json that names no live
+ * keepalive the keepalive's client cannot be told apart, so nothing is killed.
+ * By pid — never `pkill -f`. Returns the pids it killed.
  */
-function sweepStrayLeaderClients(root: string, keepalivePid: number | undefined, log: (msg: string) => void): void {
-  if (process.platform !== 'linux' || typeof process.getuid !== 'function') { return; }
+function sweepStrayLeaderClients(root: string, keepalivePid: number | undefined, log: (msg: string) => void): number[] {
+  if (process.platform !== 'linux' || typeof process.getuid !== 'function') { return []; }
   try {
+    if (!keepalivePid || !isPidAlive(keepalivePid)) { return []; }
     const socket = leaderSocketPath(root);
     const keep = new Set<number>();
     for (const s of _acpSessions.values()) { if (s.pid) { keep.add(s.pid); } }
-    const keepParents = new Set<number>(keepalivePid ? [keepalivePid] : []);
-    const stray = selectStrayLeaderClients(listProcsLinux(), socket, { uid: process.getuid(), keep, keepParents });
+    const keepParents = new Set<number>([keepalivePid]);
+    const table = snapshotProcessTable() ?? undefined;
+    const stray = selectStrayLeaderClients(listProcsLinux(), socket, { uid: process.getuid(), keep, keepParents, table });
     for (const pid of stray) { try { killProcessTree(pid); } catch { /* ignore */ } }
     if (stray.length) { log(`grok leader: closed ${stray.length} leftover client process(es) of this agent (pids ${stray.join(', ')})`); }
+    return stray;
+  } catch { return []; }
+}
+
+/** Last turn-end sweep per root (throttle). */
+const _lastSweepAt = new Map<string, number>();
+
+function straySweepEveryMs(): number {
+  const v = Number(process.env['AUTODEV_GROK_SWEEP_MS']);
+  return Number.isFinite(v) && v >= 0 ? v : 60_000;
+}
+
+/**
+ * Turn-end / idle-boundary sweep (leader mode): at most one loop client plus the
+ * keepalive's client per agent. Throttled (AUTODEV_GROK_SWEEP_MS, default 60 s);
+ * skipped while a session is being set up. Never throws.
+ */
+function sweepAtBoundary(root: string, log: (msg: string) => void): void {
+  try {
+    if (_ensureInflight.has(root)) { return; }
+    const now = Date.now();
+    const last = _lastSweepAt.get(root) ?? 0;
+    if (now - last < straySweepEveryMs()) { return; }
+    const info = readLeaderInfo(root);
+    if (!info || !isPidAlive(info.pid)) { return; }
+    _lastSweepAt.set(root, now);
+    sweepStrayLeaderClients(root, info.keepalivePid, log);
   } catch { /* best effort */ }
 }
 
@@ -2288,6 +2321,11 @@ async function ensureAcpSessionOnce(
   // Before the leader or the agent process starts. Project skills are not
   // loaded from an untrusted folder, and --always-approve does not grant trust.
   trustGrokWorkspace(root, log);
+  // An idle stop still shutting the backend down: wait, so the leader it is
+  // stopping is not adopted.
+  const stopping = _idleStopping.get(root);
+  if (stopping) { try { await stopping; } catch { /* ignore */ } }
+  if (_idleStopped.delete(root)) { log('grok: starting grok again after the idle stop — the session is restored'); }
   // A recycle asked for while a turn was running (office restart) runs here, at
   // the next boundary, before any session is reused.
   if (_recycleRequested.has(root)) { await maybeRecycleBackend(root, log); }
@@ -2544,6 +2582,88 @@ async function maybeRecycleBackend(root: string, log: (msg: string) => void, opt
   }
 }
 
+// ── IDLE STOP (opt-in): free an idle agent's grok processes ──────────────────
+// `grokRecycle.idleStopMinutes` (env AUTODEV_GROK_IDLE_STOP_MIN, 0 = off, the
+// default): after that many minutes with no turn and no steer, stop the backend
+// exactly like a recycle (held client, then leader + keepalive). The persisted
+// session id is kept, so the next task starts grok again and restores the
+// session (leader mode: the new keepalive is seeded with it → session/load).
+
+/** Armed idle timers per root, and when the agent last did anything. */
+const _idleTimers = new Map<string, { timer: NodeJS.Timeout; lastBusyAt: number }>();
+/** Roots whose backend the idle stop shut down (logged once on restart). */
+const _idleStopped = new Set<string>();
+/** An idle stop in progress: a new session waits for it (no adopt of a dying leader). */
+const _idleStopping = new Map<string, Promise<void>>();
+
+function clearIdleTimer(root: string): void {
+  const t = _idleTimers.get(root);
+  if (t) { clearTimeout(t.timer); _idleTimers.delete(root); }
+}
+
+/** Is anything running or waiting for this agent's grok right now? */
+function grokBusyFor(root: string): boolean {
+  return _busyRoots.has(root) || _ensureInflight.has(root) || _idleStopping.has(root)
+    || !!_acpSessions.get(root)?.isBusy() || _cancelRequested.has(root) || _recycleRequested.has(root);
+}
+
+/** Arm (or re-arm) the idle stop for `root` at a turn end. No-op when it is off. */
+function armIdleStop(root: string, log: (msg: string) => void): void {
+  clearIdleTimer(root);
+  const minutes = currentRecycleLimits().idleStopMinutes;
+  if (!(minutes > 0)) { return; }
+  const windowMs = minutes * 60_000;
+  const entry = { timer: undefined as unknown as NodeJS.Timeout, lastBusyAt: Date.now() };
+  const schedule = (ms: number): void => {
+    entry.timer = setTimeout(tick, Math.max(50, Math.min(ms, 2_147_483_647)));
+    try { entry.timer.unref?.(); } catch { /* ignore */ }
+  };
+  const tick = (): void => {
+    if (_idleTimers.get(root) !== entry) { return; }
+    try {
+      const now = Date.now();
+      const busy = grokBusyFor(root);
+      if (busy) { entry.lastBusyAt = now; }
+      const last = Math.max(entry.lastBusyAt, _lastActivityMs.get(root) ?? 0);
+      let queued = 0;
+      try { queued = readPendingSteers(root).length; } catch { queued = 0; }
+      const limits = currentRecycleLimits();
+      const verdict = decideIdleStop({ idleMs: now - last, backendUp: !!backendIdentity(root), busy, queuedSteers: queued }, limits);
+      if (!(limits.idleStopMinutes > 0) || !backendIdentity(root)) { _idleTimers.delete(root); return; }
+      if (!verdict.stop) {
+        const left = Math.max(1_000, limits.idleStopMinutes * 60_000 - (now - last));
+        schedule(busy || queued ? Math.min(60_000, left) : left);
+        return;
+      }
+      _idleTimers.delete(root);
+      const id = backendIdentity(root);
+      if (!id) { return; }
+      const what = id.leader ? 'leader backend' : 'process';
+      const job = (async () => {
+        await stopBackend(root, id, log);
+        _idleStopped.add(root);
+        const msg = `💤 grok: ${verdict.reason} — stopped the grok ${what} to free memory; the next task starts it again and restores the session`;
+        log(msg);
+        _emitGrokHook(root, 'Notification', { message: msg, title: 'grok idle stop' });
+      })().catch((err) => { log(`grok idle stop failed (${(err as Error)?.message ?? err})`); })
+        .finally(() => { _idleStopping.delete(root); });
+      _idleStopping.set(root, job);
+    } catch { _idleTimers.delete(root); }
+  };
+  _idleTimers.set(root, entry);
+  schedule(windowMs);
+}
+
+/** A steer counts as activity for the idle stop: when it is sent and when it ends. */
+function noteSteerActivity(root: string, p: Promise<unknown> | null): void {
+  if (!p) { return; }
+  _lastActivityMs.set(root, Date.now());
+  void p.then(() => { _lastActivityMs.set(root, Date.now()); }, () => { _lastActivityMs.set(root, Date.now()); });
+}
+
+/** Test seam: is an idle stop armed for `root`? */
+export function __grokIdleStopArmedForTest(root: string): boolean { return _idleTimers.has(root); }
+
 // ── MID-TURN interrupt (1.10.9): hard memory cap + restart during a long turn ──
 // A long turn can take a leader from 1.5 GB to 8 GB before any turn boundary.
 // While a turn runs, a monitor measures the backend tree (RSS+swap) every
@@ -2757,6 +2877,7 @@ export function sendGrokAcpPrompt(
   }
   _cancelRequested.delete(root); // a new turn starts: any stale cancel is spent
   _busyRoots.add(root);
+  clearIdleTimer(root);
   if (showOutput) { try { showOutput(); } catch { /* ignore */ } }
   // A turn WE cancelled (cancelGrokTurn) before it reached the agent.
   const endCancelled = (why: string): void => {
@@ -2926,8 +3047,12 @@ export function sendGrokAcpPrompt(
     // file, so the next turn (or a steer drained at this boundary) starts fresh.
     // A steer still queued inside grok keeps it busy → checked again next turn.
     await maybeRecycleBackend(root, log, { countTurn: true });
+    // Leftover clients of this agent's leader (at most the held one + the
+    // keepalive's stay), throttled; then (opt-in) the idle-stop clock starts.
+    if (!_cancelRequested.has(root)) { sweepAtBoundary(root, log); }
     try { fs.writeFileSync(exitFile, `${code}\n`, 'utf8'); } catch { /* ignore */ }
     _busyRoots.delete(root);
+    armIdleStop(root, log);
     } finally { stopMonitor(); _interrupts.delete(root); }
   })();
 }
@@ -2988,6 +3113,7 @@ export function steerGrokAcp(root: string, text: string, log: (msg: string) => v
   const sess = _acpSessions.get(root);
   if (!sess || !sess.isAlive()) { return false; }
   const ok = sess.steer(text);
+  if (ok) { _lastActivityMs.set(root, Date.now()); }
   if (ok) { log(`Grok ACP: steered live process (${text.length} chars) — queued to the running session`); }
   return ok;
 }
@@ -3014,6 +3140,7 @@ export function steerGrokAcpTracked(root: string, text: string, log: (msg: strin
   const sess = _acpSessions.get(root);
   if (!sess || !sess.isAlive()) { return null; }
   const p = sess.steerTracked(text, key);
+  noteSteerActivity(root, p);
   if (p) { log(`Grok ACP: durable steer delivered to live session (${text.length} chars) — awaiting completion`); }
   return p;
 }
@@ -3043,6 +3170,7 @@ export async function ensureGrokAcpSteer(
   catch (err) { log(`Grok ACP: durable-steer ensureReady failed (${(err as Error)?.message ?? err})`); return null; }
   noteAcpSessionId(root, providerId, sess.sessionId);
   const p = sess.steerTracked(text, key, items);
+  noteSteerActivity(root, p);
   if (!p) { return null; }
   log(`Grok ACP: durable steer (re)delivered on restart-drain (${text.length} chars) — awaiting completion`);
   return p;
@@ -3357,6 +3485,9 @@ export function resetGrokConversation(root: string, log: (msg: string) => void):
  * persisted session id so a later task relaunches with --resume (context intact).
  */
 export function closeGrokTuiSession(root: string, _log: (msg: string) => void): void {
+  clearIdleTimer(root);
+  _idleStopped.delete(root);
+  _lastSweepAt.delete(root);
   const acp = _acpSessions.get(root);
   if (acp) {
     // Reap grok's whole worker subtree (grok forks a per-turn worker child), then
@@ -3392,6 +3523,9 @@ export function closeGrokTuiSession(root: string, _log: (msg: string) => void): 
 
 /** Kill all live grok sessions — called on SDK/extension shutdown. */
 export function closeAllGrokTuiSessions(): void {
+  for (const root of [..._idleTimers.keys()]) { clearIdleTimer(root); }
+  _idleStopped.clear();
+  _lastSweepAt.clear();
   for (const acp of _acpSessions.values()) {
     if (acp.pid) { try { killProcessTree(acp.pid); } catch { /* ignore */ } }
     try { acp.close(); } catch { /* ignore */ }

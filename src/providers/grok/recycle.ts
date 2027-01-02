@@ -23,11 +23,14 @@
 //   turns 150
 //   hard  max(2 × memory, 3500) MB — checked DURING a turn (1.10.9, tui.ts
 //         interruptGrokTurn): cancel the turn, recycle, continue the task.
+//   idle  0 (off) — `idleStopMinutes`: stop an idle backend after this many
+//         minutes with no turn or steer; the next task starts it again and
+//         restores the session. Not gated by `enabled` (it is its own switch).
 // Config: ~/.autodev/config.json `grokRecycle: { enabled, maxRssMb, maxAgeHours,
-// maxTurns, hardMaxMb }` (`autodev config set grokRecycle.maxRssMb 2000 --user`).
+// maxTurns, hardMaxMb, idleStopMinutes }` (`autodev config set grokRecycle.maxRssMb 2000 --user`).
 // Env wins: AUTODEV_GROK_RECYCLE=off|0 disables; AUTODEV_GROK_RECYCLE_RSS_MB,
 // AUTODEV_GROK_RECYCLE_AGE_H, AUTODEV_GROK_RECYCLE_TURNS,
-// AUTODEV_GROK_RECYCLE_HARD_MB override one limit.
+// AUTODEV_GROK_RECYCLE_HARD_MB, AUTODEV_GROK_IDLE_STOP_MIN override one limit.
 //
 // Everything decision-shaped here is PURE (unit-tested in
 // test/grokRecycle.smoke.mjs); the /proc readers are thin and best-effort.
@@ -54,6 +57,9 @@ export interface RecycleLimits {
    *  the running turn, recycles, and continues the task (1.10.9). Default
    *  max(2 × maxRssMb, 3500). */
   hardMaxMb: number;
+  /** Stop an idle backend after this many minutes with no turn or steer
+   *  (0 = off, the default). The next task restarts it and restores the session. */
+  idleStopMinutes: number;
 }
 
 /** Default mid-turn hard cap for a given soft limit. PURE. */
@@ -63,6 +69,7 @@ export function defaultHardMaxMb(maxRssMb: number): number {
 
 export const RECYCLE_DEFAULTS: Readonly<RecycleLimits> = Object.freeze({
   enabled: true, maxRssMb: 1500, maxAgeHours: 6, maxTurns: 150, hardMaxMb: defaultHardMaxMb(1500),
+  idleStopMinutes: 0,
 });
 
 function num(v: unknown): number | undefined {
@@ -89,6 +96,7 @@ export function resolveRecycleLimits(configObj: unknown, env: NodeJS.ProcessEnv 
     out.maxAgeHours = num(g['maxAgeHours']) ?? out.maxAgeHours;
     out.maxTurns = num(g['maxTurns']) ?? out.maxTurns;
     hard = num(g['hardMaxMb']);
+    out.idleStopMinutes = num(g['idleStopMinutes']) ?? out.idleStopMinutes;
   }
   const master = String(env['AUTODEV_GROK_RECYCLE'] ?? '').trim();
   if (master) { out.enabled = !OFF.test(master); }
@@ -96,6 +104,7 @@ export function resolveRecycleLimits(configObj: unknown, env: NodeJS.ProcessEnv 
   out.maxAgeHours = num(env['AUTODEV_GROK_RECYCLE_AGE_H']) ?? out.maxAgeHours;
   out.maxTurns = num(env['AUTODEV_GROK_RECYCLE_TURNS']) ?? out.maxTurns;
   hard = num(env['AUTODEV_GROK_RECYCLE_HARD_MB']) ?? hard;
+  out.idleStopMinutes = num(env['AUTODEV_GROK_IDLE_STOP_MIN']) ?? out.idleStopMinutes;
   // Unset → derived from the (resolved) soft limit, so raising maxRssMb raises it.
   out.hardMaxMb = hard ?? defaultHardMaxMb(out.maxRssMb);
   return out;
@@ -106,7 +115,7 @@ let _limitsCache: { at: number; key: string; limits: RecycleLimits } | null = nu
 /** Limits from the real ~/.autodev/config.json + process.env (cached 60 s). */
 export function currentRecycleLimits(now = Date.now()): RecycleLimits {
   const env = process.env;
-  const key = ['AUTODEV_GROK_RECYCLE', 'AUTODEV_GROK_RECYCLE_RSS_MB', 'AUTODEV_GROK_RECYCLE_AGE_H', 'AUTODEV_GROK_RECYCLE_TURNS', 'AUTODEV_GROK_RECYCLE_HARD_MB'].map((k) => env[k] ?? '').join('|');
+  const key = ['AUTODEV_GROK_RECYCLE', 'AUTODEV_GROK_RECYCLE_RSS_MB', 'AUTODEV_GROK_RECYCLE_AGE_H', 'AUTODEV_GROK_RECYCLE_TURNS', 'AUTODEV_GROK_RECYCLE_HARD_MB', 'AUTODEV_GROK_IDLE_STOP_MIN'].map((k) => env[k] ?? '').join('|');
   if (_limitsCache && _limitsCache.key === key && now - _limitsCache.at < 60_000) { return _limitsCache.limits; }
   let cfg: unknown = null;
   try { cfg = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.autodev', 'config.json'), 'utf8')); } catch { cfg = null; }
@@ -159,6 +168,27 @@ export function decideHardCap(memMb: number | null, l: RecycleLimits): { interru
   if (!l.enabled || !(l.hardMaxMb > 0) || memMb === null) { return { interrupt: false }; }
   if (memMb > l.hardMaxMb) { return { interrupt: true, reason: `memory (RSS+swap) ${Math.round(memMb)} MB > hard cap ${l.hardMaxMb} MB` }; }
   return { interrupt: false };
+}
+
+export interface IdleStopInput {
+  /** ms since the last turn or steer ended (or last activity). */
+  idleMs: number;
+  /** A grok backend is running for this agent. */
+  backendUp: boolean;
+  /** A turn, a queued steer inside grok, or a session ensure is in flight. */
+  busy: boolean;
+  /** Steers are queued on disk, waiting for a boundary. */
+  queuedSteers: number;
+}
+
+/**
+ * PURE idle-stop decision: stop the backend once it has been idle for
+ * `idleStopMinutes` (0 = never). Never while busy or while steers wait.
+ */
+export function decideIdleStop(i: IdleStopInput, l: Pick<RecycleLimits, 'idleStopMinutes'>): { stop: boolean; reason?: string } {
+  if (!(l.idleStopMinutes > 0) || !i.backendUp || i.busy || i.queuedSteers > 0) { return { stop: false }; }
+  if (i.idleMs < l.idleStopMinutes * 60_000) { return { stop: false }; }
+  return { stop: true, reason: `idle for ${Math.round(i.idleMs / 60_000)} min (grokRecycle.idleStopMinutes ${l.idleStopMinutes})` };
 }
 
 // ── RSS + swap ──────────────────────────────────────────────────────────────
@@ -596,20 +626,44 @@ export interface ProcInfo { pid: number; ppid: number; uid: number; argv: string
 
 /**
  * PURE selection: which processes are STRAY leader clients of `socket` that this
- * agent may kill? Same uid only; never a pid in `keep`; never a child of a pid
- * in `keepParents` (the live keepalive's own client).
+ * agent may kill? Same uid only; never a pid in `keep` (the sessions this loop
+ * holds) or a descendant of one (grok forks a per-turn worker with the same
+ * argv); never a descendant of a pid in `keepParents` (the live keepalive — its
+ * client may sit below a wrapper/shim). Ancestry comes from `table` (pid →
+ * ppid, a full snapshot) when given, else from `procs` alone. A client below
+ * another selected client is not listed: killing the parent's tree covers it.
  */
 export function selectStrayLeaderClients(
-  procs: ProcInfo[], socket: string, opts: { uid: number; keep?: Set<number>; keepParents?: Set<number> },
+  procs: ProcInfo[], socket: string, opts: { uid: number; keep?: Set<number>; keepParents?: Set<number>; table?: Map<number, number> },
 ): number[] {
-  const out: number[] = [];
+  const parentOf = new Map<number, number>();
+  for (const p of procs) { parentOf.set(p.pid, p.ppid); }
+  if (opts.table) { for (const [pid, ppid] of opts.table) { parentOf.set(pid, ppid); } }
+  const protectedBy = (pid: number): boolean => {
+    let cur = parentOf.get(pid);
+    for (let depth = 0; cur !== undefined && cur > 1 && depth < 64; depth++) {
+      if (opts.keep?.has(cur) || opts.keepParents?.has(cur)) { return true; }
+      cur = parentOf.get(cur);
+    }
+    return false;
+  };
+  const picked: number[] = [];
   for (const p of procs) {
     if (p.uid !== opts.uid) { continue; }
     if (opts.keep?.has(p.pid)) { continue; }
-    if (opts.keepParents?.has(p.ppid)) { continue; }
-    if (isLeaderClientArgv(p.argv, socket)) { out.push(p.pid); }
+    if (!isLeaderClientArgv(p.argv, socket)) { continue; }
+    if (protectedBy(p.pid)) { continue; }
+    picked.push(p.pid);
   }
-  return out;
+  const set = new Set(picked);
+  return picked.filter((pid) => {
+    let cur = parentOf.get(pid);
+    for (let depth = 0; cur !== undefined && cur > 1 && depth < 64; depth++) {
+      if (set.has(cur)) { return false; }
+      cur = parentOf.get(cur);
+    }
+    return true;
+  });
 }
 
 /** Linux process list (pid, ppid, uid, argv) from /proc. [] elsewhere. */

@@ -234,8 +234,10 @@ which the loop forwards to the office:
   passes `grokRecycle.maxRssMb` (1500 MB, RSS + swap), `maxAgeHours` (6) or `maxTurns`
   (150); the next turn loads the same session. During an ACP turn a hard cap,
   `grokRecycle.hardMaxMb` (default `max(2 × maxRssMb, 3500)`), interrupts the turn,
-  restarts grok and continues the task. See
-  [configuration](configuration.md#grok-process-recycling).
+  restarts grok and continues the task. Opt-in `grokRecycle.idleStopMinutes` stops an
+  idle agent's grok processes and starts them again on the next task. After each turn,
+  leftover clients of the agent's own leader are closed (at most the loop's client and the
+  keepalive's stay). See [configuration](configuration.md#grok-process-recycling).
 - **Session traces:** off. AutoDev sets `GROK_TELEMETRY_TRACE_UPLOAD=false` for every grok
   it starts and clears `~/.grok/upload_queue`, because the uploads contain the full
   conversation, code included. Opt in with `autodev config set grokTraceUpload true --user`

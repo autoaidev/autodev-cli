@@ -4,6 +4,7 @@ Release notes up to 1.10.29 are in the `release:` commit messages.
 
 ## Unreleased
 
+- Grok leader clients no longer pile up. When a turn watchdog, a resume stall or an idle steer closes the ACP agent, its whole process tree is stopped, so a forked per-turn worker or the real agent behind a wrapper is not left attached to the leader. After every turn (at most once a minute) the loop also closes any other client of its own leader socket; the held client, its workers and the keepalive's client (at any depth) are kept, and nothing is closed when the keepalive is not known to be alive. New opt-in `grokRecycle.idleStopMinutes` (`AUTODEV_GROK_IDLE_STOP_MIN`, default 0 = off) stops an idle agent's grok processes like a recycle and starts them again, session restored, on the next task.
 - Credentials in URLs are stripped from outbound text and from log and MCP display by one redactor. `scheme://user:password@host` and a username of 16 or more characters become `scheme://***@host`, including when the password contains `@`, the slashes are JSON-escaped or percent-encoded, or the host is an IPv6 address, a trailing-dot name, or a name with an underscore. A percent-encoded slash or question mark ends the host. A schemeless `user:pass@host`, `git@github.com:owner/repo`, and an `@` in a path or query are left as they are. Redaction runs before those strings are cut for errors, tool output, and live narration. Vault and secret values, MCP server config written to disk, and the git remote used to push are not passed through it.
 
 ## 1.10.33 (2027-01-01)
